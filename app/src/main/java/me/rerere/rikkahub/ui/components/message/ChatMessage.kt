@@ -452,21 +452,33 @@ private fun MessagePartsBlock(
                                 }
                             } else {
                                 if (settings.displaySetting.showAssistantBubble) {
-                                    Surface(
-                                        modifier = Modifier.animateContentSize(),
-                                        shape = RoundedCornerShape(16.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
-                                    ) {
-                                        Column(modifier = Modifier.padding(8.dp)) {
-                                            MarkdownBlock(
-                                                content = part.text.replaceRegexes(
-                                                    assistant = assistant,
-                                                    scope = AssistantAffectScope.ASSISTANT,
-                                                    visual = true,
-                                                ),
-                                            streaming = streamingText,
-                                                onClickCitation = handleClickCitation,
-                                            )
+                                    val content = part.text.replaceRegexes(
+                                        assistant = assistant,
+                                        scope = AssistantAffectScope.ASSISTANT,
+                                        visual = true,
+                                    )
+                                    val split = settings.displaySetting.splitAssistantBubbleByParagraph
+                                    val paragraphs = remember(content, split) {
+                                        if (split) splitMarkdownParagraphs(content).ifEmpty { listOf(content) }
+                                        else listOf(content)
+                                    }
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        paragraphs.fastForEachIndexed { index, paragraph ->
+                                            key(index) {
+                                                Surface(
+                                                    modifier = Modifier.animateContentSize(),
+                                                    shape = RoundedCornerShape(16.dp),
+                                                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
+                                                ) {
+                                                    Column(modifier = Modifier.padding(8.dp)) {
+                                                        MarkdownBlock(
+                                                            content = paragraph,
+                                                            streaming = streamingText && index == paragraphs.lastIndex,
+                                                            onClickCitation = handleClickCitation,
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 } else {

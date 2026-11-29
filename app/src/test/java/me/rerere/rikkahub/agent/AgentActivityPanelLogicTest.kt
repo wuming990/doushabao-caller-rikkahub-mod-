@@ -1,7 +1,9 @@
 package me.rerere.rikkahub.agent
 
+import me.rerere.rikkahub.agent.model.AgentEvent
 import me.rerere.rikkahub.agent.model.AgentThread
 import me.rerere.rikkahub.agent.model.AgentThreadStatus
+import me.rerere.rikkahub.ui.pages.chat.agentErrorDetails
 import me.rerere.rikkahub.ui.pages.chat.agentStatusText
 import me.rerere.rikkahub.ui.pages.chat.closableAgentThreadIds
 import me.rerere.rikkahub.ui.pages.chat.visibleAgentThreads
@@ -81,11 +83,79 @@ class AgentActivityPanelLogicTest {
     }
 
     @Test
-    fun `失败线程状态文案带出错误原因`() {
+    fun `失败线程外层只提示点开查看原因`() {
         val text = agentStatusText(thread("f", AgentThreadStatus.FAILED, error = "接口返回网页"))
 
         assertTrue(text.contains("失败"))
-        assertTrue(text.contains("接口返回网页"))
+        assertTrue(text.contains("点开"))
+        assertTrue(!text.contains("接口返回网页"))
+    }
+
+    @Test
+    fun `详情错误保留当前错误和每次失败事件并去重`() {
+        val now = Instant.now()
+        val events = listOf(
+            AgentEvent(threadId = "f", type = "FAILED", detail = "[RECOVERABLE] 接口返回网页", createdAt = now),
+            AgentEvent(threadId = "f", type = "AUTO_RETRY_FAILED", detail = "第1次自动重试仍失败：接口返回网页", createdAt = now.plusSeconds(1)),
+            AgentEvent(threadId = "f", type = "TOOL_RESULT", detail = "正常结果", createdAt = now.plusSeconds(2)),
+            AgentEvent(threadId = "f", type = "FAILED", detail = "[RECOVERABLE] 接口返回网页", createdAt = now.plusSeconds(3)),
+        )
+        val details = agentErrorDetails(thread("f", AgentThreadStatus.FAILED, error = "接口返回网页"), events)
+
+        // 「重复原因移到最新」：再次出现的 FAILED 排在重试那条之后，详情页默认取末尾即最近一次。
+        assertEquals(2, details.size)
+        assertTrue(details[0], details[0].contains("第1次自动重试"))
+        assertTrue(details[1], details[1].contains("[RECOVERABLE]"))
+        // thread.error 与某条事件原因相同时，不再重复列一份「当前错误」。
+        assertTrue(details.none { it.contains("当前错误") })
+    }
+
+    @Test
+    fun `模型超时和重试原因在成功后仍可查到`() {
+        val t = thread("f", AgentThreadStatus.SUCCEEDED)
+        val now = Instant.now()
+        val rows = listOf(
+            AgentEvent(threadId = t.id, type = "MODEL_RETRY", detail = "HTTP 429，正在重试", createdAt = now.plusSeconds(1)),
+            AgentEvent(threadId = t.id, type = "TIMEOUT", detail = "工具连续5分钟无结果", createdAt = now),
+            AgentEvent(threadId = "other", type = "FAILED", detail = "其他代理", createdAt = now),
+            AgentEvent(threadId = t.id, type = "STOPPED", detail = "用户主动停止", createdAt = now),
+        )
+        assertEquals(listOf("工具连续5分钟无结果", "HTTP 429，正在重试"), agentErrorDetails(t, rows))
+    }
+
+    @Test
+    fun `自动重试与换候选模型的原因也能在详情里查到`() {
+        val t = thread("f", AgentThreadStatus.FAILED)
+        val now = Instant.now()
+        val rows = listOf(
+            AgentEvent(threadId = t.id, type = "AUTO_RETRY", detail = "上游错误（RECOVERABLE），5 秒后自动续跑（第 1/2 次）", createdAt = now),
+            AgentEvent(threadId = t.id, type = "MODEL_ROTATE", detail = "续跑次数用完，自动换下一个候选模型", createdAt = now.plusSeconds(1)),
+            AgentEvent(threadId = t.id, type = "AUTO_CONTINUE", detail = "话没说完，3 秒后自动从断点接着写", createdAt = now.plusSeconds(2)),
+        )
+        val details = agentErrorDetails(t, rows)
+        assertEquals(3, details.size)
+        assertTrue(details[0], details[0].contains("5 秒后自动续跑"))
+        assertTrue(details[1], details[1].contains("自动换下一个候选模型"))
+        assertTrue(details[2], details[2].contains("从断点接着写"))
+    }
+
+    @Test
+    fun `只有落库的当前错误时仍然显示它`() {
+        val details = agentErrorDetails(thread("f", AgentThreadStatus.FAILED, error = "接口返回网页"), emptyList())
+        assertEquals(listOf("当前错误：接口返回网页"), details)
+    }
+
+    @Test
+    fun `同一失败原因再次发生时详情页默认展示最近那次`() {
+        val now = Instant.now()
+        val rows = listOf(
+            AgentEvent(threadId = "f", type = "FAILED", detail = "接口限流", createdAt = now),
+            AgentEvent(threadId = "f", type = "FAILED", detail = "工具执行失败", createdAt = now.plusSeconds(1)),
+            AgentEvent(threadId = "f", type = "FAILED", detail = "接口限流", createdAt = now.plusSeconds(2)),
+        )
+        val details = agentErrorDetails(thread("f", AgentThreadStatus.FAILED, error = "接口限流"), rows)
+
+        assertEquals(listOf("工具执行失败", "接口限流"), details)
     }
 
     @Test

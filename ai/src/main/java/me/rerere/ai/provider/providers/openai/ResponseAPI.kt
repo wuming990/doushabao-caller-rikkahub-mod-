@@ -59,6 +59,7 @@ import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.withKeyRetry
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
+import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.parseErrorDetail
 import me.rerere.ai.util.isKeyRetryableError
@@ -98,6 +99,8 @@ internal class ResponsesEndpoint(
      * - 二改：API Key 型 provider 传进来，换 key / 标记失败 / 重发都还能用。
      */
     val keyRotation: KeyRotation? = null,
+    // v1045：BPS 保留 configureRequest 已写入的账号鉴权，不用空 API key 覆盖。
+    val preserveConfiguredAuthorization: Boolean = false,
 )
 
 /**
@@ -125,7 +128,9 @@ internal class KeyRotation(
 
 class ResponseAPI(
     private val client: OkHttpClient,
-    private val keyRoulette: KeyRoulette = KeyRoulette.default()
+    private val keyRoulette: KeyRoulette = KeyRoulette.default(),
+    // v1044：Basis Points 用 task_id/turn_id/agent_iteration 识别会话，不是 Responses 的 prompt_cache_key。
+    private val rewriteRequestBody: (JsonObject) -> JsonObject = { it },
 ) : OpenAIImpl {
     override suspend fun generateText(
         providerSetting: ProviderSetting.OpenAI,
@@ -155,12 +160,12 @@ class ResponseAPI(
         messages: List<UIMessage>,
         params: TextGenerationParams
     ): TextGenerationResult = withContext(Dispatchers.IO) {
-        val requestBody = buildRequestBody(
+        val requestBody = rewriteRequestBody(buildRequestBody(
             capabilities = endpoint.capabilities,
             messages = messages,
             params = params,
             stream = false,
-        )
+        ))
 
         // v255/v290：密钥类错误自动换下一把 key；最多把密钥池轮完一遍。
         // 官方 3.1.0 把请求构造抽成 endpoint.configureRequest，这里复用它的头/鉴权，
@@ -176,7 +181,7 @@ class ResponseAPI(
                 .addHeader("Content-Type", "application/json")
                 .build()
 
-            Log.i(TAG, "generateText: ${json.encodeToString(requestBody)}")
+            logRequestBody(TAG, "generateText") { json.encodeToString(requestBody) }
 
             try {
                 // await() waits for the response headers; reading the body can still block.
@@ -206,12 +211,12 @@ class ResponseAPI(
         messages: List<UIMessage>,
         params: TextGenerationParams
     ): Flow<StreamChunk> = callbackFlow {
-        val requestBody = buildRequestBody(
+        val requestBody = rewriteRequestBody(buildRequestBody(
             capabilities = endpoint.capabilities,
             messages = messages,
             params = params,
             stream = true,
-        )
+        ))
 
         // v255/v290：密钥轮询状态（endpoint.keyRotation 为 null 时退化为单 key，与官方一致）。
         // emittedAny 记录本流是否已对用户吐出过内容 —— 吐过之后绝不换 key 重发（v285 规矩）。
@@ -231,7 +236,7 @@ class ResponseAPI(
         fun requestWithKey(key: String): Request =
             initialRequest.newBuilder().header("Authorization", "Bearer $key").build()
 
-        Log.i(TAG, "streamText: ${json.encodeToString(requestBody)}")
+        logRequestBody(TAG, "streamText") { json.encodeToString(requestBody) }
 
         val decoder = ResponseApiStreamDecoder()
 
@@ -332,7 +337,12 @@ class ResponseAPI(
             }
         }
 
-        activeEventSource = client.newEventSource(requestWithKey(rotation?.currentKey.orEmpty()), listener)
+        val firstRequest = if (rotation == null && endpoint.preserveConfiguredAuthorization) {
+            initialRequest
+        } else {
+            requestWithKey(rotation?.currentKey.orEmpty())
+        }
+        activeEventSource = client.newEventSource(firstRequest, listener)
 
         awaitClose {
             println("[awaitClose] 关闭eventSource ")

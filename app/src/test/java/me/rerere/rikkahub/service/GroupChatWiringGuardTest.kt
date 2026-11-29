@@ -529,7 +529,7 @@ class GroupChatWiringGuardTest {
 
         // 数据库版本没动
         val db = source(base + "data/db/AppDatabase.kt")
-        assertTrue("AppDatabase 必须保持 32（v1017 用户授权31升32）", db.contains("version = 32,"))
+        assertTrue("AppDatabase 必须保持 34（v1041 用户授权32升34）", db.contains("version = 34,"))
         val agentDb = source(base + "agent/db/AgentDatabase.kt")
         assertTrue("AgentDatabase 必须保持 3", agentDb.contains("version = 3,"))
     }
@@ -856,7 +856,7 @@ class GroupChatWiringGuardTest {
         // 就有它，而反向断言连注释一起算（手册 §7.3 记过两次同类事故，本轮第三次差点再踩）。
         // 要看就看数据库定义文件本身。
         val appDbSource = source(base + "data/db/AppDatabase.kt")
-        assertTrue("AppDatabase 必须仍是 32（v1017 用户授权31升32）", appDbSource.contains("version = 32,"))
+        assertTrue("AppDatabase 必须仍是 34（v1041 用户授权32升34）", appDbSource.contains("version = 34,"))
         // 审查位 v317 抓的 P2-3：原先这条「面板文件里不许出现 @Entity/Migration」近似恒真
         // （界面文件本来就不会有 Room 注解），只会给人"已经防住了"的错觉。
         // 换成直接钉两个数据库文件的版本号 —— 这才是「没动数据库」的权威判据。

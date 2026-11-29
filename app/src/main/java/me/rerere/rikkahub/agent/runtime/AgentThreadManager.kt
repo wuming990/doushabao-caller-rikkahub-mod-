@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -225,6 +226,12 @@ class AgentThreadManager(
 ) {
     private val jobs = ConcurrentHashMap<String, Job>()
     private val stopRequested = ConcurrentHashMap.newKeySet<String>()
+    // A later explicit stop invalidates a switch waiting for the old run to finish.
+    private val stopEpochs = ConcurrentHashMap<String, Long>()
+    // Serializes recording a stop with publishing a new job; never held across a suspend call.
+    private val launchOrder = Any()
+
+    private fun stopEpoch(threadId: String): Long = stopEpochs[threadId] ?: 0L
     private val mutex = Mutex()
 
     /**
@@ -297,7 +304,8 @@ class AgentThreadManager(
      * 它醒过来时看到的是刚被换人跑起来的线程，于是一巴掌把它拍回 STOPPED ——
      * 用户看到的就是「换了模型，结果它自己又停了」。
      */
-    private val stopFinalizeJobs = ConcurrentHashMap<String, Job>()
+    private data class StopCleanup(val run: Long?, val job: Job)
+    private val stopFinalizeJobs = ConcurrentHashMap<String, StopCleanup>()
 
     /**
      * v242：每条线程的「运行代次」。
@@ -559,25 +567,46 @@ class AgentThreadManager(
      * 3. 配合 spawn/resume 的 LAZY 启动，cancel 不再可能打空拳。
      */
     fun stop(threadId: String) {
-        stopRequested.add(threadId)
-        stopLatched.add(threadId)
-        // v242：喊停之后就不会再自动接着跑，把「马上会自己接着跑」的旗落下。
-        // 必须显式落：退避协程如果还没 start 就被 cancel，它的 finally 不会执行，
-        // 旗会永久挂着，让 awaitTerminal（wait_agents）白等到超时。
-        autoResumePlanned.remove(threadId)
-        autoRetryJobs.remove(threadId)?.cancel()
-        // v245：喊停之后这条线程不该再显示「刚刚还在动」，清掉活动记录
-        clearActivity(threadId)
-        clearStage(threadId)
-        val job = jobs[threadId]
-        job?.cancel()
-        // v241：收尾协程的句柄留下来，「中途换模型」要等它整个跑完才敢续跑
-        stopFinalizeJobs[threadId] = scope.launch {
-            withContext(NonCancellable) { runCatching { markStopping(threadId) } }
-            // 等待本身放在 NonCancellable 之外：等不到也没关系，下一步有兜底。
-            runCatching { withTimeoutOrNull(AGENT_STOP_FINALIZE_TIMEOUT_MILLIS) { job?.join() } }
-            withContext(NonCancellable) { runCatching { forceStopIfStillActive(threadId) } }
+        requestStop(threadId)
+    }
+
+    private fun requestStop(threadId: String, expectedEpoch: Long? = null, expectedRun: Long? = null): Long? {
+        val (stamp, job, cleanup) = synchronized(launchOrder) {
+            val before = stopEpoch(threadId)
+            if (expectedEpoch != null && (before != expectedEpoch || runEpoch[threadId] != expectedRun)) return null
+            val stamp = before + 1L
+            stopEpochs[threadId] = stamp
+            stopRequested.add(threadId)
+            stopLatched.add(threadId)
+            // v242：喊停之后就不会再自动接着跑，把「马上会自己接着跑」的旗落下。
+            // 必须显式落：退避协程如果还没 start 就被 cancel，它的 finally 不会执行，
+            // 旗会永久挂着，让 awaitTerminal（wait_agents）白等到超时。
+            autoResumePlanned.remove(threadId)
+            autoRetryJobs.remove(threadId)?.cancel()
+            // v245：喊停之后这条线程不该再显示「刚刚还在动」，清掉活动记录
+            clearActivity(threadId)
+            clearStage(threadId)
+            val job = jobs[threadId]
+            // v241：收尾协程的句柄留下来，「中途换模型」要等它整个跑完才敢续跑
+            val run = runEpoch[threadId]
+            val existing = stopFinalizeJobs[threadId]
+            val cleanup = if (existing != null && existing.run == run) {
+                existing.job
+            } else {
+                scope.launch(start = CoroutineStart.LAZY) {
+                    withContext(NonCancellable) { runCatching { markStopping(threadId, run) } }
+                    // 等待本身放在 NonCancellable 之外：等不到也没关系，下一步有兜底。
+                    runCatching { withTimeoutOrNull(AGENT_STOP_FINALIZE_TIMEOUT_MILLIS) { job?.join() } }
+                    withContext(NonCancellable) {
+                        runCatching { forceStopIfStillActive(threadId, run, matchRun = true) }
+                    }
+                }.also { stopFinalizeJobs[threadId] = StopCleanup(run, it) }
+            }
+            Triple(stamp, job, cleanup)
         }
+        job?.cancel()
+        cleanup.start()
+        return stamp
     }
 
     fun threadsFlow(conversationId: String): Flow<List<AgentThread>> =
@@ -628,8 +657,27 @@ class AgentThreadManager(
         // false（默认）= 用户手动点「继续输出」/换模型继续 —— 轮次清零，重新从候选链第一棒开始。
         keepModelRotation: Boolean = false,
     ): AgentThread? {
+        val expectedRun = runEpoch[threadId]
+        val expectedStop = stopEpoch(threadId)
         if (!keepModelRotation) resetResumeModelRound(threadId)
+        return resumeInternal(
+            threadId, extraInstruction, expectedEpoch = expectedRun,
+            expectedStopEpoch = expectedStop, automatic = keepModelRotation,
+        )
+    }
+
+    private suspend fun resumeInternal(
+        threadId: String,
+        extraInstruction: String?,
+        switchModelId: String? = null,
+        expectedEpoch: Long?,
+        expectedStopEpoch: Long,
+        automatic: Boolean = false,
+    ): AgentThread? {
+        val caller = currentCoroutineContext()[Job]
         mutex.withLock {
+            if (runEpoch[threadId] != expectedEpoch || stopEpoch(threadId) != expectedStopEpoch) return null
+            if (automatic && threadId in stopLatched) return null
             val thread = repository.thread(threadId) ?: return null
             if (!thread.canResume) return null
             // v235：防呆上限。坏掉的上游 + 自动重试可能把线程拖进无限循环。
@@ -643,12 +691,10 @@ class AgentThreadManager(
             if (!agentHasCapacity(repository.activeCount(), maxConcurrent)) {
                 throw AgentLimitReachedException(maxConcurrent)
             }
-            extraInstruction?.takeIf { it.isNotBlank() }?.let {
-                repository.insertMessage(
-                    AgentMessage(threadId = threadId, role = "user", content = it)
-                )
-            }
+            if (switchModelId != null) resetResumeModelRound(threadId)
+            val instruction = extraInstruction?.takeIf { it.isNotBlank() }
             val revived = thread.copy(
+                modelId = switchModelId ?: thread.modelId,
                 status = AgentThreadStatus.QUEUED,
                 error = null,
                 finishedAt = null,
@@ -656,22 +702,61 @@ class AgentThreadManager(
                 truncated = false,
                 resumeCount = thread.resumeCount + 1,
             )
-            repository.updateThread(revived)
-            stopRequested.remove(threadId)
-            // v236：明确要求继续，解除长效停止标记
-            stopLatched.remove(threadId)
-            // v242：已经真的跑起来了，「马上会自己接着跑」的旗可以落下
-            autoResumePlanned.remove(threadId)
-            // v236：同 spawn，先登记再启动，消除「刚续跑就点停止」的竞态
-            // v242：新一代运行 —— 旧那一代醒过来时不许再写状态（详见 runEpoch 注释）
-            val epoch = nextRunEpoch(threadId)
-            val job = scope.launch(start = CoroutineStart.LAZY) {
-                runThread(threadId, resume = true, epoch = epoch)
+            // Room writes may suspend. Stop/close cannot act on the staged row before we
+            // either publish its job or restore the old row, without ever holding launchOrder across I/O.
+            val started = statusMutex.withLock {
+                if (repository.thread(threadId) != thread ||
+                    stopEpoch(threadId) != expectedStopEpoch || caller?.isActive == false
+                ) return null
+                withContext(NonCancellable) {
+                    repository.updateThread(revived)
+                    val launched = registerAndStartResumeJob(threadId, expectedStopEpoch, caller, instruction, automatic)
+                    if (!launched) repository.updateThread(thread)
+                    launched
+                }
             }
-            jobs[threadId] = job
-            job.start()
+            if (!started) return null
+            if (switchModelId != null) {
+                emitEvent(
+                    threadId,
+                    "MODEL_SWITCHED",
+                    "用户手动换模型续跑：${thread.modelId ?: "（原为跟随设置）"} → $switchModelId" +
+                        "（已产出内容全部保留，从中断处接着写）",
+                )
+            }
             return revived
         }
+    }
+
+    private fun registerAndStartResumeJob(
+        threadId: String,
+        expectedStopEpoch: Long,
+        caller: Job?,
+        instruction: String?,
+        automatic: Boolean,
+    ): Boolean = synchronized(launchOrder) {
+        if (scope.coroutineContext[Job]?.isActive == false || caller?.isActive == false ||
+            stopEpoch(threadId) != expectedStopEpoch || (automatic && threadId in stopLatched)
+        ) return false
+        if (!automatic) {
+            // v236：明确要求继续，解除长效停止标记
+            // 自动续跑不能清掉用户停止。
+            stopLatched.remove(threadId)
+            stopRequested.remove(threadId)
+        }
+        // v242：已经真的跑起来了，「马上会自己接着跑」的旗可以落下
+        autoResumePlanned.remove(threadId)
+        // v236：同 spawn，先登记再启动，消除「刚续跑就点停止」的竞态
+        // v242：新一代运行 —— 旧那一代醒过来时不许再写状态（详见 runEpoch 注释）
+        val epoch = nextRunEpoch(threadId)
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            runThread(threadId, resume = true, epoch = epoch, resumeInstruction = instruction)
+        }
+        jobs[threadId] = job
+        // Stop can observe either no committed launch, or the already started job to cancel.
+        val launched = job.start()
+        if (!launched) jobs.remove(threadId, job)
+        launched
     }
 
     /**
@@ -687,11 +772,11 @@ class AgentThreadManager(
      *
      * ## 语义
      *
-     * 把 [modelId] 写进线程（于是它成为候选链的第一棒），然后照常续跑 ——
+     * 通过续跑校验后，把 [modelId] 和排队状态一起写进线程（于是它成为候选链的第一棒）——
      * **已产出的内容全部保留**，模型从中断处接着写。备用模型链、每模型重试、
      * 自动续跑三套机制都照常生效，只是起点换了人。
      *
-     * 与 [resume] 的唯一差别就是"先把模型钉死再跑"，所有前置校验都复用 [resume]。
+     * 与 [resume] 共享前置校验；未启动时不改原模型。
      */
     /**
      * v243：给工具层查「这个模型编号在设置里到底存不存在」。
@@ -710,6 +795,7 @@ class AgentThreadManager(
         extraInstruction: String? = null,
     ): AgentThread? {
         if (modelId.isBlank()) return null
+        val (expectedRun, expectedStopEpoch) = synchronized(launchOrder) { runEpoch[threadId] to stopEpoch(threadId) }
         // v242：先确认这个模型真的存在，再动线程。
         // 旧行为是「照样钉上去」：候选链解析时找不到就静默跳过，回落到原模型，
         // 于是事件流写着「已换成 xxx」、回执还是成功，实际一点没换（真机实测）。
@@ -722,22 +808,36 @@ class AgentThreadManager(
             )
             return null
         }
-        // 注意：mutex 不可重入，这里必须先释放再调 resume，否则死锁。
-        val previous = mutex.withLock {
+        return resumeWithValidatedModel(threadId, modelId, extraInstruction, expectedRun, expectedStopEpoch)
+    }
+
+    private suspend fun resumeWithValidatedModel(
+        threadId: String,
+        modelId: String,
+        extraInstruction: String?,
+        expectedRun: Long?,
+        expectedStopEpoch: Long,
+    ): AgentThread? {
+        // 注意：mutex 不可重入，先释放它再等待或调用 resumeInternal，以免死锁。
+        // 失败状态会先写入，再清理旧任务。等收尾时不持锁，避免阻住其它线程。
+        val (previousJob, previousStop) = mutex.withLock {
             val thread = repository.thread(threadId) ?: return null
             if (!thread.canResume) return null
-            if (thread.modelId != modelId) {
-                repository.updateThread(thread.copy(modelId = modelId))
+            synchronized(launchOrder) {
+                if (runEpoch[threadId] != expectedRun || stopEpoch(threadId) != expectedStopEpoch) return null
+                jobs[threadId] to stopFinalizeJobs[threadId]?.job
             }
-            thread.modelId
         }
-        emitEvent(
-            threadId,
-            "MODEL_SWITCHED",
-            "用户手动换模型续跑：${previous ?: "（原为跟随设置）"} → $modelId" +
-                "（已产出内容全部保留，从中断处接着写）",
-        )
-        return resume(threadId, extraInstruction)
+        if (previousJob != null || previousStop != null) {
+            val finished = withTimeoutOrNull(AGENT_MODEL_SWITCH_WAIT_MILLIS) {
+                previousJob?.join()
+                previousStop?.join()
+                true
+            }
+            if (finished != true) return null
+        }
+        // 重新核对代次和状态，不能让已经过时的换模型覆盖后一轮或后点的停止。
+        return resumeInternal(threadId, extraInstruction, modelId, expectedRun, expectedStopEpoch)
     }
 
     /**
@@ -760,6 +860,9 @@ class AgentThreadManager(
         extraInstruction: String? = null,
     ): AgentThread? {
         if (modelId.isBlank()) return null
+        // Keep the run this action started against, even across validation and stop cleanup.
+        val (expectedRun, initialStopEpoch) = synchronized(launchOrder) { runEpoch[threadId] to stopEpoch(threadId) }
+        var expectedStopEpoch = initialStopEpoch
         val current = repository.thread(threadId) ?: return null
         // v242：模型不存在就**什么都不要动**。
         // 这道校验必须在 stop 之前：否则先把正在跑的那次生成停掉，才发现模型是假的，
@@ -779,13 +882,13 @@ class AgentThreadManager(
                 "MODEL_SWITCH_PENDING",
                 "正在停下当前这次生成，准备换模型接着跑（已产出内容全部保留）",
             )
-            stop(threadId)
+            expectedStopEpoch = requestStop(threadId, expectedStopEpoch, expectedRun) ?: return null
             // v241：必须等「停止收尾协程」整个跑完，而不只是等状态变成终态。
             // 那个协程最后会调 forceStopIfStillActive，它看到活着的线程就强制标 STOPPED；
             // 不等它就续跑的话，刚换人跑起来的线程会被它一巴掌拍回 STOPPED。
             runCatching {
                 withTimeoutOrNull(AGENT_MODEL_SWITCH_WAIT_MILLIS) {
-                    stopFinalizeJobs[threadId]?.join()
+                    stopFinalizeJobs[threadId]?.job?.join()
                 }
             }
             val settled = withTimeoutOrNull(AGENT_MODEL_SWITCH_WAIT_MILLIS) {
@@ -803,24 +906,24 @@ class AgentThreadManager(
                 )
                 return null
             }
-            // 换模型是用户的明确意图，不能被「防止停止后自己复活」那道闸挡住
-            stopLatched.remove(threadId)
-            stopRequested.remove(threadId)
+            // 换模型是用户的明确意图，但只有这次请求真的登记后才解除旧停止闩锁。
         }
-        return resumeWithModel(threadId, modelId, extraInstruction)
+        return resumeWithValidatedModel(threadId, modelId, extraInstruction, expectedRun, expectedStopEpoch)
     }
 
     /** 关闭已完成线程（仅终态可关闭；CLOSED 只表示关闭，不删除记录） */
-    suspend fun close(threadId: String): Boolean {
-        val thread = repository.thread(threadId) ?: return false
-        if (!thread.status.isTerminal) return false
-        // v242：关掉的线程不会再自己跑起来，落旗（否则 wait_agents 会一直等它复活）
-        autoResumePlanned.remove(threadId)
-        // v245：关闭后不再需要活动记录
-        clearActivity(threadId)
-        clearStage(threadId)
-        repository.updateThread(thread.copy(status = AgentThreadStatus.CLOSED))
-        return true
+    suspend fun close(threadId: String): Boolean = mutex.withLock {
+        statusMutex.withLock {
+            val thread = repository.thread(threadId) ?: return false
+            if (!thread.status.isTerminal) return false
+            // v242：关掉的线程不会再自己跑起来，落旗（否则 wait_agents 会一直等它复活）
+            autoResumePlanned.remove(threadId)
+            // v245：关闭后不再需要活动记录
+            clearActivity(threadId)
+            clearStage(threadId)
+            repository.updateThread(thread.copy(status = AgentThreadStatus.CLOSED))
+            true
+        }
     }
 
     /** 等待若干线程到达终态；超时返回当前状态快照（不抛异常） */
@@ -898,9 +1001,10 @@ class AgentThreadManager(
     }
 
     /** v222：写入「正在停止」过渡态（条件写，绝不覆盖终态） */
-    private suspend fun markStopping(threadId: String) {
+    private suspend fun markStopping(threadId: String, expectedRun: Long?) {
         statusMutex.withLock {
             val current = repository.thread(threadId) ?: return@withLock
+            if (runEpoch[threadId] != expectedRun) return@withLock
             if (!current.status.isActive) return@withLock
             if (current.status == AgentThreadStatus.STOPPING) return@withLock
             repository.updateThread(current.copy(status = AgentThreadStatus.STOPPING))
@@ -953,9 +1057,10 @@ class AgentThreadManager(
      *
      * @return 是否真的强制写了（用于决定要不要发事件，避免正常路径下多一条噪音）
      */
-    private suspend fun forceStopIfStillActive(threadId: String) {
+    private suspend fun forceStopIfStillActive(threadId: String, expectedRun: Long? = null, matchRun: Boolean = false) {
         val forced = statusMutex.withLock {
             val current = repository.thread(threadId) ?: return@withLock false
+            if (matchRun && runEpoch[threadId] != expectedRun) return@withLock false
             if (current.status.isTerminal) return@withLock false
             repository.updateThread(
                 current.copy(status = AgentThreadStatus.STOPPED, finishedAt = Instant.now())
@@ -969,8 +1074,12 @@ class AgentThreadManager(
                 "已停止（线程未能在 ${AGENT_STOP_FINALIZE_TIMEOUT_MILLIS / 1000} 秒内自行收尾，" +
                     "已按停止处理；可点「继续输出」接着跑）",
             )
-            jobs.remove(threadId)
-            stopRequested.remove(threadId)
+            synchronized(launchOrder) {
+                if (!matchRun || runEpoch[threadId] == expectedRun) {
+                    jobs.remove(threadId)
+                    stopRequested.remove(threadId)
+                }
+            }
         }
     }
 
@@ -1112,6 +1221,8 @@ class AgentThreadManager(
         // v242：兜底再立一次旗（catch 分支已立过），退出时统一在 finally 里落下
         autoResumePlanned.add(threadId)
         // v236：先登记句柄再启动，这样用户在退避窗口里点停止一定能掐到它
+        val scheduledRun = runEpoch[threadId]
+        val scheduledStop = stopEpoch(threadId)
         val job = scope.launch(start = CoroutineStart.LAZY) {
           try {
             // v241：次数上限改由用户在设置里定。0 = 完全不自动续跑。
@@ -1163,8 +1274,10 @@ class AgentThreadManager(
             }
             // v304：若本轮已经换过模型，让这一趟从那个候选开始（后端读完即清）
             applyResumeModelRound(threadId)
-            val revived = runCatching { resume(threadId, keepModelRotation = true) }
-                .onFailure {
+            val revived = runCatching {
+                resumeInternal(threadId, null, expectedEpoch = scheduledRun, expectedStopEpoch = scheduledStop, automatic = true)
+            }.onFailure {
+                    if (it is CancellationException) throw it
                     emitEvent(
                         threadId,
                         "AUTO_RETRY_FAILED",
@@ -1206,6 +1319,8 @@ class AgentThreadManager(
         }
         // v242：兜底再立一次旗，退出时统一在 finally 里落下
         autoResumePlanned.add(threadId)
+        val scheduledRun = runEpoch[threadId]
+        val scheduledStop = stopEpoch(threadId)
         val job = scope.launch(start = CoroutineStart.LAZY) {
           try {
             // v241：与自动重试共用「自动续跑次数」这一个设置项，0 = 完全不自动接
@@ -1259,8 +1374,10 @@ class AgentThreadManager(
             }
             // v304：若本轮已经换过模型，让这一趟从那个候选开始（后端读完即清）
             applyResumeModelRound(threadId)
-            val revived = runCatching { resume(threadId, keepModelRotation = true) }
-                .onFailure {
+            val revived = runCatching {
+                resumeInternal(threadId, null, expectedEpoch = scheduledRun, expectedStopEpoch = scheduledStop, automatic = true)
+            }.onFailure {
+                    if (it is CancellationException) throw it
                     emitEvent(
                         threadId,
                         "AUTO_CONTINUE_FAILED",
@@ -1546,7 +1663,7 @@ class AgentThreadManager(
         }
     }.let { if (it.length > AGENT_PIPELINE_CARRY_MAX_CHARS) it.take(AGENT_PIPELINE_CARRY_MAX_CHARS) else it }
 
-    private suspend fun runThread(threadId: String, resume: Boolean = false, epoch: Long) {
+    private suspend fun runThread(threadId: String, resume: Boolean = false, epoch: Long, resumeInstruction: String? = null) {
         try {
             // v236：整个函数体都包进 try。
             //
@@ -1567,6 +1684,9 @@ class AgentThreadManager(
                 return
             }
 
+            if (resumeInstruction != null) {
+                repository.insertMessage(AgentMessage(threadId = threadId, role = "user", content = resumeInstruction))
+            }
             mutate(threadId) {
                 it.copy(
                     status = AgentThreadStatus.RUNNING,

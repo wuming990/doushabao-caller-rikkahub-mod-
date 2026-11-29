@@ -231,7 +231,7 @@ class GeminiWebLoginLogicTest {
     }
 
     @Test
-    fun `粘贴内容仍能规范化成三个键`() {
+    fun `捕获与规整不再裁掉完整会话的额外键`() {
         // 一键登录抓到的原始 Cookie 头要能喂给既有的规范化函数，产出供应商真正使用的形态；
         // 这条断言把两个组件的接缝钉住，防止哪天只改一边。
         val harvested = GeminiWebLogin.mergeCookieHeaders(
@@ -239,7 +239,7 @@ class GeminiWebLoginLogicTest {
         )
         val normalized = normalizeGeminiWebCookie(harvested ?: "无")
         check(normalized != null) { "规范化失败，一键登录抓到的 Cookie 会直接丢掉" }
-        assertEquals(3, normalized.split("; ").size)
-        assertFalse("无关键必须继续被丢掉，少一点指纹", normalized.contains("NID"))
+        assertEquals(4, normalized.split("; ").size)
+        assertTrue("v1051：保留同一会话的完整键值", normalized.contains("NID=noise"))
     }
 }

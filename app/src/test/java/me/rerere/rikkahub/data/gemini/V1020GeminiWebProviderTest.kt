@@ -33,6 +33,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import okio.buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -100,7 +101,7 @@ class V1020GeminiWebProviderTest {
         val rpc = Json.Default.parseToJsonElement(formValues(request).getValue("f.req"))
             .jsonArray[0].jsonArray[0].jsonArray
         assertEquals("otAQ7b", rpc[0].jsonPrimitive.content)
-        assertEquals("[]", rpc[1].jsonPrimitive.content)
+        assertEquals("[1]", rpc[1].jsonPrimitive.content)
         assertEquals(JsonNull, rpc[2])
         assertEquals("generic", rpc[3].jsonPrimitive.content)
     }
@@ -804,6 +805,190 @@ class V1020GeminiWebProviderTest {
         assertTrue(models.single().supportsReasoning(listOf(setting().copy(models = models))))
     }
 
+    // v1043: in-memory PNG; every request is intercepted, never sent to Google.
+    private val pngPart = UIMessagePart.Image("data:image/png;base64," +
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQVDIGAACuAGcVHqFfAAAAAElFTkSuQmCC")
+
+    @Test
+    fun `v1043 image and text send image bytes and attach returned reference`() = runBlocking {
+        val f = fixture(uploadHttpCode = 200)
+        val message = userMessage("看图").copy(parts = listOf(UIMessagePart.Text("看图"), pngPart))
+        f.provider.streamText(setting(), listOf(message), params(model())).toList()
+        val uploads = f.requests.filter { it.url.host != HOST }
+        assertEquals("must upload the selected image, not just send text", 1, uploads.size)
+        val raw = Buffer().also { uploads.single().body!!.writeTo(it) }.readByteString()
+        val bytes = java.util.Base64.getDecoder().decode(pngPart.url.substringAfter(','))
+        assertTrue("image bytes missing from upload", raw.indexOf(okio.ByteString.of(*bytes)) >= 0)
+        val inner = requestInner(f.requests.single { it.url.encodedPath == STREAM_PATH })[0].jsonArray
+        assertEquals("看图", inner[0].jsonPrimitive.content)
+        val file = inner[3].jsonArray.single().jsonArray
+        assertEquals("/contrib_service/ttl_1d/fixture-1", file[0].jsonArray.single().jsonPrimitive.content)
+        assertTrue(file[1].jsonPrimitive.content.isNotBlank())
+        assertNull(uploads.single().header("Cookie")); assertNull(uploads.single().header("Authorization"))
+        assertFalse(inner.toString().contains("data:image"))
+    }
+
+    @Test
+    fun `v1043 image alone can reach generation`() = runBlocking {
+        val f = fixture(uploadHttpCode = 200)
+        val message = userMessage("").copy(parts = listOf(pngPart))
+        val err = captureFailure { f.provider.streamText(setting(), listOf(message), params(model())).toList() }
+        assertNull("image-only input must not be rejected as empty: $err", err)
+        assertTrue(requestInner(f.requests.single { it.url.encodedPath == STREAM_PATH })[0].jsonArray[3] is JsonArray)
+    }
+
+    @Test
+    fun `v1043 rejected image never silently sends a text-only request`() = runBlocking {
+        val f = fixture(uploadHttpCode = 503)
+        val message = userMessage("看图").copy(parts = listOf(UIMessagePart.Text("看图"), pngPart))
+        val err = captureFailure { f.provider.streamText(setting(), listOf(message), params(model())).toList() }
+        assertNotNull("upload failure must surface", err)
+        assertTrue("must not post the prompt after failed upload", f.requests.none { it.url.encodedPath == STREAM_PATH })
+    }
+
+    @Test
+    fun `v1043 text-only conversation keeps original wire shape`() = runBlocking {
+        val f = fixture()
+        collect(f)
+        assertTrue(f.requests.all { it.url.host == HOST })
+        val inner = requestInner(f.requests.single { it.url.encodedPath == STREAM_PATH })[0].jsonArray
+        assertEquals("test", inner[0].jsonPrimitive.content)
+        assertEquals(JsonNull, inner[3])
+    }
+
+    @Test
+    fun `v1043 historical local image is attached and retains its place in conversation`() = runBlocking {
+        val root = java.nio.file.Files.createTempDirectory("web-image-fixture").toFile()
+        val file = root.resolve("selected image.png")
+        file.writeBytes(java.util.Base64.getDecoder().decode(pngPart.url.substringAfter(',')))
+        val f = fixture(uploadHttpCode = 200, trustedImageRoots = listOf(root))
+        val old = userMessage("较早截图").copy(parts = userMessage("较早截图").parts + UIMessagePart.Image(file.toURI().toString()))
+        val fresh = userMessage("新截图").copy(parts = userMessage("新截图").parts + pngPart)
+        f.provider.streamText(setting(), listOf(old, UIMessage.assistant("之前的回答"), fresh), params(model())).toList()
+        val request = requestInner(f.requests.single { it.url.encodedPath == STREAM_PATH })[0].jsonArray
+        assertEquals(listOf("image-1.png", "image-2.png"), request[3].jsonArray.map { it.jsonArray[1].jsonPrimitive.content })
+        val prompt = request[0].jsonPrimitive.content
+        assertTrue(prompt.indexOf("image-1.png") in 1 until prompt.indexOf("之前的回答"))
+        assertTrue(prompt.indexOf("image-2.png") > prompt.indexOf("之前的回答"))
+        assertFalse(prompt.contains(file.absolutePath))
+    }
+
+    @Test
+    fun `v1043 missing historical photos do not break followup or fetch external links`() = runBlocking {
+        val f = fixture(uploadHttpCode = 200)
+        val old = userMessage("旧图").copy(parts = listOf(UIMessagePart.Image("file:///lost.png"), UIMessagePart.Image("https://example.invalid/old.png")))
+        f.provider.streamText(setting(), listOf(old, userMessage("继续聊")), params(model())).toList()
+        assertTrue(f.requests.all { it.url.host == HOST })
+        val request = requestInner(f.requests.single { it.url.encodedPath == STREAM_PATH })[0].jsonArray
+        assertEquals(JsonNull, request[3]); assertTrue(request[0].jsonPrimitive.content.contains("旧图片不可用"))
+        assertFalse(request[0].jsonPrimitive.content.contains("example.invalid"))
+    }
+
+    @Test
+    fun `v1043 missing newly selected photo fails before generation`() = runBlocking {
+        val f = fixture(uploadHttpCode = 200)
+        val selected = userMessage("新图").copy(parts = listOf(UIMessagePart.Image("file:///lost.png")))
+        val err = captureFailure { f.provider.streamText(setting(), listOf(selected), params(model())).toList() }
+        assertTrue(err?.message.orEmpty().contains("重新选择")); assertTrue(f.requests.none { it.url.encodedPath == STREAM_PATH })
+    }
+
+    @Test
+    fun `v1043 upload client removes both kinds of logging without changing source client`() {
+        val requestLogger = me.rerere.rikkahub.data.ai.RequestLoggingInterceptor()
+        val headerLogger = okhttp3.logging.HttpLoggingInterceptor()
+        val source = OkHttpClient.Builder().addNetworkInterceptor(requestLogger).addInterceptor(headerLogger).build()
+        val upload = geminiImageUploadClient(source)
+        assertTrue(source.networkInterceptors.contains(requestLogger))
+        assertTrue(source.interceptors.contains(headerLogger))
+        assertFalse(upload.networkInterceptors.contains(requestLogger))
+        assertFalse(upload.interceptors.contains(headerLogger))
+        assertFalse(upload.followRedirects)
+        assertFalse(upload.retryOnConnectionFailure)
+    }
+
+    @Test
+    fun `v1043 oversized upload receipt is refused instead of buffered`() = runBlocking {
+        val huge = "/contrib_service/ttl_1d/" + "x".repeat(70 * 1024)
+        val request = okhttp3.Request.Builder().url("https://content-push.googleapis.com/upload").build()
+        val response = okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_2)
+            .code(200).message("OK").body(huge.toResponseBody("text/plain".toMediaType())).build()
+        val err = captureFailure { parseGeminiImageRef(response) }
+        assertTrue("oversized receipt must be refused", err is IllegalArgumentException)
+    }
+
+    @Test
+    fun `v1043 interrupted receipt read is not masked as an invalid receipt`() = runBlocking {
+        val request = okhttp3.Request.Builder().url("https://content-push.googleapis.com/upload").build()
+        val broken = object : okhttp3.ResponseBody() {
+            override fun contentType(): okhttp3.MediaType? = null
+            override fun contentLength() = -1L
+            override fun source(): okio.BufferedSource = (object : okio.Source {
+                override fun read(sink: okio.Buffer, byteCount: Long): Long = throw java.io.IOException("read interrupted")
+                override fun close() {}
+                override fun timeout(): okio.Timeout = okio.Timeout.NONE
+            }).buffer()
+        }
+        val response = okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_2)
+            .code(200).message("OK").body(broken).build()
+        val err = captureFailure { parseGeminiImageRef(response) }
+        assertTrue("a broken read must stay a read error, not a fake image problem: $err", err is java.io.IOException)
+    }
+
+    // v1044：审查位抓到的真问题——备份导入（ChatboxImporter.kt:447-454、DeepSeekImporter.kt:126）
+    // 会把备份里的 url 原样变成用户图片，data: 的 HEIC/AVIF 确实进得来。
+    // FileEncoder 的 data: 分支只透传不转码（FileEncoder.kt:70-73），所以必须先落盘再复用
+    // file:// 那条已验证的转码管线；没有临时目录时明确拒绝，绝不把 HEIC 原样发给网页通道。
+    @Test
+    fun `v1044 in-memory heic and avif go through the file converter and leave no temp file`() {
+        fun marker(brand: String) = byteArrayOf(0, 0, 0, 24) +
+            "ftyp".toByteArray(Charsets.US_ASCII) + brand.toByteArray(Charsets.US_ASCII) + ByteArray(4)
+
+        val tempDir = java.nio.file.Files.createTempDirectory("gemini-temp").toFile()
+        assertTrue("测试用临时目录必须能创建并列出", tempDir.isDirectory && tempDir.list() != null)
+        for ((mime, brand) in listOf(
+            "image/heic" to "heic",
+            "image/heif" to "heif",
+            "image/avif" to "avif",
+        )) {
+            val dataUrl = "data:$mime;base64," +
+                java.util.Base64.getEncoder().encodeToString(marker(brand))
+            // 没给临时目录：必须在落盘之前就拒绝。用「不是转码失败」证明它压根没进过转码分支。
+            val noDir = runCatching {
+                buildGeminiImageUpload(UIMessagePart.Image(dataUrl), 1, emptyList(), "push-1")
+            }.exceptionOrNull()
+            assertTrue(
+                "$mime must be refused before touching disk, got: $noDir",
+                noDir is GeminiImageUnavailable && noDir !is GeminiImageConvertFailed,
+            )
+            // 给了临时目录：必须真的进入转码管线。JVM 没有 Android 解码器，转码必然失败，
+            // 所以断言失败发生在「转码阶段」——GeminiImageConvertFailed 只在落盘并调用
+            // convertWithFileEncoder 之后才可能出现，这条断言不是永远为真。
+            val withDir = runCatching {
+                buildGeminiImageUpload(UIMessagePart.Image(dataUrl), 1, emptyList(), "push-1", tempDir)
+            }.exceptionOrNull()
+            assertTrue("$mime must reach the converter, got: $withDir", withDir is GeminiImageConvertFailed)
+        }
+        val leaked = tempDir.list()
+        assertTrue("temp files must not leak: ${leaked?.toList()}", leaked != null && leaked.isEmpty())
+
+        // 声明与实际字节不符（伪装成 png 的 HEIC）必须在落盘之前就被拒，不产生临时文件、也不进转码。
+        val mismatched = "data:image/png;base64," +
+            java.util.Base64.getEncoder().encodeToString(marker("heic"))
+        val mismatchErr = runCatching {
+            buildGeminiImageUpload(UIMessagePart.Image(mismatched), 1, emptyList(), "push-1", tempDir)
+        }.exceptionOrNull()
+        assertTrue(
+            "a mismatched declaration must be refused before the converter, got: $mismatchErr",
+            mismatchErr is GeminiImageUnavailable && mismatchErr !is GeminiImageConvertFailed,
+        )
+        val afterMismatch = tempDir.list()
+        assertTrue(
+            "a mismatched declaration must not touch the disk: ${afterMismatch?.toList()}",
+            afterMismatch != null && afterMismatch.isEmpty(),
+        )
+        tempDir.deleteRecursively()
+    }
+
     private fun renderedText(chunks: List<StreamChunk>): String {
         val handler = StreamChunkHandler()
         var messages = listOf(UIMessage(role = MessageRole.ASSISTANT, parts = emptyList()))
@@ -837,11 +1022,16 @@ class V1020GeminiWebProviderTest {
         modelsForCookie: ((String) -> List<JsonArray>)? = null,
         appFailure: Throwable? = null,
         streamSuffix: String = "",
+        uploadHttpCode: Int? = null,
+        trustedImageRoots: List<java.io.File> = emptyList(),
     ): Fixture {
         val requests = CopyOnWriteArrayList<Request>()
         val client = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
             val request = chain.request()
             requests += request
+            if (uploadHttpCode != null && request.url.host == "content-push.googleapis.com" && request.url.encodedPath == "/upload") {
+                return@Interceptor response(request, uploadHttpCode, if (uploadHttpCode == 200) "/contrib_service/ttl_1d/fixture-1" else "fixture failure")
+            }
             check(request.url.host == HOST) { "Unexpected network host: ${request.url.host}" }
             when (request.url.encodedPath) {
                 APP_PATH -> {
@@ -861,7 +1051,7 @@ class V1020GeminiWebProviderTest {
                 else -> error("Unexpected network URL: ${request.url}")
             }
         }).build()
-        return Fixture(GeminiWebProvider(client, Json.Default), requests)
+        return Fixture(GeminiWebProvider(client, Json.Default, trustedImageRoots), requests)
     }
 
     private suspend fun collect(

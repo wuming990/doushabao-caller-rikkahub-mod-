@@ -23,6 +23,8 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.files.saveUploadFromBytes
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.sync.importer.ChatboxImporter
+import me.rerere.rikkahub.data.sync.importer.DeepSeekImportResult
+import me.rerere.rikkahub.data.sync.importer.DeepSeekMigrator
 import me.rerere.rikkahub.data.sync.importer.CherryStudioProviderImporter
 import me.rerere.rikkahub.data.sync.webdav.WebDavBackupItem
 import me.rerere.rikkahub.data.sync.webdav.WebDavSync
@@ -41,6 +43,7 @@ class BackupVM(
     private val s3Sync: S3Sync,
     private val conversationRepository: ConversationRepository,
     private val filesManager: FilesManager,
+    private val deepSeekMigrator: DeepSeekMigrator,
     // v302：本地导入/导出改跑在应用级作用域，需要 Context 才能读写用户选中的文件
     private val context: Context,
     private val appScope: AppScope,
@@ -122,6 +125,7 @@ class BackupVM(
     // 会以 ForgottenCoroutineScopeException（"rememberCoroutineScope left the composition"）取消它，
     // 再被 runCatching 当成"恢复失败"报出来 —— 官方备份导入失败就是这么来的。
     fun importFrom(sourceUri: Uri, kind: LocalTransferKind) = beginLocalTransfer(kind) {
+        var deepSeekResult: DeepSeekImportResult? = null
         val file = copyToCache(sourceUri, "import")
         try {
             withContext(Dispatchers.IO) {
@@ -129,6 +133,7 @@ class BackupVM(
                     LocalTransferKind.IMPORT_LOCAL -> restoreFromLocalFile(file)
                     LocalTransferKind.IMPORT_CHATBOX -> restoreFromChatBox(file)
                     LocalTransferKind.IMPORT_CHERRY -> restoreFromCherryStudio(file)
+                    LocalTransferKind.IMPORT_DEEPSEEK -> { deepSeekResult = deepSeekMigrator.import(file) }
                     LocalTransferKind.EXPORT -> Unit
                 }
             }
@@ -136,7 +141,11 @@ class BackupVM(
             file.delete()
         }
         // 导入完成后统一提示重启（保持官方行为：本地整包恢复必须重启才生效）
-        kind != LocalTransferKind.EXPORT
+        LocalTransferState.Done(
+            kind,
+            needsRestart = kind != LocalTransferKind.EXPORT && kind != LocalTransferKind.IMPORT_DEEPSEEK,
+            deepSeekResult = deepSeekResult,
+        )
     }
 
     fun exportTo(targetUri: Uri) = beginLocalTransfer(LocalTransferKind.EXPORT) {
@@ -150,7 +159,7 @@ class BackupVM(
         } finally {
             file.delete()
         }
-        false
+        LocalTransferState.Done(LocalTransferKind.EXPORT, needsRestart = false)
     }
 
     /** 结果已经报告给用户后清掉，避免回到本页时重复弹提示。 */
@@ -158,7 +167,7 @@ class BackupVM(
         _localTransfer.value = LocalTransferState.Idle
     }
 
-    private fun beginLocalTransfer(kind: LocalTransferKind, work: suspend () -> Boolean) {
+    private fun beginLocalTransfer(kind: LocalTransferKind, work: suspend () -> LocalTransferState.Done) {
         if (_localTransfer.value is LocalTransferState.Running) {
             Log.i(TAG, "local transfer already running, ignore $kind")
             return
@@ -166,7 +175,7 @@ class BackupVM(
         _localTransfer.value = LocalTransferState.Running(kind)
         appScope.launch {
             try {
-                _localTransfer.value = LocalTransferState.Done(kind, needsRestart = work())
+                _localTransfer.value = work()
             } catch (e: CancellationException) {
                 // 取消不是失败：原样上抛，不吞成"恢复失败"（吞掉还会让停止按钮失效）
                 _localTransfer.value = LocalTransferState.Idle
@@ -338,6 +347,7 @@ enum class LocalTransferKind {
     IMPORT_LOCAL,
     IMPORT_CHATBOX,
     IMPORT_CHERRY,
+    IMPORT_DEEPSEEK,
     EXPORT,
 }
 
@@ -350,7 +360,11 @@ sealed interface LocalTransferState {
     data class Running(val kind: LocalTransferKind) : LocalTransferState
 
     /** [needsRestart] 为真表示要重启 App 才生效（本地整包恢复）。 */
-    data class Done(val kind: LocalTransferKind, val needsRestart: Boolean) : LocalTransferState
+    data class Done(
+        val kind: LocalTransferKind,
+        val needsRestart: Boolean,
+        val deepSeekResult: DeepSeekImportResult? = null,
+    ) : LocalTransferState
 
     data class Failed(val kind: LocalTransferKind, val message: String) : LocalTransferState
 }

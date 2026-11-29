@@ -128,7 +128,28 @@ class V304FeatureGuardTest {
             )
         )
         assertTrue(manager.contains("nextResumeModelRound(chain.size, currentRound)"))
-        assertTrue(manager.contains("resume(threadId, keepModelRotation = true)"))
+        // Verify both actual automatic launch sites, not the old public wrapper spelling.
+        val launchFromScheduledRun = Regex(
+            """resumeInternal\(\s*threadId,\s*null,\s*expectedEpoch\s*=\s*scheduledRun,\s*expectedStopEpoch\s*=\s*scheduledStop,\s*automatic\s*=\s*true\s*\)"""
+        )
+        val sections = listOf(
+            "scheduleAutoResume(" to "private fun scheduleTruncationResume(",
+            "scheduleTruncationResume(" to "suspend fun runPipeline(",
+        )
+        for ((name, end) in sections) {
+            val start = manager.indexOf("private fun $name")
+            val limit = manager.indexOf(end, start + 1)
+            assertTrue("自动续跑入口缺失：$name", start >= 0 && limit > start)
+            val code = manager.substring(start, limit).lineSequence()
+                .filterNot { it.trimStart().startsWith("//") }.joinToString("\n")
+            val rotate = Regex("""if\s*\(used\s*>=\s*max\)\s*\{\s*val\s+rotated\s*=\s*rotateResumeModel\(""")
+                .find(code)?.range?.first ?: -1
+            val apply = code.indexOf("applyResumeModelRound(threadId)")
+            val launch = launchFromScheduledRun.findAll(code).toList()
+            assertTrue("$name 次数耗尽后必须推进候选模型，再把候选交给后端", rotate >= 0 && apply > rotate)
+            assertEquals("$name 必须沿用排程时的运行和停止代次，且只启动一次", 1, launch.size)
+            assertTrue("$name 不得跳过候选选择就启动续跑", launch.single().range.first > apply)
+        }
         val backend = source("app/src/main/java/me/rerere/rikkahub/agent/runtime/GenerationAgentBackend.kt")
         assertTrue(backend.contains("preferredStartModels.remove(thread.id)"))
         val module = source("app/src/main/java/me/rerere/rikkahub/di/AgentModule.kt")

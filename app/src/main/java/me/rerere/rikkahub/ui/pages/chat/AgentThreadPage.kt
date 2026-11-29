@@ -120,6 +120,8 @@ fun AgentThreadPage(
     // 所以「面板看到的合计」与「这页看到的分项」不可能对不上。
     // 事件按「续跑代次 + 候选模型序号 + 第几次尝试」各存一条，失败重试与换备用模型的花费都在里面 ——
     // 那些钱是真出去了，不算进去就等于少报。
+    val errorDetails = remember(thread?.id, thread?.error, events) { agentErrorDetails(thread, events) }
+    var showAllErrors by remember(threadId) { mutableStateOf(false) }
     val tokenUsage by repository.tokenUsageEventsFlow(conversationId)
         .map { rows -> agentThreadUsageOf(rows.filter { it.threadId == threadId })[threadId] }
         .collectAsStateWithLifecycle(initialValue = null)
@@ -650,6 +652,25 @@ fun AgentThreadPage(
                                 color = MaterialTheme.colorScheme.tertiary,
                             )
                         }
+                        // v1043：错误跟在续跑计数下面，有总结报告也显示。默认只显示最近的已知原因。
+                        if (errorDetails.isNotEmpty()) {
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                            Text("错误详情", style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                            val shown = if (showAllErrors) errorDetails else errorDetails.takeLast(1)
+                            shown.forEach { reason ->
+                                androidx.compose.foundation.text.selection.SelectionContainer {
+                                    Text(reason, style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
+                                }
+                            }
+                            if (errorDetails.size > 1) {
+                                TextButton(onClick = { showAllErrors = !showAllErrors }) {
+                                    Text(if (showAllErrors) "收起历史错误" else "查看全部 ${errorDetails.size} 条错误")
+                                }
+                            }
+                        }
                         // v237：实际跑这次任务的模型（换过备用模型时特别标出来）
                         // v1028：运行中显示「当前使用的模型」，收尾后仍用「实际跑的模型」——
                         // 前者是实时值，后者是落库值，两者文案必须能区分。
@@ -815,29 +836,6 @@ fun AgentThreadPage(
                                 text = report.conclusion,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            )
-                        }
-                    }
-                }
-            } else if (!thread?.error.isNullOrBlank()) {
-                item(key = "error_box") {
-                    Surface(
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                                text = "执行错误",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = thread?.error ?: "",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
                             )
                         }
                     }

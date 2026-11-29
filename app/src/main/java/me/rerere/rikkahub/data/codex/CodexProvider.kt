@@ -47,6 +47,7 @@ import okhttp3.ResponseBody.Companion.asResponseBody
  *    标了会把健康账号打出轮换池；
  * 3. 401 重试必须走 [CodexAccountRepository.refreshToken]（强制换票且不掺用量抓取），
  *    否则用量接口一失败就退回旧票，等于白重试。
+ * v1051：上述第1条是历史兼容取舍，现已取消MAX降档；第2/3条账号握手规则保留。
  */
 class CodexProvider(
     private val client: OkHttpClient,
@@ -54,13 +55,14 @@ class CodexProvider(
     @Suppress("unused") private val json: Json,
     private val scope: AppScope,
 ) : Provider<ProviderSetting.Codex> {
-
     private val credentials = CodexAccountCredentials(repository)
 
     private val chatGpt: ChatGPTProvider by lazy {
         ChatGPTProvider(usageAwareClient(), credentials)
     }
 
+    // v1044/v1045 曾增加的实验通道已按用户要求于 v1046 撤下。
+    // 旧备份字段不再参与路由；目录与两条生成路径统一复用官方实现，账号池与记账不变。
     override suspend fun listModels(providerSetting: ProviderSetting.Codex): List<Model> =
         chatGpt.listModels(providerSetting.asChatGpt())
 
@@ -85,7 +87,7 @@ class CodexProvider(
         error("Image generation is not supported by the Codex provider")
     }
 
-    /** Codex 后端只认到 `xhigh`；`max` 原样发过去会被拒。 */
+    /** v1051：原样保留用户档位；现代 Codex 已区分 max 与 xhigh，不再统一降档。 */
     private fun TextGenerationParams.codexSafe(): TextGenerationParams {
         val safe = codexSafeReasoningLevel(reasoningLevel)
         return if (safe == reasoningLevel) this else copy(reasoningLevel = safe)
@@ -109,15 +111,22 @@ class CodexProvider(
      * 外加补一个缺失的 Content-Type，避免个别响应被 OkHttp 当成普通文本而不是 SSE。
      */
     private fun usageAwareClient(): OkHttpClient = client.newBuilder()
-        .addNetworkInterceptor { chain ->
-            val request = chain.request()
+        .addInterceptor { chain ->
+            // v1052: outer interceptor sees the final authenticated response and its ACTUAL credential.
+            val response = chain.proceed(chain.request())
+            val request = response.request
             // v1009：按 `ChatGPT-Account-ID` 找账号，比按 token 找稳 —— token 刷新后
             // 请求头里已经是新票，用旧票反查会找不到账号、额度条就不动了（自查发现的退化）。
+            // v1052: a workspace can contain multiple users; never guess an owner from workspace alone.
             val accountId = request.header("ChatGPT-Account-ID")
-            val token = request.header("Authorization")?.removePrefix("Bearer ")
-            val account = repository.accounts.value.firstOrNull { it.chatgptAccountId == accountId }
-                ?: repository.accounts.value.firstOrNull { it.accessToken == token }
-            val response = chain.proceed(request)
+            val token = request.header("Authorization")?.let {
+                if (it.startsWith("Bearer ", ignoreCase = true)) it.substringAfter(' ').trim() else null
+            }
+            val account = token?.takeIf { it.isNotBlank() }?.let { credential ->
+                repository.accounts.value.filter {
+                    it.accessToken == credential && (accountId == null || it.chatgptAccountId == accountId)
+                }.singleOrNull()
+            }
             if (account != null) {
                 parseCodexUsage(response.headers)?.let { usage ->
                     scope.launch { repository.updateUsage(account.id, usage) }
@@ -127,8 +136,10 @@ class CodexProvider(
                 // 首次 401（priorResponse == null）只是握手，在这一步标失效会把刚刷新成功的
                 // 健康账号打出轮换池，下一条消息直接报「没有可用账号」。
                 // 反过来，重试后还 401 说明这张票是真的不被接受 —— 该退休，换下一个号。
-                if (response.code == 401 && response.priorResponse != null) {
-                    scope.launch { repository.markInvalid(account.id) }
+                val retriedUnauthorized = response.priorResponse != null &&
+                    generateSequence(response.priorResponse) { it.priorResponse }.any { it.code == 401 }
+                if (response.code == 401 && retriedUnauthorized) {
+                    scope.launch { repository.markInvalid(account.id, token) }
                 }
             }
             if (response.isSuccessful && response.header("Content-Type") == null) {
@@ -194,8 +205,9 @@ private class CodexAccountCredentials(
 }
 
 /**
- * Codex 后端支持的思考档位只到 `xhigh`（`max` 会原样变成 `reasoning.effort = "max"` 被拒）。
+ * v1051：保留历史集中接线，但不再把 MAX 强制改成 XHIGH。
+ * 官方已有原生 max；是否支持由用户选择的模型决定，拒绝时保留服务端真实错误，不静默降档。
  * 抽成纯函数是为了能真单测（接线在 [CodexProvider.codexSafe]）。
  */
 internal fun codexSafeReasoningLevel(level: ReasoningLevel): ReasoningLevel =
-    if (level == ReasoningLevel.MAX) ReasoningLevel.XHIGH else level
+    level

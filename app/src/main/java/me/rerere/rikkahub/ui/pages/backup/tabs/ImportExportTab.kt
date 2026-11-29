@@ -66,6 +66,21 @@ fun ImportExportTab(
     LaunchedEffect(transfer) {
         when (val state = transfer) {
             is LocalTransferState.Done -> {
+                val deepSeek = state.deepSeekResult
+                if (deepSeek != null) {
+                    toaster.show(
+                        context.getString(
+                            R.string.backup_page_import_deepseek_summary,
+                            deepSeek.importedConversations,
+                            deepSeek.skippedExistingConversations,
+                            deepSeek.skippedEmptyConversations,
+                            deepSeek.missingAttachments,
+                        ),
+                        type = ToastType.Success,
+                    )
+                    vm.consumeLocalTransfer()
+                    return@LaunchedEffect
+                }
                 toaster.show(
                     context.getString(
                         if (state.kind == LocalTransferKind.EXPORT) {
@@ -176,6 +191,22 @@ fun ImportExportTab(
         CardGroup(
             title = { Text(stringResource(R.string.backup_page_import_from_other_app)) },
         ) {
+            item(
+                onClick = if (!isRestoring) {
+                    {
+                        importKind = LocalTransferKind.IMPORT_DEEPSEEK
+                        openDocumentLauncher.launch(arrayOf("application/zip"))
+                    }
+                } else null,
+                headlineContent = { Text(stringResource(R.string.backup_page_import_from_deepseek)) },
+                supportingContent = {
+                    Text(stringResource(R.string.backup_page_import_deepseek_desc))
+                },
+                leadingContent = {
+                    BackupActionIcon(HugeIcons.FileImport, loading = runningKind == LocalTransferKind.IMPORT_DEEPSEEK)
+                },
+            )
+
             item(
                 onClick = if (!isRestoring) {
                     {

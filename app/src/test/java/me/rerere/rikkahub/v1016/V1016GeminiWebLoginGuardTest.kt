@@ -129,7 +129,7 @@ class V1016GeminiWebLoginGuardTest {
     fun `登录判据要求已经离开登录页`() {
         // 光看"池子里有没有 PSID"会把上次过期留下的死 Cookie 当成登录成功。
         val body = V1015SourceGuard.funBody(logic, "fun isReadyToCapture(")
-        assertTrue(body.contains("!isSignInPage(currentUrl)"))
+        assertTrue(body.contains("isGeminiAppPage(currentUrl)"))
         assertTrue(body.contains("hasUsableSessionCookie(mergedCookieHeader)"))
     }
 

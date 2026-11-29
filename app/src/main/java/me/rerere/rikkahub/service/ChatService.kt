@@ -4768,7 +4768,8 @@ class ChatService(
                 CodexCompaction.retainedUserMessages(history)
                     .map { UIMessage.user(it).toMessageNode() }
             )
-            add(UIMessage.user(CodexCompaction.withSummaryPrefix(summaryText)).toMessageNode())
+            add(UIMessage.user(CodexCompaction.withSummaryPrefix(summaryText))
+                .copy(isSmartCompressionSummary = true).toMessageNode())
         }
         if (checkpointResult != null) {
             checkpointResult(newMessageNodes)

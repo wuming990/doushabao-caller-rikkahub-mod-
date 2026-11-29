@@ -121,10 +121,10 @@ class CodexAccountTest {
     }
 
     @Test
-    fun `Codex 只认到 xhigh，MAX 必须降档`() {
-        // 官方 ChatGPT 通道会原样把 ReasoningLevel.MAX 的 effort（"max"）发出去；
-        // Codex 后端只到 "xhigh"，不降档会被拒（审查位 v1009 抓到的回归）。
-        assertEquals(ReasoningLevel.XHIGH, codexSafeReasoningLevel(ReasoningLevel.MAX))
+    fun `Codex 原样保留 MAX 和其他思考档位`() {
+        // v1051：官方已有原生 max，历史 v1009 的统一降档规则不再适用。
+        // 不支持的模型应报告真实错误，不能静默把用户选择的 MAX 改成 XHIGH。
+        assertEquals(ReasoningLevel.MAX, codexSafeReasoningLevel(ReasoningLevel.MAX))
         assertEquals(ReasoningLevel.HIGH, codexSafeReasoningLevel(ReasoningLevel.HIGH))
         assertEquals(ReasoningLevel.AUTO, codexSafeReasoningLevel(ReasoningLevel.AUTO))
         assertEquals(ReasoningLevel.OFF, codexSafeReasoningLevel(ReasoningLevel.OFF))

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="codex_reset_cards_button">額度重置卡</string>
+    <string name="codex_reset_dialog_title">重置卡</string>
+    <string name="codex_reset_help">選擇已列出的卡片，或在允許時由官方服務選擇。開啟此畫面只會查詢狀態，不會兌換卡片。</string>
+    <string name="codex_reset_sign_in_for_identity">可以查看卡片，但目前登入缺少可核對的帳號身分。請重新登入這個 Codex 帳號後再使用卡片。</string>
+    <string name="codex_reset_working">正在查詢或更新狀態…</string>
+    <string name="codex_reset_available_count">官方回報的可用重置卡數：%1$d</string>
+    <string name="codex_reset_count_unknown">官方未回報可用卡片數量。</string>
+    <string name="codex_reset_zero_available">官方回報沒有可用的重置卡，因此已停用選擇。</string>
+    <string name="codex_reset_card_details_mismatch">官方回報有 %1$d 張可用卡，並提供了 %2$d 張卡的詳情；兩者數量不一致。</string>
+    <string name="codex_reset_card_title_unknown">未命名的重置卡</string>
+    <string name="codex_reset_card_details_unknown">官方未提供卡片詳情。</string>
+    <string name="codex_reset_card_type">官方類型：%1$s</string>
+    <string name="codex_reset_card_type_unknown">官方未提供類型。</string>
+    <string name="codex_reset_card_expires">到期時間：%1$s</string>
+    <string name="codex_reset_expiration_not_provided">官方未提供到期時間。</string>
+    <string name="codex_reset_expiration_unknown">到期時間未知。</string>
+    <string name="codex_reset_no_details">官方未提供個別卡片詳情。</string>
+    <string name="codex_reset_unlisted_blocked">目前沒有可以選擇的卡片詳情，請重新查詢。</string>
+    <string name="codex_reset_official_choice">由官方服務選擇</string>
+    <string name="codex_reset_official_choice_description">不指定個別卡片，由官方服務選擇。</string>
+    <string name="codex_reset_pending_warning">有一筆已儲存的操作尚待核對。確認結果前請勿開始新的兌換。</string>
+    <string name="codex_reset_continue_checking">繼續核對上次操作</string>
+    <string name="codex_reset_retry_checking">重新查詢狀態</string>
+    <string name="codex_reset_no_pending">找不到已儲存的操作。本次查詢沒有送出兌換請求。</string>
+    <string name="codex_reset_rejected">官方未接受這次兌換。請核對帳號；若登入失效請重新登入。</string>
+    <string name="codex_reset_http_status">官方回傳：HTTP %1$d</string>
+    <string name="codex_reset_read_failed">無法安全查詢卡片或待處理操作狀態。本次沒有送出兌換請求，請重試查詢。</string>
+    <string name="codex_reset_confirm_title">確認重置卡</string>
+    <string name="codex_reset_fresh_confirmation">請確認所選卡片。只有按下下方確認後才會送出請求。</string>
+    <string name="codex_reset_recovery_confirmation">上次請求可能已完成，但回覆未能送達。再次確認只會重用此帳號已儲存的待處理請求編號，不會產生新編號。</string>
+    <string name="codex_reset_selected_item">已選擇：%1$s</string>
+    <string name="codex_reset_confirm_fresh">兌換所選卡片</string>
+    <string name="codex_reset_confirm_recovery">重用已儲存請求並核對</string>
+    <string name="codex_reset_review">檢視兌換內容</string>
+    <string name="codex_reset_outcome_reset">重置卡已成功兌換。</string>
+    <string name="codex_reset_outcome_nothing">官方回報目前沒有需要重置的項目。</string>
+    <string name="codex_reset_outcome_no_credit">官方回報目前沒有可用的重置額度。</string>
+    <string name="codex_reset_outcome_already">官方回報此操作已處理。</string>
+    <string name="codex_reset_outcome_unknown">操作結果未知。請勿使用新請求重試；請先核對已儲存的操作。</string>
+    <string name="codex_reset_refresh_complete">帳號與卡片狀態已重新整理。</string>
+    <string name="codex_reset_refresh_failed">上方兌換結果不變，但重新整理帳號或卡片狀態失敗。你可以再次查詢狀態。</string>
+</resources>

@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.gemini
 
 import android.util.Log
+import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +22,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
@@ -36,11 +38,14 @@ import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.util.mergeCustomHeaders
+import me.rerere.rikkahub.data.ai.RequestLoggingInterceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.CookieJar
+import okhttp3.logging.HttpLoggingInterceptor
 
 /**
  * v323：Gemini 网页版（cookie 直连 gemini.google.com）。
@@ -57,7 +62,30 @@ import okhttp3.RequestBody.Companion.toRequestBody
 class GeminiWebProvider(
     private val client: OkHttpClient,
     private val json: Json,
+    private val trustedImageRoots: List<File> = emptyList(),
+    // v1044：备份导入带来的 data: HEIC/AVIF 需要先落盘才能复用转码管线；这里只给缓存目录。
+    private val imageTempDir: File? = null,
 ) : Provider<ProviderSetting.GeminiWeb> {
+    // v1043：图片上传不复用网页登录 Cookie，也不进入通用请求日志（日志拦截器会读取请求体）。
+    private val uploadClient: OkHttpClient by lazy { geminiImageUploadClient(client) }
+
+    // v1047：仅模型设置页的两次已有请求不进入通用请求日志；保留代理、跳转和其他拦截器。
+    // v1051：扩展到本通道全部带登录信息的请求；其他供应商仍使用原客户端。
+    private val listClient by lazy {
+        client.newBuilder().apply {
+            interceptors().removeAll { it is RequestLoggingInterceptor || it is HttpLoggingInterceptor }
+            networkInterceptors().removeAll { it is RequestLoggingInterceptor || it is HttpLoggingInterceptor }
+        }
+            .cookieJar(CookieJar.NO_COOKIES)
+            .addNetworkInterceptor { chain ->
+                val request = chain.request()
+                val sameOrigin = request.url.isHttps && request.url.host == "gemini.google.com" && request.url.port == 443
+                // 正常跳转照常跟随，但不能把Gemini的host-only会话信息转发到其他origin。
+                chain.proceed(if (sameOrigin) request else request.newBuilder()
+                    .removeHeader("Cookie").removeHeader("Authorization").build())
+            }
+            .build()
+    }
 
     companion object {
         private const val TAG = "GeminiWeb"
@@ -71,6 +99,8 @@ class GeminiWebProvider(
         private const val FALLBACK_BL = "boq_assistant-bard-web-server_20260525.09_p0"
         private const val MODEL_HEADER = "x-goog-ext-525001261-jspb"
         private const val UUID_HEADER = "x-goog-ext-525005358-jspb"
+        // 与公开 Gemini-API 实现一致：页面没有返回动态 Push-ID 时的公开回退值。
+        private const val DEFAULT_PUSH_ID = "feeds/mcudyrk2a4khkz"
 
         /** v1016：表单类型只留一处定义，别出现两个写法不一致的副本。 */
         private const val FORM_CONTENT_TYPE = "application/x-www-form-urlencoded;charset=utf-8"
@@ -82,13 +112,27 @@ class GeminiWebProvider(
     override suspend fun listModels(providerSetting: ProviderSetting.GeminiWeb): List<Model> =
         withContext(Dispatchers.IO) {
             val cookie = cookieOf(providerSetting)
-            val session = fetchSession(providerSetting, cookie)
-            fetchCatalog(providerSetting, cookie, session).map { model ->
+            val home = GeminiListStep("打开首页时")
+            val session = home.read { fetchSession(providerSetting, cookie, home) }
+            val catalog = GeminiListStep("读取模型名单时", home.page)
+            catalog.read { fetchCatalog(providerSetting, cookie, session, catalog) }.map { model ->
                 // v1022: do not add ModelAbility.REASONING here. That flag is consumed by
                 // other transports and could send reasoning fields to a providerOverwrite gateway.
                 // The web thinking picker is enabled by the actual GeminiWeb provider type instead.
                 Model(modelId = model.modelId, displayName = model.displayName, contextLength = 1_000_000)
             }
+        }
+
+    /**
+     * v1050：登录窗口拿到的 Cookie 只能算“候选登录态”。真正写入设置前，先用这份候选
+     * Cookie 请求一次 Gemini 首页；只确认首页与会话资料，不读取模型名单，也不发送聊天内容。
+     */
+    suspend fun verifyLoginHome(providerSetting: ProviderSetting.GeminiWeb) =
+        withContext(Dispatchers.IO) {
+            val cookie = cookieOf(providerSetting)
+            val home = GeminiListStep("验证登录时")
+            home.read { fetchSession(providerSetting, cookie, home) }
+            Unit
         }
 
     override suspend fun generateText(
@@ -117,14 +161,17 @@ class GeminiWebProvider(
         params: TextGenerationParams,
     ): Flow<StreamChunk> = flow {
         val cookie = cookieOf(providerSetting)
-        val prompt = buildPrompt(messages)
+        // v1043：网页通道原来只把 Text parts 拼进 prompt，图片会在这里静默丢失。
+        // 先上传本轮上下文中仍存在的图片，再把 Google 返回的引用放入 inner[0][3]。
         val session = fetchSession(providerSetting, cookie)
         val webModel = resolveGeminiWebModel(fetchCatalog(providerSetting, cookie, session), params.model.modelId)
+        val upload = uploadImages(messages)
+        val prompt = buildPrompt(messages, upload)
 
         val requestUuid = UUID.randomUUID().toString()
         // v1022: actually send the selected tier; previously every request was hardcoded to low=1.
         val thinkingWire = geminiWebThinkingWire(params.reasoningLevel, webModel.isArgonModel())
-        val fReq = buildFReq(prompt, webModel, requestUuid, thinkingWire)
+        val fReq = buildFReq(prompt, webModel, requestUuid, thinkingWire, upload.references)
 
         val body = buildString {
             append("at=").append(java.net.URLEncoder.encode(session.at, "UTF-8"))
@@ -194,13 +241,17 @@ class GeminiWebProvider(
             error("Gemini 网页版还没有登录。请到供应商设置里点「一键登录 Google」，或手动粘贴 gemini.google.com 的 Cookie。")
         }
         // v1007：粘贴进来的可能是一整段请求头 / 一段 JSON / 换行分隔的键值，
-        // 统一挑出 PSID / PSIDTS / SAPISID 再用；挑不出来就按原样送，让服务端报错更直观。
+        // v1051：统一解析完整 Cookie，不再只挑旧三键；解析不了仍保留原有服务端报错路径。
         return normalizeGeminiWebCookie(rawCookie) ?: rawCookie
     }
 
     // v1020：取消会直接关闭本次 Call；没有内部重发，不会背着用户再提交一遍问题。
-    private suspend fun <T> withWebResponse(request: Request, read: suspend (Response) -> T): T = coroutineScope {
-        val call = client.newCall(request)
+    private suspend fun <T> withWebResponse(
+        request: Request,
+        requestClient: OkHttpClient = listClient,
+        read: suspend (Response) -> T,
+    ): T = coroutineScope {
+        val call = requestClient.newCall(request)
         val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { call.cancel() }
         }
@@ -214,8 +265,11 @@ class GeminiWebProvider(
         }
     }
 
-    private fun requireSuccessful(response: Response) {
+    private fun requireSuccessful(response: Response, step: GeminiListStep? = null) {
+        step?.observe(response)
         if (response.isSuccessful) return
+        // 模型页只显示状态码，不读取或转述 Google 的错误页。
+        if (step != null) throw java.io.IOException("HTTP ${response.code}")
         val detail = response.body?.string().orEmpty().take(300)
         error("Gemini 网页版返回 HTTP ${response.code}：$detail")
     }
@@ -224,8 +278,10 @@ class GeminiWebProvider(
         setting: ProviderSetting.GeminiWeb,
         cookie: String,
         session: WebSession,
+        step: GeminiListStep? = null,
     ): List<GeminiWebModel> {
-        val rpc = buildJsonArray { add("otAQ7b"); add("[]"); add(JsonNull); add("generic") }
+        // v1046：采用网页报告的 [1] 参数；Gemini-API #381 有旧 [] 400、新 [1] 200 的对照。
+        val rpc = buildJsonArray { add("otAQ7b"); add("[1]"); add(JsonNull); add("generic") }
         val fReq = buildJsonArray { add(buildJsonArray { add(rpc) }) }.toString()
         val body = "at=" + java.net.URLEncoder.encode(session.at, "UTF-8") +
             "&f.req=" + java.net.URLEncoder.encode(fReq, "UTF-8")
@@ -240,8 +296,9 @@ class GeminiWebProvider(
             .header(MODEL_HEADER, """[1,null,null,null,null,null,null,null,[4,5,6,8],null,null,null,null,null,null,null,"${session.clientSessionUuid}"]""")
             .header("x-goog-ext-73010989-jspb", "[0]")
         sapisidHash(cookie)?.let { request.header("authorization", it) }
-        return withWebResponse(request.post(body.toRequestBody(FORM_MEDIA)).build()) { response ->
-            requireSuccessful(response)
+        val requestClient = listClient
+        return withWebResponse(request.post(body.toRequestBody(FORM_MEDIA)).build(), requestClient) { response ->
+            requireSuccessful(response, step)
             val rows = mutableListOf<JsonArray>()
             val source = response.body?.source() ?: error("Gemini 网页版模型列表为空")
             readGeminiWebFrames(source, json) { frame -> rows.addAll(geminiWebRows(frame)) }
@@ -250,15 +307,28 @@ class GeminiWebProvider(
     }
 
     /** 从 /app 页面取 at（SNlM0e）、bl（cfb2h）、f.sid（FdrFJe）。正则与 Gemini-API 一致。 */
-    private suspend fun fetchSession(providerSetting: ProviderSetting.GeminiWeb, cookie: String): WebSession {
+    private suspend fun fetchSession(
+        providerSetting: ProviderSetting.GeminiWeb, cookie: String, step: GeminiListStep? = null,
+    ): WebSession {
         val builder = Request.Builder()
             .url(APP_URL)
             .header("cookie", cookie)
             .header("user-agent", userAgentOf(providerSetting))
             .header("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
         sapisidHash(cookie)?.let { builder.header("authorization", it) }
-        val html = withWebResponse(builder.get().build()) { response ->
-            requireSuccessful(response)
+        val requestClient = listClient
+        val html = withWebResponse(builder.get().build(), requestClient) { response ->
+            requireSuccessful(response, step)
+            // v1046：登录重定向页也可能有 SNlM0e，不能拿它冒充 Gemini 已登录会话。
+            // 只判断最终页面的主机和路径，避免正常页面的查询参数引用登录地址时误判。
+            val page = response.request.url
+            val pageUrl = "${page.scheme}://${page.host}${page.encodedPath}"
+            if (GeminiWebLogin.isSignInPage(pageUrl)) {
+                error("Gemini 网页版登录未完成或已失效，请重新登录后再试。")
+            }
+            if (!GeminiWebLogin.isGeminiAppPage(pageUrl)) {
+                error("Gemini 网页版没有返回有效首页，请重新登录后再试。")
+            }
             response.body?.string().orEmpty()
         }
 
@@ -303,14 +373,66 @@ class GeminiWebProvider(
         return "SAPISIDHASH ${epoch}_$digest"
     }
 
+    private data class UploadedImage(val reference: String, val name: String)
+    private data class ImageBatch(val references: JsonArray?, val notes: Map<Int, List<String>>)
+
+    private suspend fun uploadImages(messages: List<UIMessage>): ImageBatch {
+        val latestUser = messages.indexOfLast { it.role == MessageRole.USER && !it.isSynthetic }
+        val uploaded = linkedMapOf<String, UploadedImage>()
+        val notes = mutableMapOf<Int, MutableList<String>>()
+        for ((index, message) in messages.withIndex()) {
+            if (message.role != MessageRole.USER || message.isSynthetic) continue
+            for (image in message.parts.filterIsInstance<UIMessagePart.Image>()) {
+                currentCoroutineContext().ensureActive()
+                var item = uploaded[image.url]
+                if (item == null) {
+                    val request = try {
+                        buildGeminiImageUpload(
+                            image,
+                            uploaded.size + 1,
+                            trustedImageRoots,
+                            DEFAULT_PUSH_ID,
+                            imageTempDir,
+                        )
+                    } catch (_: GeminiImageUnavailable) {
+                        if (index == latestUser) error("Gemini 网页版无法读取这张图片，请重新选择图片后再试。")
+                        notes.getOrPut(index) { mutableListOf() }.add("[旧图片不可用；如需查看，请用户重新选择图片。]")
+                        continue
+                    }
+                    val reference = withWebResponse(request, uploadClient) { response -> parseGeminiImageRef(response) }
+                    item = UploadedImage(reference, geminiImageUploadName(request))
+                    uploaded[image.url] = item
+                }
+                notes.getOrPut(index) { mutableListOf() }.add("[图片：${item.name}]")
+            }
+        }
+        val references = uploaded.values.takeIf { it.isNotEmpty() }?.let { entries ->
+            buildJsonArray {
+                entries.forEach { item ->
+                    add(buildJsonArray {
+                        add(buildJsonArray { add(JsonPrimitive(item.reference)) })
+                        add(JsonPrimitive(item.name))
+                    })
+                }
+            }
+        }
+        return ImageBatch(references, notes)
+    }
+
     /** 81 槽结构照抄 Gemini-API：缺槽位 Google 是宽容的，但 0/1/2/6/7/10/11/17/18/27/30/41/68/79 不能少。 */
-    private fun buildFReq(prompt: String, model: GeminiWebModel, requestUuid: String, thinkingWire: Int): String {
+    private fun buildFReq(
+        prompt: String,
+        model: GeminiWebModel,
+        requestUuid: String,
+        thinkingWire: Int,
+        fileData: JsonArray?,
+    ): String {
         val inner = arrayOfNulls<JsonElement>(81)
         inner[0] = buildJsonArray {
             add(JsonPrimitive(prompt))
             add(0)
             add(JsonNull)
-            add(JsonNull)
+            add(fileData ?: JsonNull)
             add(JsonNull)
             add(JsonNull)
             add(0)
@@ -345,27 +467,39 @@ class GeminiWebProvider(
         }.toString()
     }
 
-    /** 网页接口只收单条 prompt，把历史折叠成文本（Gemini-API 也是这么处理本地历史）。 */
-    private fun buildPrompt(messages: List<UIMessage>): String {
+    /** 网页接口只收单条 prompt，把历史折叠成文本；图片单发时给网页接口一个非空任务。 */
+    private fun buildPrompt(messages: List<UIMessage>, upload: ImageBatch): String {
+        val hasImage = upload.references != null
         if (messages.size == 1) {
-            return messages.first().parts.filterIsInstance<UIMessagePart.Text>()
+            val text = messages.first().parts.filterIsInstance<UIMessagePart.Text>()
                 .joinToString("\n") { it.text }
-                .ifBlank { error("消息内容为空") }
+            return text.ifBlank { if (hasImage) "请查看图片并回答。" else error("消息内容为空") }
         }
-        return buildString {
-            messages.forEach { message ->
+        val transcript = buildString {
+            messages.forEachIndexed { index, message ->
                 val text = message.parts.filterIsInstance<UIMessagePart.Text>()
                     .joinToString("\n") { it.text }
-                if (text.isBlank()) return@forEach
+                val annotations = upload.notes[index].orEmpty()
+                if (text.isBlank() && annotations.isEmpty()) return@forEachIndexed
                 when (message.role) {
                     MessageRole.USER -> append("User: ")
                     MessageRole.ASSISTANT -> append("Assistant: ")
                     else -> append("System: ")
                 }
-                append(text).append("\n\n")
+                append(text)
+                if (annotations.isNotEmpty()) {
+                    if (text.isNotBlank()) append('\n')
+                    append(annotations.joinToString(" "))
+                }
+                append("\n\n")
             }
             append("Assistant:")
         }.trim()
+        val latestUser = messages.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic }
+        return if (hasImage && latestUser != null && latestUser.toText().isBlank() &&
+            latestUser.parts.any { it is UIMessagePart.Image }
+        ) transcript.removeSuffix("Assistant:").trimEnd() + "\n\nUser: 请查看图片并回答。\n\nAssistant:"
+        else transcript
     }
 }
 
@@ -382,6 +516,73 @@ private fun Flow<StreamChunk>.deliverGeminiWebFailures(): Flow<StreamChunk> =
         .flowOn(Dispatchers.IO)
         .map { it.getOrThrow() }
 
+internal fun geminiImageUploadClient(client: OkHttpClient): OkHttpClient = client.newBuilder()
+    .cookieJar(CookieJar.NO_COOKIES)
+    .followRedirects(false)
+    .followSslRedirects(false)
+    .retryOnConnectionFailure(false)
+    // v1043：共享客户端只有 10 分钟读取超时，不是整次调用上限；慢速持续回包会一直挂着。
+    // 这里给上传单独设总时限（与公开参考实现的 300 秒一致），超时按上传失败处理。
+    .callTimeout(300, java.util.concurrent.TimeUnit.SECONDS)
+    .apply {
+        interceptors().removeAll { it is RequestLoggingInterceptor || it is HttpLoggingInterceptor }
+        networkInterceptors().removeAll { it is RequestLoggingInterceptor || it is HttpLoggingInterceptor }
+    }
+    .build()
+
+/** v1047：只跟踪本次读取的步骤、页面类别和 HTTP 数字，不持有 URL、回复或凭据。 */
+private class GeminiListStep(private val label: String, private val homePage: String? = null) {
+    var page: String? = null
+        private set
+    private var status: Int? = null
+
+    fun observe(response: Response) {
+        status = response.code
+        val url = response.request.url
+        val path = url.encodedPath.lowercase(java.util.Locale.ROOT).trimEnd('/')
+        page = when {
+            !url.isHttps || url.port != 443 -> "其他页面（类型未确认）"
+            url.host == "accounts.google.com" -> when {
+                path == "/accountchooser" || ACCOUNT_CHOOSER.matches(path) -> "Google 选账号页"
+                path == "/servicelogin" || SIGN_IN.matches(path) -> "Google 登录页"
+                else -> "Google 账号页面（类型未确认）"
+            }
+            url.host == "gemini.google.com" && HOME.matches(path) -> "Gemini 首页"
+            url.host == "gemini.google.com" && path == "/_/bardchatui/data/batchexecute" -> "模型名单服务"
+            else -> "其他页面（类型未确认）"
+        }
+    }
+
+    suspend fun <T> read(block: suspend () -> T): T = try {
+        block()
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (e: Exception) {
+        currentCoroutineContext().ensureActive()
+        val prefix = homePage?.let { "已取得首页资料（$it）；" }.orEmpty()
+        val where = page ?: "未收到网页响应"
+        val httpStatus = status
+        val code = httpStatus?.let { "（HTTP $it）" }.orEmpty()
+        // 只有解析器自行生成、有固定文案的错误才允许带出；不能把联网/解析异常原文当作提示。
+        val detail = when {
+            page == "Google 选账号页" -> "Google 返回了账号选择页面。"
+            page == "Google 登录页" -> "Google 返回了登录页面。"
+            e is GeminiCatalogResponseProblem -> e.message.orEmpty()
+            page == null -> "请求未取得响应，无法判断账号是否有效。"
+            httpStatus != null && httpStatus !in 200..299 -> "该步骤的请求未成功。"
+            homePage == null -> "未取得读取名单所需的首页信息。"
+            else -> "未能从返回内容读取模型名单。"
+        }
+        throw java.io.IOException("$prefix$label：$where$code。$detail")
+    }
+
+    private companion object {
+        val ACCOUNT_CHOOSER = Regex("/(?:v[0-9]+/)?signin/(?:v[0-9]+/)?(?:accountchooser|chooser)")
+        val SIGN_IN = Regex("/(?:v[0-9]+/)?signin(?:/(?:v[0-9]+/)?(?:identifier|challenge(?:/[^/]+)?))?")
+        val HOME = Regex("/(?:u/[0-9]+/)?app")
+    }
+}
+
 private val FORM_MEDIA = "application/x-www-form-urlencoded".toMediaType()
 
 /**
@@ -392,26 +593,37 @@ private val FORM_MEDIA = "application/x-www-form-urlencoded".toMediaType()
  * - 开发者工具里复制的 JSON：`{"__Secure-1PSID":"...","__Secure-1PSIDTS":"..."}`；
  * - 换行分隔的若干行。
  *
- * 这里只挑出登录真正需要的三个键，其余（NID / AEC / __Secure-3PSID 等）**故意丢掉**：
- * 少送无关键不影响登录，反而少一点指纹。找不到 `__Secure-1PSID` 说明粘的东西不对，返回 null
- * 让界面直接提示用户，而不是发出去换一个看不懂的 400。
+ * v1051：旧实现只保留三个键，Google 登录流程变更后会把 OSID/SID 等同一会话的信息丢掉。
+ * 现在保留这份 Cookie 的完整键值；只解析请求头里的 Cookie 行，不把其他 HTTP 头混进来。
+ * 仍要求精确的 `__Secure-1PSID`，并且不把 PSAPISID 的值冒充 SAPISID。
  */
 internal fun normalizeGeminiWebCookie(raw: String): String? {
     if (raw.isBlank()) return null
-    val wanted = listOf("__Secure-1PSID", "__Secure-1PSIDTS", "SAPISID")
     val picked = LinkedHashMap<String, String>()
-    for (key in wanted) {
-        // 键后面必须紧跟 = 或 :（JSON 里还有引号），前面不能是字母/数字/下划线/短横。
-        // 左边界不是洁癖：Google 的 Cookie 里还有 __Secure-1PSAPISID / __Secure-3PSAPISID，
-        // 它们**字面上就含** "SAPISID=" —— 不加边界会把它们的值当成 SAPISID 抓走，
-        // 于是界面提示「已填入」，实际 SAPISIDHASH 用错值、请求 401/403（审查位抓到）。
-        val pattern = Regex(
-            """(?<![\w\-])["']?""" + Regex.escape(key) +
-                """["']?\s*[:=]\s*["']?([^"';,\r\n}]+)"""
-        )
-        val matched = pattern.find(raw) ?: continue
-        val value = matched.groupValues[1].trim()
-        if (value.isNotEmpty()) picked[key] = value
+    val keyPattern = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+    fun add(name: String, value: String) {
+        if (!keyPattern.matches(name) || value.isEmpty()) return
+        // Cookie 的值中可以有 '='；控制字符、分隔符则不是合法的单个键值。
+        if (value.any { it <= ' ' || it >= '\u007f' || it in "\";,\\" }) return
+        if (!picked.containsKey(name)) picked[name] = value
+    }
+
+    val headerPattern = Regex("^\\s*cookie\\s*:\\s*(.*)$", RegexOption.IGNORE_CASE)
+    val headerLines = raw.lineSequence().mapNotNull { headerPattern.matchEntire(it)?.groupValues?.get(1) }.toList()
+    val text = if (headerLines.isNotEmpty()) headerLines.joinToString("; ") else raw.trim()
+    val objectValue = if (text.startsWith("{")) {
+        runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+    } else null
+    if (objectValue != null) {
+        objectValue.forEach { (name, element) ->
+            val value = element as? JsonPrimitive
+            if (value != null && value.isString) add(name, value.content)
+        }
+    } else {
+        text.split(';', '\r', '\n').forEach { part ->
+            val separator = part.indexOf('=')
+            if (separator > 0) add(part.substring(0, separator).trim(), part.substring(separator + 1).trim())
+        }
     }
     if (!picked.containsKey("__Secure-1PSID")) return null
     return picked.entries.joinToString("; ") { "${it.key}=${it.value}" }

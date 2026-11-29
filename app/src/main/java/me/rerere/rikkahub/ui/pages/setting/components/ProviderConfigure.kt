@@ -54,9 +54,13 @@ import me.rerere.rikkahub.data.ai.account.AccountLoginStatus
 import me.rerere.rikkahub.data.ai.account.ChatGPTAuth
 import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
 import me.rerere.rikkahub.data.ai.account.ProviderAccountManager
+import me.rerere.ai.provider.ProviderManager
 import me.rerere.rikkahub.data.datastore.DEFAULT_PROVIDERS
 import me.rerere.rikkahub.data.gemini.GeminiWebLogin
+import me.rerere.rikkahub.data.gemini.GeminiWebProvider
 import me.rerere.rikkahub.data.gemini.normalizeGeminiWebCookie
+import me.rerere.rikkahub.data.gemini.verifyAndCommitGeminiWebLogin
+import androidx.compose.runtime.rememberUpdatedState
 import me.rerere.rikkahub.ui.activity.GeminiWebLoginActivity
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
@@ -84,6 +88,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.koin.compose.koinInject
@@ -99,6 +104,7 @@ fun ProviderConfigure(
     provider: ProviderSetting,
     modifier: Modifier = Modifier,
     allowTypeSwitch: Boolean = false,
+    onVerifiedGeminiLogin: (suspend (ProviderSetting.GeminiWeb) -> Unit)? = null,
     onEdit: (provider: ProviderSetting) -> Unit
 ) {
     Column(
@@ -144,7 +150,7 @@ fun ProviderConfigure(
             is ProviderSetting.Grok -> GrokProviderConfigure(provider, onEdit)
             is ProviderSetting.Codex -> CodexProviderConfigure(provider, onEdit)
             is ProviderSetting.GeminiOAuth -> GeminiProviderConfigure(provider, onEdit)
-            is ProviderSetting.GeminiWeb -> GeminiWebProviderConfigure(provider, onEdit)
+            is ProviderSetting.GeminiWeb -> GeminiWebProviderConfigure(provider, onEdit, onVerifiedGeminiLogin)
         }
     }
 }
@@ -697,11 +703,15 @@ private fun ProviderConfigureGoogle(
                 onCheckedChange = { onEdit(provider.copy(useServiceAccount = it)) },
                 headlineContent = { Text(stringResource(R.string.setting_provider_page_use_service_account)) },
             )
-        } else {
+        }
+        if (!provider.vertexAI || useServiceAccount) {
             switchItem(
                 checked = provider.useInteractionsApi,
                 onCheckedChange = { onEdit(provider.copy(useInteractionsApi = it)) },
                 headlineContent = { Text("Interactions API (Beta)") },
+                supportingContent = if (useServiceAccount) {
+                    { Text("Vertex AI only supports the global, us and eu locations; other locations use generateContent") }
+                } else null,
             )
         }
     }
@@ -751,17 +761,76 @@ private fun ProviderConfigureGoogle(
 private fun GeminiWebProviderConfigure(
     provider: ProviderSetting.GeminiWeb,
     onEdit: (provider: ProviderSetting) -> Unit,
+    onVerifiedGeminiLogin: (suspend (ProviderSetting.GeminiWeb) -> Unit)?,
 ) {
     val context = LocalContext.current
     val toaster = LocalToaster.current
+    val providerManager = koinInject<ProviderManager>()
+    val verificationScope = rememberCoroutineScope()
+    val latestProvider by rememberUpdatedState(provider)
+    val latestOnEdit by rememberUpdatedState(onEdit)
+    var verifyingLogin by remember { mutableStateOf(false) }
+
+    /**
+     * v1050：登录窗口只负责收集候选 Cookie，不能直接写入设置。
+     * 先用同一份候选值请求 Gemini 首页，确认 Google 没有把请求送回登录页后才保存；
+     * 这样“抓到了 Cookie”与“这个 Cookie 真能用”不会再混成一件事。
+     */
+    fun verifyAndSaveLogin(cookie: String, userAgent: String?) {
+        if (verifyingLogin) return
+        val candidate = provider.copy(
+            cookie = cookie,
+            userAgent = userAgent?.trim()?.ifBlank { null } ?: provider.userAgent,
+        )
+        verifyingLogin = true
+        toaster.show("正在验证 Gemini 登录状态…", type = ToastType.Info)
+        verificationScope.launch {
+            try {
+                val verifier = providerManager.getProviderByType(candidate)
+                if (verifier !is GeminiWebProvider) {
+                    error("Gemini 网页版验证通道未准备好")
+                }
+                verifyAndCommitGeminiWebLogin(
+                    candidate = candidate,
+                    verify = { verifier.verifyLoginHome(it) },
+                    commit = { verified ->
+                        check(latestProvider.id == provider.id &&
+                            latestProvider.cookie == provider.cookie && latestProvider.userAgent == provider.userAgent) {
+                            "验证期间登录配置已改变，请用当前配置重新验证"
+                        }
+                        if (onVerifiedGeminiLogin != null) {
+                            onVerifiedGeminiLogin(verified)
+                        } else {
+                            // v1051：模型覆盖弹窗只改它自己的草稿，不得改全局供应商。
+                            latestOnEdit(latestProvider.copy(cookie = verified.cookie, userAgent = verified.userAgent))
+                        }
+                    },
+                )
+                toaster.show(
+                    if (onVerifiedGeminiLogin != null) "Gemini 登录已验证并保存"
+                    else "Gemini 登录已验证，请点击保存使此模型配置生效",
+                    type = ToastType.Success,
+                )
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                toaster.show(
+                    failure.message ?: "Gemini 登录验证失败，原登录信息未改变",
+                    type = ToastType.Error,
+                )
+            } finally {
+                verifyingLogin = false
+            }
+        }
+    }
+
     // v1016：一键登录回传的 Cookie，**连同登录时用的那个浏览器标识**一起写进本供应商。
-    // 标识不同源会被 Google 判定会话被搬到别的浏览器上，表现就是"Cookie 明明是对的却一发就 403"。
+    // v1050：回传后必须先做首页验证，失败时绝不覆盖原来的登录信息。
     val webLoginLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         // v1016：这里**不能**先按 resultCode 提前 return —— 用户带着"为什么没成功"离开时
         // resultCode 是 CANCELED，提前 return 会把那句原因整条丢掉（审查位抓到的死代码）。
-        // 只有登录成功那条路才会写 EXTRA_COOKIE，所以直接按"有没有 Cookie"分岔就够。
         val data = result.data
         val cookie = data?.getStringExtra(GeminiWebLogin.EXTRA_COOKIE)
         val userAgent = data?.getStringExtra(GeminiWebLogin.EXTRA_USER_AGENT)
@@ -772,16 +841,7 @@ private fun GeminiWebProviderConfigure(
                 toaster.show(failure, type = ToastType.Error)
             }
         } else {
-            onEdit(
-                provider.copy(
-                    cookie = cookie,
-                    userAgent = userAgent?.trim()?.ifBlank { null } ?: provider.userAgent,
-                ),
-            )
-            toaster.show(
-                "已登录，抓到：" + GeminiWebLogin.presentKeys(cookie).joinToString("、"),
-                type = ToastType.Success,
-            )
+            verifyAndSaveLogin(cookie, userAgent)
         }
     }
     CardGroup {
@@ -799,9 +859,9 @@ private fun GeminiWebProviderConfigure(
             headlineContent = { Text("Cookie") },
             supportingContent = {
                 Text(
-                    "点上面的「一键登录」在应用内登录，Cookie 会自动抓回来存好，不用手动复制。" +
-                        "备用方式是：在浏览器里登录后复制 Cookie，再点下面的按钮自动挑出需要的键。" +
-                        "至少需要 __Secure-1PSID 与 __Secure-1PSIDTS；有 SAPISID 会额外带认证头。" +
+                    "点下面的「一键登录」在应用内登录，会保留完整登录信息并验证后保存，不用手动复制。" +
+                        "备用方式是：在浏览器里登录后复制完整 Cookie，再点下面的粘贴按钮。" +
+                        "不要只复制 __Secure-1PSID 等少量字段，新的登录过程还需要同一会话的其他信息。" +
                         "注意这是复用浏览器会话的非公开接口，Google 随时可能收紧风控。"
                 )
             },
@@ -856,7 +916,7 @@ private fun GeminiWebProviderConfigure(
                 }
                 // v1007：把「打开浏览器登录 → 复制 → 回来粘贴」压成两个按钮。
                 // 剪贴板里可能是一整段请求头、一段 JSON、或者换行分隔，统一由
-                // normalizeGeminiWebCookie 挑出 PSID / PSIDTS / SAPISID，其它键丢掉。
+                // v1051：normalizeGeminiWebCookie保留完整会话键值，不再丢掉OSID等登录信息。
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = {
@@ -905,11 +965,7 @@ private fun GeminiWebProviderConfigure(
                                             type = ToastType.Error,
                                         )
                                     } else {
-                                        onEdit(provider.copy(cookie = normalized))
-                                        toaster.show(
-                                            "已填入 ${normalized.split("; ").size} 个键",
-                                            type = ToastType.Success,
-                                        )
+                                        verifyAndSaveLogin(normalized, provider.userAgent)
                                     }
                                 }
                             }

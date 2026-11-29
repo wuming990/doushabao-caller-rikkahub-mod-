@@ -11,6 +11,7 @@ import me.rerere.rikkahub.data.files.SharedStorageOfficialSource
 import me.rerere.rikkahub.data.files.WorkspaceRepositoryDestination
 import me.rerere.rikkahub.data.files.SharedStorageManager
 import me.rerere.rikkahub.data.skills.SkillManager
+import me.rerere.rikkahub.data.sync.importer.DeepSeekMigrator
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FavoriteRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
@@ -143,4 +144,5 @@ val repositoryModule = module {
     single {
         SkillManager(get(), get())
     }
+    single { DeepSeekMigrator(get(), get(), get(), get(), get()) }
 }

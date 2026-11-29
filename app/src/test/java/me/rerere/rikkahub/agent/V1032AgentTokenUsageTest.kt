@@ -494,7 +494,7 @@ class V1032AgentTokenUsageTest {
         val agentDb = moduleFile("java/me/rerere/rikkahub/agent/db/AgentDatabase.kt")
         assertTrue("AgentDatabase 必须还是 3（数据库版本是用户红线）", agentDb.contains("version = 3,"))
         val appDb = moduleFile("java/me/rerere/rikkahub/data/db/AppDatabase.kt")
-        assertTrue("AppDatabase 必须还是 32", Regex("version = 32,").containsMatchIn(appDb))
+        assertTrue("AppDatabase 必须保持 34", Regex("version = 34,").containsMatchIn(appDb))
         val dao = moduleFile("java/me/rerere/rikkahub/agent/db/AgentDao.kt")
         assertTrue("用量查询排除内部事件后仍要能被界面排除", dao.contains("'TOKEN_USAGE'"))
         assertFalse("事件流不许把用量事件当可见事件", dao.contains("AND type != 'RESUME_CHECKPOINT' ORDER BY created_at ASC"))

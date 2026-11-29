@@ -2,6 +2,8 @@ package me.rerere.rikkahub.ui.pages.setting
 
 import me.rerere.rikkahub.data.gemini.geminiWebPickerLabel
 import me.rerere.rikkahub.data.gemini.loadGeminiWebModelsForUi
+import me.rerere.rikkahub.data.gemini.rebaseGeminiWebLoginDraft
+import androidx.compose.runtime.LaunchedEffect
 
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
@@ -142,7 +144,7 @@ import me.rerere.rikkahub.ui.hooks.useEditState
 import me.rerere.rikkahub.ui.pages.assistant.detail.CustomBodies
 import me.rerere.rikkahub.ui.pages.assistant.detail.CustomHeaders
 import me.rerere.rikkahub.ui.pages.setting.components.ProviderConfigure
-import me.rerere.rikkahub.ui.pages.setting.components.ProviderConnectionTester
+import me.rerere.rikkahub.ui.pages.setting.components.ProviderConnectionTestDialog
 import me.rerere.rikkahub.ui.pages.setting.components.SettingProviderQuotaQuery
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.ui.theme.extendColors
@@ -265,6 +267,7 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                     ProviderDetailTab.CONFIG -> {
                         SettingProviderConfigPage(
                             provider = provider,
+                            onVerifiedGeminiLogin = { vm.saveGeminiWebLogin(it) },
                             onEdit = {
                                 onEdit(it)
                                 toaster.show(
@@ -301,10 +304,21 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
 private fun SettingProviderConfigPage(
     provider: ProviderSetting,
     onEdit: (ProviderSetting) -> Unit,
+    onVerifiedGeminiLogin: suspend (ProviderSetting.GeminiWeb) -> Unit,
     onDelete: () -> Unit
 ) {
-    var internalProvider by remember(provider) { mutableStateOf(provider) }
+    // v1051：仅Gemini网页登录回写时保留未保存草稿；其他供应商仍按原provider对象重置。
+    var internalProvider by remember(if (provider is ProviderSetting.GeminiWeb) provider.id else provider) { mutableStateOf(provider) }
+    if (provider is ProviderSetting.GeminiWeb) {
+        var previous by remember(provider.id) { mutableStateOf(provider) }
+        LaunchedEffect(provider) {
+            val draft = internalProvider as? ProviderSetting.GeminiWeb
+            internalProvider = if (draft == null) provider else rebaseGeminiWebLoginDraft(draft, previous, provider)
+            previous = provider
+        }
+    }
     var showDeleteDialog by remember { mutableStateOf(false) }
+    var showTestDialog by remember { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(true) }
 
     Box(
@@ -327,6 +341,7 @@ private fun SettingProviderConfigPage(
         ) {
             ProviderConfigure(
                 provider = internalProvider,
+                onVerifiedGeminiLogin = onVerifiedGeminiLogin,
                 onEdit = {
                     internalProvider = it
                 }
@@ -367,9 +382,9 @@ private fun SettingProviderConfigPage(
                 expanded = expanded,
                 colors = CustomColors.floatingToolbarColors,
                 leadingContent = {
-                    ProviderConnectionTester(
-                        internalProvider = internalProvider,
-                    )
+                    IconButton(onClick = { showTestDialog = true }) {
+                        Icon(HugeIcons.Connect, null)
+                    }
 
                     if (!internalProvider.builtIn) {
                         IconButton(
@@ -406,6 +421,14 @@ private fun SettingProviderConfigPage(
                 }
             }
         }
+    }
+
+    // 工具栏在键盘弹出时会被移出 composition，dialog 不能挂在它下面
+    if (showTestDialog) {
+        ProviderConnectionTestDialog(
+            internalProvider = internalProvider,
+            onDismissRequest = { showTestDialog = false },
+        )
     }
 
     // Delete confirmation dialog

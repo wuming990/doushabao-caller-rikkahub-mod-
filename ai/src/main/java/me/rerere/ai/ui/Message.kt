@@ -121,6 +121,8 @@ data class UIMessage(
      * 新字段带默认值，旧聊天 JSON / 数据库记录仍可正常反序列化，无需迁移。
      */
     val fromRoundTable: Boolean = false,
+    // v1042：只供消息概览标出智能摘要，不参与请求的历史截取。
+    val isSmartCompressionSummary: Boolean = false,
 ) {
     fun summaryAsText(maxLength: Int = Int.MAX_VALUE): String {
         val text = "[${role.name}]: " + parts.joinToString(separator = "\n") { part ->

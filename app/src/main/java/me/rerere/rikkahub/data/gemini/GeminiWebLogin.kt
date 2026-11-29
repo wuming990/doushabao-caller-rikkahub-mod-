@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.gemini
 
+import java.net.URI
+
 /**
  * v1016：Gemini 网页版「一键登录」里**完全不依赖 Android API** 的那部分判定。
  *
@@ -91,15 +93,29 @@ object GeminiWebLogin {
     }
 
     /**
-     * 登录态是否已经落到我们手上：已经离开登录页，并且 Cookie 池里有真正可用的 PSID。
+     * 只有真正的 Gemini 对话首页才算登录完成。
      *
-     * 为什么不能只看「有没有 PSID」：内置浏览器的 Cookie 池是会留旧值的。用户上次登录过期后，
-     * 池子里那颗 PSID 还在，但 Google 已经不认了 —— 只查键名会把一颗死 Cookie 抓回去存好，
-     * 表现为「登录成功，一发请求就 403」，比直接报错更难查。所以必须再要求当前页面已经
-     * 落在登录流程之外（Google 认了才会放我们回到 gemini / youtube）。
+     * 旧逻辑只排除了 accounts.google.com，导致 about:blank、其他 Google 页面，甚至任意
+     * 非登录网址都可能配合 Cookie 被当成成功。现在把主机、协议、端口和路径全部收紧：
+     * 允许 Gemini 的 `/app` 和账号分流后的 `/u/数字/app`，查询参数和片段不影响判断。
+     */
+    fun isGeminiAppPage(currentUrl: String?): Boolean {
+        val uri = runCatching { currentUrl?.let(::URI) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        if (!uri.host.equals("gemini.google.com", ignoreCase = true)) return false
+        if (uri.userInfo != null || (uri.port != -1 && uri.port != 443)) return false
+        val path = uri.path?.trimEnd('/') ?: return false
+        return path == "/app" || Regex("^/u/[0-9]+/app$").matches(path)
+    }
+
+    /**
+     * 登录态是否已经落到我们手上：已经进入 Gemini 首页，并且 Cookie 池里有真正可用的 PSID。
+     *
+     * 仅有 Cookie 不够：Cookie 池可能保留上一次已经失效的值。因此登录 Activity 还会把这份
+     * Cookie 交给网页 Provider，请它实际打开一次 Gemini 首页；验证通过前不得写回供应商设置。
      */
     fun isReadyToCapture(currentUrl: String?, mergedCookieHeader: String?): Boolean =
-        !isSignInPage(currentUrl) && hasUsableSessionCookie(mergedCookieHeader)
+        isGeminiAppPage(currentUrl) && hasUsableSessionCookie(mergedCookieHeader)
 
     /** PSID 存在且长度可信（空值/占位值不算登录）。 */
     fun hasUsableSessionCookie(cookieHeader: String?): Boolean =

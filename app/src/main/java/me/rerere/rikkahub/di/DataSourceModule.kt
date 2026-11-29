@@ -412,6 +412,11 @@ val dataSourceModule = module {
                 GeminiWebProvider(
                     client = get(),
                     json = json,
+                    trustedImageRoots = get<Context>().filesDir.let { files ->
+                        listOf(files.resolve("upload"), files.resolve("images"))
+                    },
+                    // v1044：data: 的 HEIC/AVIF 需要临时文件才能复用转码管线，只给缓存目录（系统可回收）。
+                    imageTempDir = get<Context>().cacheDir,
                 )
             )
         }

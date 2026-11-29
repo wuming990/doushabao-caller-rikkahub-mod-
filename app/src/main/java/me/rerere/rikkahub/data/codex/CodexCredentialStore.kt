@@ -16,10 +16,10 @@ import javax.crypto.spec.GCMParameterSpec
 internal class CodexCredentialStore(
     context: Context,
     private val json: Json,
-) {
+) : CodexAccountPersistence {
     private val file = File(context.noBackupFilesDir, FILE_NAME)
 
-    fun read(): CodexAccountState {
+    override fun read(): CodexAccountState {
         if (!file.exists()) return CodexAccountState()
         return runCatching {
             val bytes = file.readBytes()
@@ -34,14 +34,12 @@ internal class CodexCredentialStore(
         }
     }
 
-    fun write(state: CodexAccountState) {
+    override fun write(state: CodexAccountState) {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         val encrypted = cipher.doFinal(json.encodeToString(state).encodeToByteArray())
-        val temporary = File(file.parentFile, "$FILE_NAME.tmp")
-        temporary.writeBytes(cipher.iv + encrypted)
-        temporary.copyTo(file, overwrite = true)
-        temporary.delete()
+        // v1052: keep the encrypted format/key/path; never truncate the old account file on a failed import.
+        writeCodexCredentialBytesAtomically(file, cipher.iv + encrypted)
     }
 
     private fun getOrCreateKey(): SecretKey {
@@ -75,4 +73,5 @@ internal class CodexCredentialStore(
 internal data class CodexAccountState(
     val accounts: List<CodexAccount> = emptyList(),
     val nextAccountIndex: Int = 0,
+    val resetReceipts: Map<String, CodexResetReceipt> = emptyMap(),
 )

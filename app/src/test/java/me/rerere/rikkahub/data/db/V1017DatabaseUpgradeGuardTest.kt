@@ -21,9 +21,9 @@ class V1017DatabaseUpgradeGuardTest {
     private fun source(relative: String): String = File(projectRoot(), relative).readText()
 
     @Test
-    fun `database version is the authorized 32`() {
+    fun `database version is the authorized 34`() {
         val database = source("app/src/main/java/me/rerere/rikkahub/data/db/AppDatabase.kt")
-        assertTrue(Regex("version\\s*=\\s*32\\s*,").containsMatchIn(database))
+        assertTrue(Regex("version\\s*=\\s*34\\s*,").containsMatchIn(database))
     }
 
     @Test

@@ -5,8 +5,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.util.Log
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -49,7 +53,13 @@ import me.rerere.rikkahub.R
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import me.rerere.rikkahub.data.sync.BackupManager
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
@@ -62,6 +72,7 @@ import kotlin.uuid.Uuid
 
 class SafeModeActivity : ComponentActivity() {
     private val settingsStore by inject<SettingsStore>()
+    private val backupManager by inject<BackupManager>()
 
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -75,6 +86,41 @@ class SafeModeActivity : ComponentActivity() {
                 var showAssistantPicker by remember { mutableStateOf(false) }
                 val scope = rememberCoroutineScope()
                 val context = LocalContext.current
+                var exporting by remember { mutableStateOf(false) }
+                // 崩溃后进不去主界面时的兜底：导出和备份页一样的完整备份包，之后能在备份页正常导入
+                val exportLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.CreateDocument("application/zip")
+                ) { uri ->
+                    if (uri == null) return@rememberLauncherForActivityResult
+                    exporting = true
+                    scope.launch {
+                        try {
+                            val archive = backupManager.createBackup(includeDatabase = true, includeFiles = true)
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    val output = contentResolver.openOutputStream(uri)
+                                        ?: error("Cannot open the selected file")
+                                    output.use { archive.inputStream().use { input -> input.copyTo(it) } }
+                                }
+                            } finally {
+                                archive.delete()
+                            }
+                            Toast.makeText(
+                                context,
+                                getString(R.string.backup_page_backup_success),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            Log.e("SafeModeActivity", "Failed to export backup", e)
+                            Toast.makeText(context, "Export failed: ${e.message ?: e}", Toast.LENGTH_LONG).show()
+                        } finally {
+                            exporting = false
+                        }
+                    }
+                }
+
 
                 Scaffold(
                     modifier = Modifier.fillMaxSize(),
@@ -117,6 +163,17 @@ class SafeModeActivity : ComponentActivity() {
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(stringResource(R.string.safe_mode_enter_app))
+                        }
+
+                        OutlinedButton(
+                            enabled = !exporting,
+                            onClick = {
+                                val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
+                                exportLauncher.launch("rikkahub_backup_$stamp.zip")
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(if (exporting) R.string.backup_page_exporting else R.string.backup_page_local_backup_export))
                         }
 
                         if (stackTrace != null) {

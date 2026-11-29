@@ -4,7 +4,7 @@
 
 一個原生 Android LLM 聊天客戶端，支持切換不同的供應商進行聊天 🤖💬
 
-[English](README.md) | 繁體中文 | [简体中文](README_ZH_CN.md) ｜ **上游基線 RikkaHub 3.2.0** ｜ 本版 **3.2.0-mod38**
+[English](README.md) | 繁體中文 | [简体中文](README_ZH_CN.md) ｜ **上游基線 RikkaHub 3.3.1** ｜ 本版 **3.3.1-mod49**
 
 </div>
 

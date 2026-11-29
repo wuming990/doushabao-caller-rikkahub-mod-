@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="codex_reset_cards_button">额度重置卡</string>
+    <string name="codex_reset_dialog_title">重置卡</string>
+    <string name="codex_reset_help">选择已列出的卡片，或在允许时由官方服务选择。打开此页面只会查询状态，不会兑换卡片。</string>
+    <string name="codex_reset_sign_in_for_identity">可以查看卡片，但当前登录缺少可核对的账号身份。请重新登录这个 Codex 账号后再使用卡片。</string>
+    <string name="codex_reset_working">正在查询或更新状态…</string>
+    <string name="codex_reset_available_count">官方报告的可用重置卡数量：%1$d</string>
+    <string name="codex_reset_count_unknown">官方未报告可用卡片数量。</string>
+    <string name="codex_reset_zero_available">官方报告没有可用的重置卡，因此已禁用选择。</string>
+    <string name="codex_reset_card_details_mismatch">官方报告有 %1$d 张可用卡，并提供了 %2$d 张卡的详情；两者数量不一致。</string>
+    <string name="codex_reset_card_title_unknown">未命名的重置卡</string>
+    <string name="codex_reset_card_details_unknown">官方未提供卡片详情。</string>
+    <string name="codex_reset_card_type">官方类型：%1$s</string>
+    <string name="codex_reset_card_type_unknown">官方未提供类型。</string>
+    <string name="codex_reset_card_expires">到期时间：%1$s</string>
+    <string name="codex_reset_expiration_not_provided">官方未提供到期时间。</string>
+    <string name="codex_reset_expiration_unknown">到期时间未知。</string>
+    <string name="codex_reset_no_details">官方未提供单张卡片的详情。</string>
+    <string name="codex_reset_unlisted_blocked">目前没有可以选择的卡片详情，请重新查询。</string>
+    <string name="codex_reset_official_choice">由官方服务选择</string>
+    <string name="codex_reset_official_choice_description">不指定单张卡片，由官方服务选择。</string>
+    <string name="codex_reset_pending_warning">有一笔已保存的操作尚待核对。确认结果前请勿开始新的兑换。</string>
+    <string name="codex_reset_continue_checking">继续核对上次操作</string>
+    <string name="codex_reset_retry_checking">重新查询状态</string>
+    <string name="codex_reset_no_pending">未找到已保存的操作。本次查询没有发送兑换请求。</string>
+    <string name="codex_reset_rejected">官方未接受这次兑换。请核对账号；若登录失效请重新登录。</string>
+    <string name="codex_reset_http_status">官方返回：HTTP %1$d</string>
+    <string name="codex_reset_read_failed">无法安全查询卡片或待处理操作状态。本次没有发送兑换请求，请重试查询。</string>
+    <string name="codex_reset_confirm_title">确认重置卡</string>
+    <string name="codex_reset_fresh_confirmation">请确认所选卡片。只有按下下方确认后才会发送请求。</string>
+    <string name="codex_reset_recovery_confirmation">上次请求可能已完成，但回复未能送达。再次确认只会重用此账号已保存的待处理请求编号，不会生成新编号。</string>
+    <string name="codex_reset_selected_item">已选择：%1$s</string>
+    <string name="codex_reset_confirm_fresh">兑换所选卡片</string>
+    <string name="codex_reset_confirm_recovery">重用已保存请求并核对</string>
+    <string name="codex_reset_review">查看兑换内容</string>
+    <string name="codex_reset_outcome_reset">重置卡已成功兑换。</string>
+    <string name="codex_reset_outcome_nothing">官方报告目前没有需要重置的项目。</string>
+    <string name="codex_reset_outcome_no_credit">官方报告目前没有可用的重置额度。</string>
+    <string name="codex_reset_outcome_already">官方报告此操作已处理。</string>
+    <string name="codex_reset_outcome_unknown">操作结果未知。请勿使用新请求重试；请先核对已保存的操作。</string>
+    <string name="codex_reset_refresh_complete">账号与卡片状态已刷新。</string>
+    <string name="codex_reset_refresh_failed">上方兑换结果不变，但刷新账号或卡片状态失败。你可以再次查询状态。</string>
+</resources>

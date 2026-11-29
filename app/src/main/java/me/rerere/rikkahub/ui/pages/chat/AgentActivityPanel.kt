@@ -2,6 +2,7 @@ package me.rerere.rikkahub.ui.pages.chat
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,12 +27,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -48,6 +52,7 @@ import me.rerere.rikkahub.agent.model.AgentThreadUsage
 import me.rerere.rikkahub.agent.model.agentThreadUsageOf
 import me.rerere.rikkahub.agent.repo.AgentThreadRepository
 import me.rerere.rikkahub.ui.components.ai.ConversationCost
+import me.rerere.rikkahub.ui.components.ai.ModelPrice
 import me.rerere.rikkahub.ui.components.ai.formatCacheHitRate
 import me.rerere.rikkahub.ui.components.ai.formatCost
 import me.rerere.rikkahub.ui.components.ai.formatTokenTotal
@@ -106,14 +111,20 @@ fun AgentActivityPanel(
     // conversationId 为空串时查不到任何事件，自然退化成不显示，不需要额外的分支。
     val repository: AgentThreadRepository = koinInject()
     val usageConversationId = visible.firstOrNull()?.conversationId.orEmpty()
-    val usageByThread by repository.tokenUsageEventsFlow(usageConversationId)
-        .map { agentThreadUsageOf(it) }
-        .collectAsStateWithLifecycle(initialValue = emptyMap())
+    val usageByThread by key(usageConversationId) {
+        remember(usageConversationId, repository) {
+            repository.tokenUsageEventsFlow(usageConversationId)
+                .map { agentThreadUsageOf(it) }
+        }.collectAsStateWithLifecycle(initialValue = emptyMap())
+    }
     // v1028：行上也要能显示模型名（终态回落到落库值，运行中只认实时信号）。
     val settings by rememberUserSettingsState()
     // v1039：单价随设置刷新，不跟着秒表每秒为所有模型重新建表。
     val priceOf = remember(settings.providers, settings.init) {
         if (settings.init) null else modelPriceLookup(settings)
+    }
+    val totalsHeader = remember(usageByThread, priceOf) {
+        agentTotalsHeader(usageByThread.values, priceOf)
     }
     val activity by manager.activityFlow.collectAsStateWithLifecycle()
     // v246：面板还要说清「为什么没动静」—— 用户在这里看到红色的「没动静 7 分 49 秒」，
@@ -135,49 +146,69 @@ fun AgentActivityPanel(
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
             // 顶栏：代理活动状态 + 清空已结束 + 展开收起
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onToggleExpanded),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "代理活动",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                )
-                if (activeCount > 0) {
-                    Badge(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(start = 6.dp),
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val minimumWidth = if (activeCount > 0 && finishedCount > 0) 365.dp else 295.dp
+                val stackTotal = maxWidth < minimumWidth * LocalDensity.current.fontScale.coerceAtLeast(1f)
+                Column {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onToggleExpanded),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("$activeCount 运行中")
-                    }
-                }
-                if (finishedCount > 0) {
-                    Text(
-                        text = "（$finishedCount 个已结束）",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 6.dp),
-                    )
-                }
-                Spacer(modifier = Modifier.weight(1f))
-                // v220：关闭渠道 —— 一键清空已结束的代理（运行中的不受影响）
-                if (finishedCount > 0) {
-                    IconButton(onClick = onCloseFinished) {
+                        Text(
+                            text = "代理活动",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (activeCount > 0) {
+                            Badge(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(start = 6.dp),
+                            ) {
+                                Text("$activeCount 运行中")
+                            }
+                        }
+                        if (finishedCount > 0) {
+                            Text(
+                                text = "（$finishedCount 个已结束）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 6.dp),
+                            )
+                        }
+                        if (totalsHeader != null && !stackTotal) {
+                            Text(
+                                text = totalsHeader,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.End,
+                                modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+                            )
+                        } else {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                        // v220：关闭渠道 —— 一键清空已结束的代理（运行中的不受影响）
+                        if (finishedCount > 0) {
+                            IconButton(onClick = onCloseFinished) {
+                                Icon(
+                                    imageVector = HugeIcons.Cancel01,
+                                    contentDescription = "清空已结束的代理",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
                         Icon(
-                            imageVector = HugeIcons.Cancel01,
-                            contentDescription = "清空已结束的代理",
+                            imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                            contentDescription = if (expanded) "收起" else "展开",
                             modifier = Modifier.size(18.dp),
                         )
                     }
+                    if (totalsHeader != null && stackTotal) {
+                        Text(totalsHeader, style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
-                Icon(
-                    imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
-                    contentDescription = if (expanded) "收起" else "展开",
-                    modifier = Modifier.size(18.dp),
-                )
             }
 
             AnimatedVisibility(visible = expanded) {
@@ -403,11 +434,45 @@ internal fun agentStatusText(thread: AgentThread?): String {
         // 否则用户看到「失败」几秒后又变「正在查证」，完全不知道后台在干什么。
         AgentThreadStatus.WAITING_AUTO_RETRY -> "上游出错，等待自动重试…"
         AgentThreadStatus.SUCCEEDED -> if (thread.truncated) "输出未完（字数上限）" else "已完成"
-        AgentThreadStatus.FAILED -> "失败：${thread.error ?: "未知错误"}"
+        // v1043：外层只说「失败了、去哪儿看原因」，不再把整段原始报错塞进这一行 ——
+        // 一行宽度根本显示不完（长报错会被省略号截在中间），而且它会挡住
+        // 「多久没动静」这类真正用来判断的信息。完整原因在详情页的「错误详情」里
+        // 按时间顺序列出（见 [agentErrorDetails]）。
+        AgentThreadStatus.FAILED -> "失败（点开查看原因）"
         AgentThreadStatus.STOPPED -> "已停止"
         AgentThreadStatus.INTERRUPTED -> "已中断"
         AgentThreadStatus.CLOSED -> "已关闭"
     }
+}
+
+/** v1043：只读代理已经保存的失败记录；与是否重试、换模型无关。 */
+private val AGENT_ERROR_EVENT_TYPES = setOf(
+    "FAILED", "TIMEOUT", "MODEL_RETRY", "MODEL_FALLBACK", "AUTO_RETRY_FAILED",
+    "AUTO_CONTINUE_FAILED", "MODEL_SWITCH_FAILED", "REPORT_REPAIR_FAILED", "REPORT_NO_PROGRESS",
+    // v1044：这三条是自动续跑/换候选时落库的原因说明（带「上游错误（分类）」原文），
+    // 漏掉它们就等于看不出「中间失败过几次、为什么换了下个模型」。
+    "AUTO_RETRY", "AUTO_CONTINUE", "MODEL_ROTATE",
+)
+
+private val failureClassification = Regex("^\\[(RECOVERABLE|FATAL|UNKNOWN)]\\s*")
+
+internal fun agentErrorDetails(thread: AgentThread?, events: List<AgentEvent>): List<String> {
+    if (thread == null) return emptyList()
+    val details = linkedMapOf<String, String>()
+    for (event in events.sortedBy { it.createdAt }) {
+        if (event.threadId != thread.id || event.type !in AGENT_ERROR_EVENT_TYPES) continue
+        val original = event.detail.trim()
+        val reason = if (event.type == "FAILED") failureClassification.replaceFirst(original, "") else original
+        if (reason.isNotBlank()) {
+            // 同一原因再次出现时挪到最新位置：详情页默认展示最后一条，必须是最晚发生的那次。
+            details.remove(reason)
+            details[reason] = original
+        }
+    }
+    thread.error?.trim()?.takeIf { it.isNotEmpty() }?.let {
+        details.putIfAbsent(it, "当前错误：$it")
+    }
+    return details.values.toList()
 }
 
 /**
@@ -487,6 +552,29 @@ internal fun agentPhaseTextFrom(
             }
         }
     }
+}
+
+/** v1042：活动面板标题的全部子代理用量与预估花费（纯函数，方便单测）。 */
+internal fun agentTotalsHeader(
+    usages: Collection<AgentThreadUsage>,
+    priceOf: ((String?) -> ModelPrice?)?,
+): String? {
+    val knownUsages = usages.filterNot { it.isEmpty }
+    if (knownUsages.isEmpty()) return null
+
+    val totalTokens = knownUsages.sumOf { it.totalTokens }
+    val rowCosts = priceOf?.let { lookup ->
+        knownUsages.map { computeAgentUsageCost(it, lookup) }
+    }
+    val pricedCosts = rowCosts.orEmpty().filter { it.hasAnyPrice }
+    val hasUnpriced = rowCosts?.any { !it.hasAnyPrice || it.unpricedMessages > 0 } == true
+    val estimate = if (pricedCosts.isEmpty()) {
+        "预估 —"
+    } else {
+        "预估 ${formatCost(pricedCosts.sumOf { it.cost })}" +
+            if (hasUnpriced) "（部分未计）" else ""
+    }
+    return "合计 ${formatTokenTotal(totalTokens)} token · $estimate"
 }
 
 /**

@@ -19,9 +19,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ui.toast.ToastType
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
@@ -61,6 +64,10 @@ fun CodexProviderConfigure(
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     val context = LocalContext.current
+    val latestProvider by rememberUpdatedState(provider)
+    val latestOnEdit by rememberUpdatedState(onEdit)
+    var showJsonImport by remember { mutableStateOf(false) }
+    var resetCardsAccountId by remember { mutableStateOf<String?>(null) }
     val canEnable = accounts.any { it.enabled && it.tokenStatus != CodexTokenStatus.INVALID }
 
     LaunchedEffect(oauthStatus) {
@@ -87,6 +94,55 @@ fun CodexProviderConfigure(
         }
     }
 
+    if (showJsonImport) {
+        CodexJsonImportDialog(
+            repository = repository,
+            onDismiss = { showJsonImport = false },
+            onImported = {
+                // v1052: owned by the provider PAGE, not the closed dialog; one refresh after each committed batch.
+                scope.launch {
+                    try {
+                        val providerForFetch = latestProvider
+                        val models = providerManager.getProviderByType(providerForFetch).listModels(providerForFetch)
+                        val currentProvider = latestProvider
+                        if (currentProvider.id == providerForFetch.id) {
+                            latestOnEdit(currentProvider.copy(models = mergeCodexModels(currentProvider.models, models)))
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        toaster.show(context.getString(R.string.codex_json_models_failed), type = ToastType.Error)
+                    }
+                }
+            },
+        )
+    }
+
+    LaunchedEffect(resetCardsAccountId, accounts) {
+        val selectedId = resetCardsAccountId ?: return@LaunchedEffect
+        if (accounts.none { it.id == selectedId }) {
+            resetCardsAccountId = null
+        }
+    }
+
+    resetCardsAccountId?.let { selectedId ->
+        accounts.firstOrNull { it.id == selectedId }?.let { selectedAccount ->
+            key(selectedAccount.id) {
+                CodexResetCardsDialog(
+                    repository = repository,
+                    accountId = selectedAccount.id,
+                    accountName = selectedAccount.name,
+                    accountEmail = selectedAccount.email,
+                    onDismiss = {
+                        if (resetCardsAccountId == selectedAccount.id) {
+                            resetCardsAccountId = null
+                        }
+                    },
+                )
+            }
+        }
+    }
+
     Column(
         // v1008：故意不套 verticalScroll —— 外层供应商详情页已经可滚动，
         // 再套一层会触发「infinite maximum height constraints」直接崩。滚动归外层。
@@ -110,6 +166,12 @@ fun CodexProviderConfigure(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(stringResource(R.string.codex_sign_in))
+        }
+        OutlinedButton(
+            onClick = { showJsonImport = true },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(stringResource(R.string.codex_json_import_button))
         }
 
         Row(
@@ -194,6 +256,7 @@ fun CodexProviderConfigure(
                         }
                     },
                     onReauthenticate = oauthManager::startLogin,
+                    onResetCards = { resetCardsAccountId = account.id },
                     onDelete = {
                         scope.launch {
                             repository.delete(account.id)
@@ -229,6 +292,7 @@ private fun CodexAccountCard(
     onEnabledChange: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onReauthenticate: () -> Unit,
+    onResetCards: () -> Unit,
     onDelete: () -> Unit,
 ) {
     var showDeleteConfirmation by remember { mutableStateOf(false) }
@@ -335,6 +399,12 @@ private fun CodexAccountCard(
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
+            }
+            OutlinedButton(
+                onClick = onResetCards,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(stringResource(R.string.codex_reset_cards_button))
             }
         }
     }

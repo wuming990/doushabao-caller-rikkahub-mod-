@@ -394,6 +394,9 @@ class GeminiWebLoginActivity : ComponentActivity() {
             merged.isNullOrBlank() ->
                 "内置浏览器里一个 Google Cookie 都没有 —— 页面多半没加载出来，检查网络或按右上角重新加载"
 
+            !GeminiWebLogin.isGeminiAppPage(currentUrl) ->
+                "已经看到 Google 登录信息，但当前页面还没回到 Gemini 首页，正在等待跳转"
+
             else ->
                 "页面已登录，但没拿到 ${GeminiWebLogin.KEY_PSID}。已看到的键：" +
                     cookieNames(merged)
@@ -410,7 +413,9 @@ class GeminiWebLoginActivity : ComponentActivity() {
     private fun maybeHopToGemini(currentUrl: String?, merged: String?) {
         if (hoppedToGemini) return
         if (GeminiWebLogin.isSignInPage(currentUrl)) return
-        if (GeminiWebLogin.hasUsableSessionCookie(merged)) return
+        // YouTube 入口即使已经带出了 PSID，也必须先回到 Gemini 首页，
+        // 由严格的首页判定和设置页的真实首页验证共同确认这份 Cookie。
+        if (GeminiWebLogin.isGeminiAppPage(currentUrl)) return
         if (!GeminiWebLogin.hasGoogleSessionCookie(merged)) return
         hoppedToGemini = true
         detailText.value = "账号已登录，正在打开 Gemini 领取会话 Cookie…"
@@ -461,6 +466,8 @@ class GeminiWebLoginActivity : ComponentActivity() {
         return when {
             GeminiWebLogin.isSignInPage(url) ->
                 "还没登录完成（停在登录页）：把账号密码/验证码走完，再按「我登录好了，立即抓取」"
+            !GeminiWebLogin.isGeminiAppPage(url) ->
+                "已经看到 Google 登录信息，但页面还没回到 Gemini 首页；请等它跳回后再抓取"
             merged.isNullOrBlank() ->
                 "内置浏览器里一个 Google Cookie 都没有：多半是这台机器现在连不上 google.com，" +
                     "或页面没加载出来 —— 用设置页里的备用方式手动粘贴 Cookie"

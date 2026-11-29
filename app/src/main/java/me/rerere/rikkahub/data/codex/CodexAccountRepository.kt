@@ -1,7 +1,13 @@
 package me.rerere.rikkahub.data.codex
 
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,11 +24,18 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 class CodexAccountRepository internal constructor(
-    private val store: CodexCredentialStore,
+    private val store: CodexAccountPersistence,
     private val client: OkHttpClient,
     private val json: Json,
 ) {
     private val mutex = Mutex()
+    // v1052: imports serialize with each other, never across the shared account pool network wait.
+    private val jsonImportMutex = Mutex()
+    // v1053: only competing redemptions of the SAME local identity are mutually exclusive.
+    private val resetInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val resetClient by lazy { client.newBuilder().followRedirects(false).followSslRedirects(false)
+        .retryOnConnectionFailure(false).callTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build() }
+    private val pendingJsonImports = mutableMapOf<String, PendingJsonImport>()
     private var state = store.read().let { stored ->
         stored.copy(
             accounts = stored.accounts.map { account ->
@@ -82,8 +95,81 @@ class CodexAccountRepository internal constructor(
         account
     }
 
-    suspend fun acquireAccount(): CodexAccount = mutex.withLock {
+    // v1052: JSON is an additional entry into the same account pool, not another provider or login system.
+    // Only the refresh credential is imported; identity and replacement tokens come from OpenAI.
+    internal suspend fun importJsonAccounts(
+        input: String,
+        commitSignal: AtomicBoolean? = null,
+        onProgress: suspend (Int, Int) -> Unit = { _, _ -> },
+    ): CodexJsonImportReport = withContext(Dispatchers.IO) {
+        runCodexJsonImport(
+            input = input,
+            json = json,
+            importOne = { refreshToken ->
+                jsonImportMutex.withLock {
+                    val pending = mutex.withLock {
+                        PendingJsonImport().also { pendingJsonImports[refreshToken] = it }
+                    }
+                    var outcome: JsonImportOutcome = JsonImportOutcome.NotStarted
+                    try {
+                        currentCoroutineContext().ensureActive()
+                        // v1052: a sent refresh can rotate RT. Finish THIS verification+commit, then honor stop.
+                        // Do not protect waiting for jsonImportMutex or any later account in the batch.
+                        withContext(NonCancellable) {
+                            outcome = JsonImportOutcome.Failed(CodexJsonImportError.UNKNOWN, uncertain = true)
+                            try {
+                                val verified = exchangeCodexJsonRefreshToken(refreshToken, client, json)
+                                mutex.withLock {
+                                    val identity = verified.identity
+                                    val wasDeleted = pending.deletedAccounts.any { old ->
+                                        old.accountId == identity.accountId &&
+                                            if (old.userId.isNotBlank() && identity.userId.isNotBlank()) {
+                                                old.userId == identity.userId
+                                            } else {
+                                                old.email.isNotBlank() && identity.email.isNotBlank() &&
+                                                    old.email.equals(identity.email, ignoreCase = true)
+                                            }
+                                    }
+                                    if (wasDeleted) throw CodexJsonImportException(CodexJsonImportError.ACCOUNT_CHANGED)
+                                    val account = mergeCodexJsonImportedAccount(state.accounts, verified)
+                                    try {
+                                        updateState(state.copy(accounts = state.accounts.filterNot { it.id == account.id } + account))
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        throw CodexJsonImportException(CodexJsonImportError.STORAGE_FAILED)
+                                    }
+                                    outcome = JsonImportOutcome.Saved(account.id)
+                                    commitSignal?.set(true)
+                                    account.email.ifBlank { account.name }
+                                }
+                            } catch (e: CodexJsonImportException) {
+                                outcome = JsonImportOutcome.Failed(e.kind, e.httpStatus,
+                                    uncertain = e.kind != CodexJsonImportError.ACCOUNT_CHANGED &&
+                                        (e.kind != CodexJsonImportError.REFRESH_FAILED || e.httpStatus == null || e.httpStatus >= 500))
+                                throw e
+                            } catch (e: IOException) {
+                                outcome = JsonImportOutcome.Failed(CodexJsonImportError.NETWORK_FAILED, uncertain = true)
+                                throw e
+                            }
+                        }
+                    } finally {
+                        withContext(NonCancellable) {
+                            mutex.withLock {
+                                pendingJsonImports.remove(refreshToken)
+                                pending.finished.complete(outcome)
+                            }
+                        }
+                    }
+                }
+            },
+            onProgress = onProgress,
+        )
+    }
+
+    suspend fun acquireAccount(): CodexAccount = withCodexAccountStateLock { _ ->
         if (state.accounts.isEmpty()) error("No Codex account is signed in")
+        val pending = mutableListOf<CodexImportPending>()
         repeat(state.accounts.size) {
             val index = selectCodexAccountIndex(
                 accounts = state.accounts,
@@ -98,11 +184,15 @@ class CodexAccountRepository internal constructor(
                 // v1009 审查位要求：这里不能吞取消 —— 用户点停止时要立刻停，
                 // 不许被当成「这个号刷新失败，换下一个」继续跑。
                 throw e
+            } catch (e: CodexImportPending) {
+                pending += e
+                return@repeat
             } catch (_: Exception) {
                 return@repeat
             }
-            return fresh
+            return@withCodexAccountStateLock fresh
         }
+        pending.firstOrNull()?.let { throw it }
         error("No available Codex account")
     }
 
@@ -114,20 +204,34 @@ class CodexAccountRepository internal constructor(
         replaceAccount(accountId) { it.copy(enabled = enabled) }
     }
 
-    suspend fun markInvalid(accountId: String) = mutex.withLock {
+    suspend fun markInvalid(accountId: String, expectedAccessToken: String? = null) = mutex.withLock {
+        // v1052: an old queued401 must not retire credentials already replaced by login/refresh.
+        if (expectedAccessToken != null && state.accounts.firstOrNull { it.id == accountId }?.accessToken != expectedAccessToken) {
+            return@withLock
+        }
         replaceAccount(accountId) { it.copy(tokenStatus = CodexTokenStatus.INVALID) }
     }
 
     suspend fun delete(accountId: String) = mutex.withLock {
+        val deleted = state.accounts.firstOrNull { it.id == accountId }
+        val resetOwner = deleted?.let(::resetOwnerKey)
         updateState(
             state.copy(
                 accounts = state.accounts.filterNot { it.id == accountId },
                 nextAccountIndex = 0,
+                // Keep only an unresolved receipt when signing out: no credentials or plaintext identity.
+                resetReceipts = if (resetOwner != null && state.resetReceipts[resetOwner]?.outcome != null)
+                    state.resetReceipts - resetOwner else state.resetReceipts,
             )
         )
+        // v1052: scoped to active imports only; an explicit delete wins even if a new login reuses the ID.
+        if (deleted != null) {
+            val identity = CodexIdentity(deleted.chatgptAccountId, deleted.userId, deleted.email, deleted.name)
+            pendingJsonImports.values.forEach { it.deletedAccounts += identity }
+        }
     }
 
-    suspend fun refreshAccount(accountId: String): CodexAccount = mutex.withLock {
+    suspend fun refreshAccount(accountId: String): CodexAccount = withCodexAccountStateLock { _ ->
         val account = state.accounts.firstOrNull { it.id == accountId }
             ?: error("Codex account not found")
         val fresh = ensureFreshLocked(account)
@@ -141,10 +245,91 @@ class CodexAccountRepository internal constructor(
      * 调用方（官方通道的 authenticator）会把异常当成「刷新失败」，退回旧票重试，
      * 于是「票其实已经换好了」却被丢掉，用户看到的就是一次白重试。
      */
-    suspend fun refreshToken(accountId: String): CodexAccount = mutex.withLock {
+    suspend fun refreshToken(accountId: String): CodexAccount = withCodexAccountStateLock { importedAccountId ->
         val account = state.accounts.firstOrNull { it.id == accountId }
             ?: error("Codex account not found")
-        ensureFreshLocked(account, force = true)
+        ensureFreshLocked(account, force = importedAccountId != account.id)
+    }
+
+    // v1053: reset cards operate even on an exhausted account. Never call acquireAccount here.
+    private fun resetOwnerKey(account: CodexAccount): String? {
+        // Only stable server-issued identity. Email and local row ID never authorize an attempted redemption.
+        val team = account.chatgptAccountId.takeIf(String::isNotBlank) ?: return null
+        val tokenIdentity = try { parseCodexIdentity(account.accessToken, json) } catch (_: Exception) { null }
+        if (tokenIdentity != null && tokenIdentity.accountId != team) return null
+        val stored = account.userId.takeIf(String::isNotBlank)
+        val fromToken = tokenIdentity?.userId?.takeIf(String::isNotBlank)
+        if (stored != null && fromToken != null && fromToken != stored) return null
+        val user = stored ?: fromToken ?: return null
+        val bytes = "${team.length}:$team:user:$user".toByteArray(Charsets.UTF_8)
+        return java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+    }
+
+    internal suspend fun pendingReset(accountId: String): CodexResetAttempt? = mutex.withLock {
+        val account = state.accounts.firstOrNull { it.id == accountId } ?: return@withLock null
+        state.resetReceipts[resetOwnerKey(account) ?: return@withLock null]?.takeIf { it.outcome == null }?.attempt
+    }
+
+    internal suspend fun readResetCards(accountId: String): CodexResetWallet {
+        val account = withCodexAccountStateLock { _ ->
+            ensureFreshLocked(state.accounts.firstOrNull { it.id == accountId } ?: throw CodexResetException())
+        }
+        return fetchCodexResetWallet(resetClient, json, codexHeadersForReset(account)).copy(ownerKey = resetOwnerKey(account))
+    }
+
+    private fun codexHeadersForReset(account: CodexAccount) = Request.Builder().codexHeaders(account)
+        .url(CODEX_BASE_URL).build().headers
+
+    internal suspend fun redeemReset(accountId: String, attempt: CodexResetAttempt): CodexResetOutcome {
+        val owner = mutex.withLock {
+            resetOwnerKey(state.accounts.firstOrNull { it.id == accountId } ?: throw CodexResetException()) ?: throw CodexResetException()
+        }
+        if (attempt.ownerKey != null && attempt.ownerKey != owner) throw CodexResetException()
+        if (!resetInFlight.add(owner)) throw CodexResetException()
+        try {
+            var previous: CodexResetOutcome? = null
+            var newlyReserved = false
+            val account = withCodexAccountStateLock { _ ->
+                val selected = state.accounts.firstOrNull { it.id == accountId } ?: throw CodexResetException()
+                if (resetOwnerKey(selected) != owner) throw CodexResetException()
+                if (state.resetReceipts.any { (other, receipt) -> other != owner && receipt.attempt.requestId == attempt.requestId })
+                    throw CodexResetException()
+                val old = state.resetReceipts[owner]
+                if (old != null && (old.outcome == null || old.attempt.requestId == attempt.requestId)) {
+                    if (old.attempt != attempt) throw CodexResetException()
+                    previous = old.outcome
+                    if (previous != null) return@withCodexAccountStateLock selected
+                }
+                val fresh = ensureFreshLocked(selected)
+                if (resetOwnerKey(fresh) != owner) throw CodexResetException()
+                if (old?.attempt != attempt) {
+                    newlyReserved = true
+                    // Durably reserve before the POST. A process death or lost response reuses this exact pair.
+                    updateState(state.copy(resetReceipts = state.resetReceipts + (owner to CodexResetReceipt(attempt))))
+                }
+                fresh
+            }
+            previous?.let { return it }
+            val outcome = try {
+                consumeCodexReset(resetClient, json, codexHeadersForReset(account), attempt)
+            } catch (e: CodexResetException) {
+                // A first, definitively rejected call did not redeem. A later denial cannot settle an earlier lost response.
+                if (newlyReserved && e.httpStatus in setOf(400, 401, 403, 404, 422)) mutex.withLock {
+                    if (state.resetReceipts[owner]?.attempt == attempt) {
+                        updateState(state.copy(resetReceipts = state.resetReceipts - owner))
+                    }
+                }
+                throw e
+            }
+            mutex.withLock {
+                if (state.resetReceipts[owner]?.attempt == attempt) {
+                    updateState(state.copy(resetReceipts = state.resetReceipts + (owner to CodexResetReceipt(attempt, outcome))))
+                }
+            }
+            return outcome
+        } finally {
+            resetInFlight.remove(owner)
+        }
     }
 
     suspend fun refreshAll() {
@@ -160,6 +345,38 @@ class CodexAccountRepository internal constructor(
         }
     }
 
+    private sealed interface JsonImportOutcome {
+        data object NotStarted : JsonImportOutcome
+        data class Saved(val accountId: String) : JsonImportOutcome
+        data class Failed(val kind: CodexJsonImportError, val httpStatus: Int? = null, val uncertain: Boolean) : JsonImportOutcome
+    }
+
+    private class PendingJsonImport {
+        val finished = CompletableDeferred<JsonImportOutcome>()
+        val deletedAccounts = mutableListOf<CodexIdentity>()
+    }
+
+    private class CodexImportPending(val finished: CompletableDeferred<JsonImportOutcome>) :
+        Exception("Codex JSON verification is in progress")
+
+    // v1052: only an account needing the same in-flight RT waits; release the pool lock while it does.
+    // The original refresh/usage protocol stays below; a completed same-account import is already a refresh.
+    private suspend fun <T> withCodexAccountStateLock(action: suspend (String?) -> T): T {
+        var importedAccountId: String? = null
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            try {
+                return mutex.withLock { action(importedAccountId) }
+            } catch (pending: CodexImportPending) {
+                when (val result = pending.finished.await()) {
+                    is JsonImportOutcome.Saved -> importedAccountId = result.accountId
+                    JsonImportOutcome.NotStarted -> importedAccountId = null
+                    is JsonImportOutcome.Failed -> throw CodexJsonImportException(result.kind, result.httpStatus)
+                }
+            }
+        }
+    }
+
     private suspend fun ensureFreshLocked(
         account: CodexAccount,
         force: Boolean = false,
@@ -167,6 +384,7 @@ class CodexAccountRepository internal constructor(
         if (!force && account.expiresAt > System.currentTimeMillis() + REFRESH_MARGIN_MS) {
             return account
         }
+        pendingJsonImports[account.refreshToken]?.let { throw CodexImportPending(it.finished) }
         val response = withContext(Dispatchers.IO) {
             val body = FormBody.Builder()
                 .add("grant_type", "refresh_token")
@@ -249,8 +467,9 @@ class CodexAccountRepository internal constructor(
     }
 
     private fun updateState(newState: CodexAccountState) {
-        state = newState
+        // v1052: a disk failure must leave BOTH private state and the published list unchanged.
         store.write(newState)
+        state = newState
         _accounts.value = newState.accounts
     }
 

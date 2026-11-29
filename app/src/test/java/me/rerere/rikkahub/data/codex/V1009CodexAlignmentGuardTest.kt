@@ -20,7 +20,7 @@ import java.io.File
  * v1009 审查位补充的三条（都在这里钉住）：
  * - 首次 401 不许标失效，只有「刷新后仍 401」才可以（判据是 `priorResponse != null`）；
  * - 401 重试必须走 `refreshToken`（只换票、不掺用量抓取）；
- * - MAX 思考档必须降成 XHIGH，否则 `effort:"max"` 会被 Codex 后端拒。
+ * - 历史MAX降档由v1051取消；集中思考档位接线仍保留，实际max由行为测试验证。
  */
 class V1009CodexAlignmentGuardTest {
 
@@ -47,10 +47,16 @@ class V1009CodexAlignmentGuardTest {
     @Test
     fun `Codex 的三条主路径都交给官方 ChatGPTProvider`() {
         val text = providerSource
-        assertTrue("必须构造官方 ChatGPTProvider", text.contains("ChatGPTProvider("))
-        assertTrue("listModels 必须走官方通道", text.contains("chatGpt.listModels("))
-        assertTrue("streamText 必须走官方通道", text.contains("chatGpt.streamText("))
-        assertTrue("generateText 必须走官方通道", text.contains("chatGpt.generateText("))
+        // v1044 曾允许生成走 BPS；v1046 用户撤下该功能，三条路径必须统一回到官方实现。
+        assertTrue("listModels 必须继续走官方目录", text.contains("chatGpt.listModels(providerSetting.asChatGpt())"))
+        assertTrue("streamText 必须直接走官方通道", text.contains("chatGpt.streamText(providerSetting.asChatGpt()"))
+        assertTrue("generateText 必须直接走官方通道", text.contains("chatGpt.generateText(providerSetting.asChatGpt()"))
+        assertTrue("必须构造官方 ChatGPTProvider", text.contains("ChatGPTProvider(usageAwareClient(), credentials)"))
+        assertFalse("旧 BPS 设置不得再参与路由", text.contains("providerSetting.basisPointsEnabled"))
+        assertFalse("Codex 生产入口不能再带 BPS 端点", text.contains("bps.openai.com"))
+        val configure = source("app/src/main/java/me/rerere/rikkahub/ui/pages/setting/components/CodexProviderConfigure.kt")
+        assertFalse("BPS 开关不能只是隐藏", configure.contains("provider.basisPointsEnabled"))
+        assertFalse("BPS 控件文案应移除", configure.contains("使用 BPS 通道"))
     }
 
     @Test
@@ -78,7 +84,7 @@ class V1009CodexAlignmentGuardTest {
     @Test
     fun `首次 401 不标失效，只有刷新后仍 401 才退休账号`() {
         val text = providerSource
-        assertTrue("必须保留 401 的失效判定", text.contains("repository.markInvalid(account.id)"))
+        assertTrue("必须保留 401 的失效判定", text.contains("repository.markInvalid(account.id, token)"))
         assertTrue(
             "判据必须是「刷新后仍 401」（priorResponse != null），否则会把健康账号打出轮换池",
             text.contains("response.priorResponse != null"),
@@ -86,10 +92,10 @@ class V1009CodexAlignmentGuardTest {
     }
 
     @Test
-    fun `MAX 思考档必须降成 xhigh 再发`() {
+    fun `Codex 的两条生成路径保留集中思考档位接线`() {
         val text = providerSource
         assertTrue("委托前必须过 codexSafe()", text.contains("params.codexSafe()"))
-        assertTrue("降档判据必须存在", text.contains("codexSafeReasoningLevel("))
+        assertTrue("集中接线必须存在", text.contains("codexSafeReasoningLevel("))
     }
 
     @Test

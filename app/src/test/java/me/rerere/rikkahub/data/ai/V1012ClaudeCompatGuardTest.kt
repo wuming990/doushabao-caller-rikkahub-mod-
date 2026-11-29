@@ -453,7 +453,7 @@ class V1012ClaudeCompatGuardTest {
 
     @Test
     fun `数据库版本与 GPT 思考卡片不许动`() {
-        assertTrue(source("app/src/main/java/me/rerere/rikkahub/data/db/AppDatabase.kt").contains("version = 32,"))
+        assertTrue(source("app/src/main/java/me/rerere/rikkahub/data/db/AppDatabase.kt").contains("version = 34,"))
         assertTrue(source("app/src/main/java/me/rerere/rikkahub/agent/db/AgentDatabase.kt").contains("version = 3,"))
         val cot = File(repoRoot, "app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessageCot.kt")
         assertTrue("GPT 思考卡片文件不见了", cot.isFile)
@@ -498,8 +498,8 @@ class V1012ClaudeCompatGuardTest {
         // v1038：新增RT/JSON导入，继续递增覆盖安装版本。
         // v1039：Codex 模型目录与子代理外层用量，递增覆盖安装版本。
         // v1040：子代理共享思考等级，递增覆盖安装版本。
-        assertTrue("版本号必须前进，否则用户装不上", gradle.contains("versionCode = 1040"))
-        assertTrue(gradle.contains("versionName = \"3.2.0-mod38\""))
+        assertTrue("版本号必须前进，否则用户装不上", gradle.contains("versionCode = 1053"))
+        assertTrue(gradle.contains("versionName = \"3.3.1-mod49\""))
         // 三依赖保持官方版本，不许锁回旧版
         val libs = source("gradle/libs.versions.toml")
         assertTrue(libs.contains("haze"))

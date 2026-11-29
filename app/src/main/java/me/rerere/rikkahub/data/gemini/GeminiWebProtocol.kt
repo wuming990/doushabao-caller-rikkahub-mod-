@@ -61,18 +61,21 @@ internal fun geminiWebRows(envelope: JsonArray): List<JsonArray> =
     if (envelope.firstOrNull() is JsonPrimitive) listOf(envelope)
     else envelope.mapNotNull { it as? JsonArray }
 
+// v1047：仅使用下面由程序构造的固定提示和数字，不传服务端原文。
+internal class GeminiCatalogResponseProblem(message: String) : IOException(message)
+
 /** v1020：只解析 otAQ7b 自身的返回值；目录为空/失效如实报错，不伪造三个旧模型。 */
 internal fun parseGeminiWebCatalog(rows: List<JsonArray>, json: Json): List<GeminiWebModel> {
     for (row in rows) {
         if (row.webAt(1).webString() != "otAQ7b") continue
         if (row.webAt(5, 0).webInt() == 7) {
-            throw IOException("Gemini 网页版拒绝读取模型列表：登录态未认证，请重新登录。")
+            throw GeminiCatalogResponseProblem("Gemini 网页版拒绝读取模型列表：登录态未认证，请重新登录。")
         }
         val bodyText = row.webAt(2).webString() ?: continue
         val body = json.parseToJsonElement(bodyText) as? JsonArray ?: continue
         val status = body.webAt(14).webInt()
         if (status == 1016) {
-            throw IOException("Gemini 网页版登录态未认证（1016），请重新登录后拉取模型。")
+            throw GeminiCatalogResponseProblem("Gemini 网页版登录态未认证（1016），请重新登录后拉取模型。")
         }
         val entries = body.webAt(15) as? JsonArray ?: continue
         val tier = (body.webAt(16) as? JsonArray).orEmpty().mapNotNull { it.webInt() }.toSet()
@@ -102,9 +105,9 @@ internal fun parseGeminiWebCatalog(rows: List<JsonArray>, json: Json): List<Gemi
             )
         }.distinctBy { it.modelId }
         if (models.isNotEmpty()) return models
-        throw IOException("Gemini 网页版没有为当前账号返回可用模型（账号状态：${status ?: "未提供"}）。请在 Google 网页确认模型后重新拉取。")
+        throw GeminiCatalogResponseProblem("Gemini 网页版没有为当前账号返回可用模型（账号状态：${status ?: "未提供"}）。请在 Google 网页确认模型后重新拉取。")
     }
-    throw IOException("Gemini 网页版模型列表格式无法识别，未回退到旧模型；请检查登录态或更新兼容。")
+    throw GeminiCatalogResponseProblem("Gemini 网页版模型列表格式无法识别，未回退到旧模型；请检查登录态或更新兼容。")
 }
 
 /**

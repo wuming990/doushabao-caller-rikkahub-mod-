@@ -156,7 +156,7 @@ sealed class ProviderSetting {
         var serviceAccountEmail: String = "", // only for vertex AI service account
         var location: String = "us-central1", // only for vertex AI service account
         var projectId: String = "", // only for vertex AI service account
-        var useInteractionsApi: Boolean = false, // ignored when vertex AI is enabled
+        var useInteractionsApi: Boolean = false, // vertex AI: service account + global/us/eu location only
     ) : ApiKey() {
         override fun withQuotaQuery(query: QuotaQuery): ApiKey = copy(quotaQuery = query)
 
@@ -339,6 +339,8 @@ sealed class ProviderSetting {
         override var id: Uuid = Uuid.random(),
         override var enabled: Boolean = false,
         override var name: String = "Codex",
+        // v1044 历史字段：v1046 已撤下入口和分流；仅兼容读取旧配置，不再影响请求。
+        var basisPointsEnabled: Boolean = false,
         override var models: List<Model> = emptyList(),
         // v312 合并上游 2.5.6：官方给基类加了 abstract val customHeaders，
         // 账号登录类通道同样必须实现；带默认值，旧设置 JSON 兼容，不动数据库。
@@ -364,6 +366,7 @@ sealed class ProviderSetting {
                 name = name,
                 models = models,
                 customHeaders = customHeaders,
+                basisPointsEnabled = false, // v1046：编辑旧记录时清除已撤下的选项，保留其余配置。
                 builtIn = builtIn,
                 description = description,
                 shortDescription = shortDescription,

@@ -45,6 +45,9 @@ data class WorkspaceEntity(
     // SSH 工作区的连接配置 (SshWorkspaceSettings 的 JSON, 凭据为 Keystore 密文), 本地工作区为 null
     @ColumnInfo("ssh_config")
     val sshConfig: String? = null,
+    // 官方 v34 的存储字段；旧工作区默认没有共享目录挂载。
+    @ColumnInfo("storage_mounts", defaultValue = "[]")
+    val storageMounts: String = "[]",
 ) {
     fun isSsh(): Boolean = type == WorkspaceType.SSH.name
 

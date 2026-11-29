@@ -10,6 +10,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -51,7 +52,11 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
         ctx: TransformerContext,
         messages: List<UIMessage>,
     ): List<UIMessage> {
-        if (ctx.model.inputModalities.contains(Modality.IMAGE)) {
+        // v1043：GeminiWeb 自己会把图片上传并放入网页请求；如果先走公共 OCR，原图会被替换成文字，
+        // 网页 provider 就再也拿不到图片。其他 provider 仍完全沿用原来的能力位判定。
+        if (ctx.model.inputModalities.contains(Modality.IMAGE) ||
+            ctx.model.findProvider(ctx.settings.providers) is ProviderSetting.GeminiWeb
+        ) {
             return messages
         }
 

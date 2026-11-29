@@ -46,8 +46,9 @@ import java.io.InputStream
 import java.io.OutputStream
 import kotlin.uuid.Uuid
 
+// v1046：与官方3.3.1安装框一致；旧GitHub发布资产已不可用，UI与官方导入共用此地址。
 internal const val DEFAULT_ROOTFS_URL =
-    "https://github.com/rikkahub/rikkahub/releases/download/v0.10.0/ubuntu-base-24.04.2-cli-arm64.tar.gz"
+    "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-arm64.tar.gz"
 
 class WorkspaceRepository(
     private val dao: WorkspaceDAO,

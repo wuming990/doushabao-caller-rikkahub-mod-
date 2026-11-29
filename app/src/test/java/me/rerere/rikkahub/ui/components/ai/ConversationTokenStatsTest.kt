@@ -48,7 +48,7 @@ class ConversationTokenStatsTest {
         // v323：用户已明确授权，主数据库从 25 升级到官方 3.1.0 的 31
         // （官方自带 25→26→27、28→29、29→30 AutoMigration + 27→28、30→31 手写迁移，不丢聊天记录）。
         // 这条守护的**本意没变**：版本只能由「用户拍板」改，而且改的时候必须同时带着迁移。
-        assertTrue("AppDatabase 版本不是 32（v1017 用户授权31升32）", db.contains("version = 32"))
+        assertTrue("AppDatabase 版本不是 34（v1041 用户授权32升34）", db.contains("version = 34"))
         assertTrue("v300 的 24→25 迁移丢了（会让老用户升级时崩）", db.contains("AutoMigration(from = 24, to = 25)"))
     }
 

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="codex_reset_cards_button">Allowance reset cards</string>
+    <string name="codex_reset_dialog_title">Reset cards</string>
+    <string name="codex_reset_help">Choose a listed card or, when allowed, let the official service choose. Opening this screen only checks status; it never redeems a card.</string>
+    <string name="codex_reset_sign_in_for_identity">You can view the cards. To use one, sign in to this Codex account again so its identity can be confirmed.</string>
+    <string name="codex_reset_working">Checking or updating status…</string>
+    <string name="codex_reset_available_count">Available reset cards reported by the service: %1$d</string>
+    <string name="codex_reset_count_unknown">The service did not report an available-card count.</string>
+    <string name="codex_reset_zero_available">The service reports no available reset cards; selection is disabled.</string>
+    <string name="codex_reset_card_details_mismatch">The service reports %1$d available cards and supplied details for %2$d cards; the totals differ.</string>
+    <string name="codex_reset_card_title_unknown">Untitled reset card</string>
+    <string name="codex_reset_card_details_unknown">Official card details were not provided.</string>
+    <string name="codex_reset_card_type">Official type: %1$s</string>
+    <string name="codex_reset_card_type_unknown">Official type was not provided.</string>
+    <string name="codex_reset_card_expires">Expires: %1$s</string>
+    <string name="codex_reset_expiration_not_provided">The service did not provide an expiration time.</string>
+    <string name="codex_reset_expiration_unknown">Expiration time is unknown.</string>
+    <string name="codex_reset_no_details">No individual card details were provided.</string>
+    <string name="codex_reset_unlisted_blocked">No selectable card details were returned. Refresh the list before choosing a card.</string>
+    <string name="codex_reset_official_choice">Let the official service choose</string>
+    <string name="codex_reset_official_choice_description">No individual card is specified; the official service will choose.</string>
+    <string name="codex_reset_pending_warning">A saved operation is waiting to be checked. Do not start a new redemption until it is resolved.</string>
+    <string name="codex_reset_continue_checking">Continue checking the previous operation</string>
+    <string name="codex_reset_retry_checking">Check status again</string>
+    <string name="codex_reset_no_pending">No saved operation was found. No redemption was sent by this check.</string>
+    <string name="codex_reset_rejected">Reset request declined. Check your account or sign in again if required.</string>
+    <string name="codex_reset_http_status">OpenAI response: HTTP %1$d</string>
+    <string name="codex_reset_read_failed">Could not safely check card or pending-operation status. No redemption was sent; try checking again.</string>
+    <string name="codex_reset_confirm_title">Confirm reset card</string>
+    <string name="codex_reset_fresh_confirmation">Review the selected card. Nothing is sent unless you confirm below.</string>
+    <string name="codex_reset_recovery_confirmation">The previous request may have completed even though its reply was not received. This confirmation will reuse only the saved pending request ID for this account; it will not create a new request ID.</string>
+    <string name="codex_reset_selected_item">Selected: %1$s</string>
+    <string name="codex_reset_confirm_fresh">Redeem selected card</string>
+    <string name="codex_reset_confirm_recovery">Reuse saved request and check</string>
+    <string name="codex_reset_review">Review redemption</string>
+    <string name="codex_reset_outcome_reset">Reset card redeemed successfully.</string>
+    <string name="codex_reset_outcome_nothing">The service reports that there is nothing to reset.</string>
+    <string name="codex_reset_outcome_no_credit">The service reports that no reset credit is available.</string>
+    <string name="codex_reset_outcome_already">The service reports that this operation was already processed.</string>
+    <string name="codex_reset_outcome_unknown">The result is unknown. Do not retry with a new request; check the saved operation first.</string>
+    <string name="codex_reset_refresh_complete">Account and card status were refreshed.</string>
+    <string name="codex_reset_refresh_failed">The redemption result above is unchanged, but refreshing account or card status failed. You can check status again.</string>
+</resources>

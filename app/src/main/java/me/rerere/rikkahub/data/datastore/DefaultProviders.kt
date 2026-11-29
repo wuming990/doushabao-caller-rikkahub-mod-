@@ -22,6 +22,9 @@ val DEFAULT_GEMINI_OAUTH_PROVIDER_ID = Uuid.parse("2b6c1f84-73ad-4e35-b0c7-1a9e4
 // v323：Gemini 网页版（浏览器 Cookie 直连，非官方接口）
 val DEFAULT_GEMINI_WEB_PROVIDER_ID = Uuid.parse("d8f3a1c2-5b47-4e9a-9c61-2f0e7a4b8d35")
 
+/** DeepSeek 内置供应商的标识，快速入门使用。 */
+val DEEPSEEK_PROVIDER_ID = Uuid.parse("f099ad5b-ef03-446d-8e78-7e36787f780b")
+
 val DEFAULT_PROVIDERS = listOf(
     ProviderSetting.OpenAI(
         id = Uuid.parse("1eeea727-9ee5-4cae-93e6-6fb01a4d051e"),
@@ -71,7 +74,7 @@ val DEFAULT_PROVIDERS = listOf(
         builtIn = true
     ),
     ProviderSetting.OpenAI(
-        id = Uuid.parse("f099ad5b-ef03-446d-8e78-7e36787f780b"),
+        id = DEEPSEEK_PROVIDER_ID,
         name = "DeepSeek",
         baseUrl = "https://api.deepseek.com/v1",
         apiKey = "",

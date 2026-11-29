@@ -9,6 +9,8 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.ai.mcp.McpManager
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkahub.data.gemini.mergeVerifiedGeminiWebLogin
 
 class SettingVM(
     private val settingsStore: SettingsStore,
@@ -27,6 +29,13 @@ class SettingVM(
 
     val launchCount: StateFlow<Int> = settingsStore.launchCountFlow
         .stateIn(viewModelScope, SharingStarted.Lazily, 0)
+
+    /** v1051：只有完成首页验证的登录结果能走这里；等持久化返回后界面才提示已保存。 */
+    suspend fun saveGeminiWebLogin(candidate: ProviderSetting.GeminiWeb) {
+        settingsStore.update { latest ->
+            latest.copy(providers = mergeVerifiedGeminiWebLogin(latest.providers, candidate))
+        }
+    }
 
     fun updateSettings(fn: (Settings) -> Settings) {
         viewModelScope.launch {

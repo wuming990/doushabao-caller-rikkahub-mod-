@@ -12,6 +12,7 @@ import kotlinx.serialization.json.longOrNull
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.AccountCredentialProvider
 import me.rerere.ai.provider.CustomHeader
+import me.rerere.ai.provider.OAuthCredential
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
@@ -73,7 +74,23 @@ class ChatGPTProvider(
     private val credentials: AccountCredentialProvider,
 ) : Provider<ProviderSetting.ChatGPT> {
     private val client = client.withAccountAuthenticator(credentials)
-    private val responseAPI = ResponseAPI(this.client)
+
+    // v1044：Codex 的 Basis Points 路由在这里注入，官方 ChatGPT/Codex 默认值完全不变。
+    // 必须是属性而不是构造参数：构造函数要保住 (client, credentials) 这个两参形状。
+    // 尾随 lambda 永远绑到「最后一个参数」，一旦参数顺序里 credentials 后面还跟着别的，
+    // 旧写法 ChatGPTProvider(client) { _, _ -> credential } 就会把 lambda 当成 Boolean 参数，
+    // 整个 ai 模块的单元测试直接编译失败。
+    // 默认值逐条等于改动前的行为；请在发起第一个请求之前设好，请求途中不要改。
+    var requestBodyRewriter: ((JsonObject) -> JsonObject)? = null
+    var requestUrlRewriter: ((String) -> String)? = null
+    var requestHeadersRewriter: (Request.Builder.(OAuthCredential) -> Unit)? = null
+    var sessionHeaderEnabled: Boolean = true
+    // v1045：仅 BPS 显式开启，普通账号通道保持原样。
+    var preserveConfiguredAuthorization: Boolean = false
+
+    // v1044：这里必须现取 requestBodyRewriter，不能在构造期把它固化进 lambda，
+    // 否则「先建对象、再赋属性」的 BPS 通道会拿不到改写器，静默退回官方请求体。
+    private val responseAPI = ResponseAPI(this.client, rewriteRequestBody = { requestBodyRewriter?.invoke(it) ?: it })
 
     override suspend fun listModels(providerSetting: ProviderSetting.ChatGPT): List<Model> {
         val request = Request.Builder()
@@ -99,12 +116,13 @@ class ChatGPTProvider(
         params: TextGenerationParams
     ): Flow<StreamChunk> = responseAPI.streamText(
         endpoint = ResponsesEndpoint(
-            url = "$CODEX_BASE_URL/responses",
+            url = requestUrlRewriter?.invoke("$CODEX_BASE_URL/responses") ?: "$CODEX_BASE_URL/responses",
             capabilities = CODEX_CAPABILITIES,
             configureRequest = {
-                configureAuth(providerSetting, params.customHeaders)
-                params.sessionId?.let { header("session-id", it) }
+                configureAuth(providerSetting, params.customHeaders, requestHeadersRewriter ?: defaultHeaders)
+                if (sessionHeaderEnabled) params.sessionId?.let { header("session-id", it) }
             },
+            preserveConfiguredAuthorization = preserveConfiguredAuthorization,
         ),
         messages = messages,
         params = params,
@@ -135,9 +153,15 @@ class ChatGPTProvider(
     private suspend fun Request.Builder.configureAuth(
         setting: ProviderSetting.ChatGPT,
         customHeaders: List<CustomHeader> = emptyList(),
-    ) = configureAccountAuth(credentials, setting, customHeaders) { credential ->
-        credential.accountId?.let { header("ChatGPT-Account-ID", it) }
-        header("originator", CODEX_ORIGINATOR)
+        extraHeaders: Request.Builder.(OAuthCredential) -> Unit = defaultHeaders,
+    ) = configureAccountAuth(credentials, setting, customHeaders, extraHeaders)
+
+    private companion object {
+        // v1044：默认头与改动前一字不差；只有显式传入 requestHeadersRewriter 才会替换它。
+        val defaultHeaders: Request.Builder.(OAuthCredential) -> Unit = { credential ->
+            credential.accountId?.let { header("ChatGPT-Account-ID", it) }
+            header("originator", CODEX_ORIGINATOR)
+        }
     }
 }
 
