@@ -199,11 +199,13 @@ class AgentStopReliabilityTest {
         val head = body.substringBefore("} catch (e: CancellationException)", "")
         assertTrue("runThread 里必须有取消分支", head.isNotBlank())
         // try 必须是函数体的第一条语句：否则取消发生在它之前时 catch/finally 全都不执行
-        val firstStatement = head.lines()
-            .drop(1)
-            .map { it.trim() }
-            .first { it.isNotEmpty() && !it.startsWith("//") && !it.startsWith("*") }
-        assertEquals("runThread 的第一条语句必须是 try {", "try {", firstStatement)
+        val statements = head.lines().drop(1).map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("//") && !it.startsWith("*") }
+        // A literal local counter cannot suspend. Every database/coroutine action must still be inside try.
+        val beforeTry = statements.takeWhile { it != "try {" }
+        assertTrue("首个可取消操作前必须进入 try", "try {" in statements)
+        assertTrue("try 之前只允许初始化轮次整数，不能查库或调用函数", beforeTry.isEmpty() || beforeTry == listOf("var runningTurnForTimer = 0"))
+        assertTrue("取线程必须在异常处理内", head.indexOf("try {") < head.indexOf("repository.thread(threadId)"))
         assertTrue(
             "开跑前必须检查是否已被要求停止（省掉注定要丢弃的那次请求）",
             head.contains("if (threadId in stopRequested)"),

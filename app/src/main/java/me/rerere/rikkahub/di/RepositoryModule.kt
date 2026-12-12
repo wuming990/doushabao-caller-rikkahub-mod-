@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.di
 
+import me.rerere.rikkahub.ui.hooks.ChatDraftEditors
+import me.rerere.rikkahub.data.files.ChatDraftStore
 import android.content.Context
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.files.FilesManager
@@ -136,6 +138,9 @@ val repositoryModule = module {
     single {
         FilesManager(get(), get(), get())
     }
+
+    single { ChatDraftStore(get<Context>()) }
+    single { ChatDraftEditors(get(), get<AppScope>()) }
 
     single {
         SharedStorageManager(get())

@@ -1,5 +1,8 @@
 package me.rerere.rikkahub
 
+import me.rerere.rikkahub.data.files.ChatDraftStore
+import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.ui.hooks.readStringPreference
 import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -110,6 +113,17 @@ class RikkaHubApp : Application() {
 
         // sync upload files to DB
         syncManagedFiles()
+        get<AppScope>().launch(Dispatchers.IO) {
+            try {
+                val repo = get<ConversationRepository>()
+                val privateDrafts = get<ChatDraftStore>()
+                privateDrafts.reconcileDeletions(repo::existsConversationById)
+                privateDrafts.pruneUnsaved { id ->
+                    repo.existsConversationById(id) || readStringPreference("lastConversationId") == id.toString()
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { Log.w(TAG, "Private draft cleanup unavailable", e) }
+        }
 
         // Extract builtin skills from assets after install/update
         extractBuiltinSkills()

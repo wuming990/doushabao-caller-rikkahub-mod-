@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import me.rerere.rikkahub.ui.hooks.ChatDraftEditors
 import android.app.Application
 import android.content.Context
 import android.util.Log
@@ -105,6 +106,7 @@ class ChatVM(
     // v297：本对话 token 累计（对话级聚合查询，不动数据库版本）
     private val messageNodeDAO: MessageNodeDAO,
     private val conversationRepo: me.rerere.rikkahub.data.repository.ConversationRepository,
+    private val draftEditors: ChatDraftEditors,
 ) : ViewModel() {
     private val _conversationId: Uuid = Uuid.parse(id)
     val conversation: StateFlow<Conversation> = chatService.getConversationFlow(_conversationId)
@@ -133,8 +135,12 @@ class ChatVM(
             if (!settings.rememberModelPerConversation) return@launch
             val remembered = settings.conversationModelIds[_conversationId] ?: return@launch
             if (settings.findModelById(remembered) == null) return@launch
-            val realAssistantId = conversationRepo.getConversationById(_conversationId)
-                ?.assistantId ?: return@launch
+            val realAssistantId = try { conversationRepo.getConversationById(_conversationId)?.assistantId }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (failure: Exception) {
+                Log.w(TAG, "Could not read the conversation for remembered model: ${failure.javaClass.simpleName}")
+                return@launch
+            } ?: return@launch
             val needsUpdate = settings.assistants.any { assistant ->
                 assistant.id == realAssistantId &&
                     (assistant.chatModelId ?: settings.chatModelId) != remembered
@@ -172,7 +178,47 @@ class ChatVM(
     var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部
 
     // 聊天输入状态 - 保存在 ViewModel 中避免 TransactionTooLargeException
-    val inputState = ChatInputState()
+    private val draftEditor = draftEditors.acquire(_conversationId)
+    val inputState: ChatInputState = draftEditor.input
+    private val conversationReadyForInput = MutableStateFlow(false)
+    private val failedToOpenConversation = MutableStateFlow(false)
+    val draftReady = combine(conversationReadyForInput, draftEditor.ready) { conversationReady, editorReady ->
+        conversationReady && editorReady
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val draftSaveFailed = combine(failedToOpenConversation, draftEditor.failed) { openingFailed, editingFailed ->
+        openingFailed || editingFailed
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    private var incomingContentHandled = false
+
+    suspend fun applyIncomingContent(hasIncoming: Boolean, fill: () -> Unit) {
+        if (!hasIncoming || incomingContentHandled) return
+        draftReady.first { it }
+        if (incomingContentHandled) return
+        incomingContentHandled = true
+        if (inputState.isEmpty() && !inputState.isEditing() && inputState.pendingAttachments.isEmpty()) fill()
+    }
+
+    private var draftStartJob: Job? = null
+
+    fun ensureInputReady() {
+        if (draftStartJob?.isActive == true || (conversationReadyForInput.value && draftEditor.ready.value)) return
+        draftStartJob = viewModelScope.launch {
+            failedToOpenConversation.value = false
+            try {
+                // Each VM needs this even if a previous VM left an active attachment and shared input.
+                chatService.initializeConversation(_conversationId)
+                conversationReadyForInput.value = true
+                val loaded = conversation
+                draftEditors.prepare(draftEditor, conversationRepo::existsConversationById) { mid ->
+                    loaded.value.getMessageNodeByMessageId(mid)?.messages?.firstOrNull { it.id == mid }?.parts
+                }
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (failure: Exception) {
+                failedToOpenConversation.value = true
+                Log.w(TAG, "Could not open conversation to restore input: ${failure.javaClass.simpleName}")
+            }
+        }
+    }
 
     val voiceSession = VoiceSessionController(viewModelScope, context::getString) {
         chatService.enqueueVoiceMessage(_conversationId, it)
@@ -287,15 +333,15 @@ class ChatVM(
         }
     }
 
-    fun stopAgent(threadId: String) = agentThreadManager.stop(threadId)
+    fun stopAgent(thread: me.rerere.rikkahub.agent.model.AgentThread) { viewModelScope.launch { agentThreadManager.stopAtTurn(thread.id, thread.observedTurn) } }
 
     /**
      * v220：关闭单个已结束的子代理线程（从「代理活动」面板移除，AgentDatabase 记录保留）。
      * 运行中的线程不会被关闭 —— manager.close 只接受终态。
      */
-    fun closeAgent(threadId: String) {
+    fun closeAgent(thread: me.rerere.rikkahub.agent.model.AgentThread) {
         viewModelScope.launch {
-            agentThreadManager.close(threadId)
+            agentThreadManager.close(thread.id, thread.observedTurn)
         }
     }
 
@@ -303,10 +349,10 @@ class ChatVM(
      * v220：一键清空本会话所有**已结束**的子代理线程；运行中的绝不受影响。
      * 这是用户反馈「代理活动关不掉」的正式关闭渠道。
      */
-    fun closeFinishedAgents() {
+    fun closeFinishedAgents(displayed: List<me.rerere.rikkahub.agent.model.AgentThread>) {
         viewModelScope.launch {
-            closableAgentThreadIds(agentThreadManager.list(_conversationId.toString()))
-                .forEach { agentThreadManager.close(it) }
+            displayed.filter { it.conversationId == _conversationId.toString() && it.status.isTerminal }
+                .forEach { agentThreadManager.close(it.id, it.observedTurn) }
         }
     }
 
@@ -314,9 +360,9 @@ class ChatVM(
      * 把子代理的结构化报告合并为一条助手消息追加到主聊天（用户主动触发的唯一入口；
      * 只合并摘要，不合并原始过程，避免上下文污染）。
      */
-    fun mergeAgentReport(threadId: String) {
+    fun mergeAgentReport(thread: me.rerere.rikkahub.agent.model.AgentThread) {
         viewModelScope.launch {
-            val thread = agentThreadManager.thread(threadId) ?: return@launch
+            if (thread.conversationId != _conversationId.toString()) return@launch
             val report = me.rerere.rikkahub.agent.model.AgentReport.decode(thread.reportJson)
             if (report == null || report.conclusion.isBlank()) return@launch
             val text = buildString {
@@ -357,10 +403,8 @@ class ChatVM(
         // 添加对话引用
         chatService.addConversationReference(_conversationId)
 
-        // 初始化对话
-        viewModelScope.launch {
-            chatService.initializeConversation(_conversationId)
-        }
+        // 初始化对话后再恢复；恢复完成前不让空输入框写回。
+        ensureInputReady()
 
         // 记住对话ID, 方便下次启动恢复
         context.writeStringPreference("lastConversationId", _conversationId.toString())
@@ -368,6 +412,7 @@ class ChatVM(
 
     override fun onCleared() {
         voiceSession.stop()
+        draftEditors.release(draftEditor)
         super.onCleared()
         // 移除对话引用
         chatService.removeConversationReference(_conversationId)
@@ -917,7 +962,7 @@ class ChatVM(
         viewModelScope.launch {
             // v1024：先等原压缩取消/提交收尾，再删除，避免删除后请求继续或提交复活数据。
             chatService.cancelManualCompression(conversation.id)
-            conversationRepo.deleteConversation(conversation)
+            chatService.deleteWithDraftBoundary(conversation.id) { conversationRepo.deleteConversation(conversation) }
             chatService.killBackgroundTasks(conversation.id)
             // v318：对话没了就要停掉它的讨论群与状态转发订阅。
             // v317 之前这里只是两张表里留个无用条目；v318 加了订阅之后不取消就是

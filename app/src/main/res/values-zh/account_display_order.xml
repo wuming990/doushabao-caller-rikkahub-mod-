@@ -1,0 +1,6 @@
+<resources>
+    <string name="account_display_order_hint">长按账号卡片上下拖动，只调整显示顺序，不改变轮换顺序。</string>
+    <string name="account_display_order_conflict">暂不能调整显示顺序。全部账号按原顺序显示，内部编号重复的账号只读。</string>
+    <string name="account_display_order_read_only">只读</string>
+    <string name="account_display_order_unnamed">未命名账号</string>
+</resources>

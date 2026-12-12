@@ -160,7 +160,7 @@ fun Route.conversationRoutes(
 
             // v1024：网页删除也要先取消原对话压缩，不能删除后仍留下后台请求。
             chatService.cancelManualCompression(uuid)
-            conversationRepo.deleteConversation(conversation)
+            chatService.deleteWithDraftBoundary(uuid) { conversationRepo.deleteConversation(conversation) }
             // v318：与 App 内删除同一口径 —— 释放讨论群运行态与状态转发订阅
             chatService.releaseGroupStateOnDelete(uuid)
             call.respond(HttpStatusCode.NoContent)

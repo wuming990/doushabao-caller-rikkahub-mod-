@@ -15,6 +15,11 @@ data class CodexAccount(
     val enabled: Boolean = true,
     val tokenStatus: CodexTokenStatus = CodexTokenStatus.UNKNOWN,
     val usage: CodexUsageSnapshot? = null,
+    // v1058: positive evidence for THIS access ticket only. Never infer it from old INVALID rows.
+    // A default false marker is omitted even when the shared JSON config encodes other defaults.
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val modelAccessRejected: Boolean = false,
 )
 
 @Serializable
@@ -30,6 +35,9 @@ data class CodexUsageSnapshot(
     val primary: CodexUsageWindow? = null,
     val secondary: CodexUsageWindow? = null,
     val updatedAt: Long = System.currentTimeMillis(),
+    // v1058: an absent window in an agent receipt must not age the other window forward.
+    val primaryObservedAt: Long? = null,
+    val secondaryObservedAt: Long? = null,
 )
 
 @Serializable

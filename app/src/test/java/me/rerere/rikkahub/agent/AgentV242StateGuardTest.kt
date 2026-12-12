@@ -876,11 +876,11 @@ class AgentV242StateGuardTest {
         assertTrue(
             "流水线必须真的用它算出的时限",
             manager.contains("val stageWaitMillis = pipelineStageWaitMillis(") &&
-                manager.contains("awaitTerminal(listOf(spawned.id), stageWaitMillis)"),
+                manager.contains("awaitTurn(spawned.conversationId, spawned.id, 0, stageWaitMillis)"),
         )
         assertTrue(
             "补问那一棒也要用同一个时限",
-            manager.contains("awaitTerminal(listOf(followUp.id), stageWaitMillis)"),
+            manager.contains("awaitTurn(followUp.conversationId, followUp.id, 0, stageWaitMillis)"),
         )
         assertTrue(
             "超时说明必须告诉用户内容还留着、以及该调哪个设置",
@@ -931,7 +931,7 @@ class AgentV242StateGuardTest {
         assertTrue(
             "工具装配必须能看到设置（否则拿不到搜索服务配置）",
             backend.contains("settings: me.rerere.rikkahub.data.datastore.Settings,") &&
-                backend.contains("buildAgentTools(thread, settings, webSearchEnabled, mcpCapability.tools)"),
+                backend.contains("buildAgentTools(thread, settings, webSearchEnabled, mcpCapability.tools, followUpMcp)"),
         )
         assertTrue(
             "v324：开关值必须在 run() 里算一次再传下去，装配与提示词共用同一个值",

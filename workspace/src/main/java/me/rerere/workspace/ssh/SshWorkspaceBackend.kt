@@ -27,10 +27,42 @@ class SshWorkspaceBackend(
     private val id: String,
     private val config: SshConnectionConfig,
     private val workspaceConfig: WorkspaceConfig = WorkspaceConfig(),
+    private val beforeFileAttempt: (() -> Unit)? = null,
 ) : WorkspaceBackend {
     override val layout = layoutOf(config.remoteDir)
 
     private val workspaceDir = layout.workspaceDir
+
+    private fun <T> agentSearch(report: me.rerere.workspace.WorkspaceScanReport, regexEvaluator: AgentRegexEvaluator? = null,
+        run: (SshAgentSearch, MutableList<T>) -> Unit,
+    ): List<T> {
+        val results = mutableListOf<T>()
+        val started = System.nanoTime()
+        val budget = workspaceConfig.walkTimeBudgetMillis.coerceAtLeast(0L)
+        // Keep part of the existing budget for the final ownership check rather than extending the scan indefinitely.
+        val reserve = if (beforeFileAttempt != null) minOf(500L, (budget / 4).coerceAtLeast(1L)) else 0L
+        withSftpSearchDeadline((budget - reserve).coerceAtLeast(0L), report) {
+            pool.use(id, config, retry = false, beforeAttempt = beforeFileAttempt) { connection ->
+                beforeFileAttempt?.invoke()
+                connection.sftp { channel ->
+                    run(SshAgentSearch(channel, workspaceDir, workspaceConfig, regexEvaluator) { beforeFileAttempt?.invoke() }, results)
+                }
+            }
+        }
+        if (beforeFileAttempt != null) {
+            val remaining = budget - (System.nanoTime() - started) / 1_000_000
+            val verification = me.rerere.workspace.WorkspaceScanReport(); var confirmed = false
+            withSftpSearchDeadline(remaining, verification) { beforeFileAttempt.invoke(); confirmed = true }
+            check(confirmed && !verification.stoppedEarly) { "未能在搜索时限内确认原工作区授权，没有返回旧结果。" }
+        }
+        return results
+    }
+
+    fun agentFind(pattern: String, path: String, report: me.rerere.workspace.WorkspaceScanReport): List<WorkspaceFileEntry> =
+        agentSearch(report) { scan, hits -> scan.find(pattern, path, report, hits) }
+
+    fun agentGrep(query: String, path: String, regex: Boolean, ignoreCase: Boolean, include: String?, report: me.rerere.workspace.WorkspaceScanReport, regexEvaluator: AgentRegexEvaluator? = null): List<me.rerere.workspace.WorkspaceSearchMatch> =
+        agentSearch(report, regexEvaluator) { scan, hits -> scan.grep(query, path, regex, ignoreCase, include, report, hits) }
 
     override fun shell(): String = pool.use(id, config, retry = true) { it.shell }
 
@@ -39,13 +71,14 @@ class SshWorkspaceBackend(
         return withSftp(area, retry = true) { sftp ->
             val attrs = sftp.requireStat(dir, path)
             require(attrs.isDir) { "Path is not a directory: $path" }
+            beforeFileAttempt?.invoke()
             sftp.ls(dir.sftpQuote())
                 .filter { it.filename != "." && it.filename != ".." }
                 .map { entry ->
                     val child = dir.child(entry.filename)
                     // 指向目录的软链按目录展示, 和本地文件浏览器的行为一致
                     val isDirectory = entry.attrs.isDir ||
-                        entry.attrs.isLink && sftp.statOrNull(child)?.isDir == true
+                        entry.attrs.isLink && run { beforeFileAttempt?.invoke(); sftp.statOrNull(child)?.isDir == true }
                     entry.attrs.toEntry(relativePath(area, child), entry.filename, isDirectory)
                 }
                 .sortedWith(compareBy<WorkspaceFileEntry> { !it.isDirectory }.thenBy { it.name.lowercase() })
@@ -59,6 +92,7 @@ class SshWorkspaceBackend(
             val size = sftp.requireFile(file, path).size
             require(size <= workspaceConfig.maxReadBytes) { "File is too large to read: $size bytes" }
             // 不用 get 返回的流: 它关闭时要读完未到的回应, 读取被打断后会再次卡住
+            beforeFileAttempt?.invoke()
             ByteArrayOutputStream().also { sftp.get(file.sftpQuote(), it) }.toString(Charsets.UTF_8.name())
         }
     }
@@ -198,9 +232,10 @@ class SshWorkspaceBackend(
 
     /** 文件区操作前确保远程工作目录存在, 和本地工作区自动创建目录的行为一致 */
     private fun <T> withSftp(area: WorkspaceStorageArea, retry: Boolean, block: (ChannelSftp) -> T): T =
-        pool.use(id, config, retry) { connection ->
-            if (area == WorkspaceStorageArea.FILES) connection.ensureDir(workspaceDir)
-            connection.sftp(block)
+        pool.use(id, config, retry, beforeAttempt = beforeFileAttempt) { connection ->
+            beforeFileAttempt?.invoke() // also after a slow initial connection or reconnect
+            if (area == WorkspaceStorageArea.FILES) connection.ensureDir(workspaceDir, beforeFileAttempt)
+            connection.sftp { channel -> beforeFileAttempt?.invoke(); block(channel) }
         }
 
     private fun areaRoot(area: WorkspaceStorageArea): String = when (area) {
@@ -263,8 +298,10 @@ class SshWorkspaceBackend(
         val existing = statOrNull(path)
         require(existing == null || overwrite) { "File already exists: $displayPath" }
         require(existing == null || !existing.isDir) { "Path is not a file: $displayPath" }
-        mkdirs(path.parentPath())
+        mkdirs(path.parentPath(), beforeFileAttempt)
+        beforeFileAttempt?.invoke()
         put(ByteArrayInputStream(bytes), path.sftpQuote(), ChannelSftp.OVERWRITE)
+        beforeFileAttempt?.invoke()
         return requireStat(path, displayPath)
     }
 

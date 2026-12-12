@@ -1,5 +1,6 @@
 package me.rerere.ai.provider.providers.openai
 
+import kotlinx.coroutines.ensureActive
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +33,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.provider.BuiltInTools
+import me.rerere.ai.provider.CodexChildDeliveryUnknown
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
@@ -87,6 +89,170 @@ private const val TAG = "ResponseAPI"
  *
  * OpenAI 兼容提供商由 [ProviderSetting.OpenAI] 生成；地址写死的账号型提供商各自构造。
  */
+/** v1059: tag placed only on scoped Codex child requests to bind x-codex-turn-state to the authenticated endpoint & active lease. */
+internal class CodexTurnStateOrigin(
+    val url: okhttp3.HttpUrl,
+    private val authorization: String?,
+    private val accountId: String?,
+    private val meter: me.rerere.ai.provider.CodexAgentCache,
+    private val lease: me.rerere.ai.provider.CodexAgentCache.TurnStateLease,
+    private val isOwnerActive: () -> Boolean,
+    private val onOwnerRetired: (() -> Unit) -> (() -> Unit) = { {} },
+) {
+    // v1059: remember earlier handoffs on this Call (redirect/connection follow-up). A handoff means
+    // delivery might have begun; do not infer that a POST is unsent from the absence of a reply.
+    private var handedOff = false
+    @Volatile private var ownerRetired = false
+
+    fun matches(request: Request): Boolean =
+        request.method == "POST" &&
+            request.url.scheme == url.scheme &&
+            request.url.host == url.host &&
+            request.url.port == url.port &&
+            request.url == url &&
+            request.header("Authorization") == authorization &&
+            request.header("ChatGPT-Account-ID") == accountId
+
+    fun isLeaseActive(): Boolean = !ownerRetired && meter.isTurnStateLeaseActive(lease)
+
+    fun watchOwnerRetirement(): () -> Unit = onOwnerRetired { ownerRetired = true }
+
+    fun prepareForHandoff(request: Request): Request = meter.withTurnStateLock {
+        val isActive = isLeaseActive()
+        if (!isActive && handedOff) {
+            // Non-recoverable inside OkHttp. This also prevents repeating a POST after an earlier exchange
+            // may have started: only the caller's existing continuation policy sees the resulting error.
+            throw CodexTurnStateDeliveryUnknown(knownUnsent = false)
+        }
+        if (!isActive && (ownerRetired || !isOwnerActive())) {
+            meter.resetRetiredTurnState(lease)
+        }
+        // If this is the first handoff, remove an invalid marker in place. No second Call is needed, and
+        // the original request's body, authentication, and other headers are unchanged.
+        val header = me.rerere.ai.provider.CODEX_TURN_STATE_HEADER
+        val outgoing = if (isActive && matches(request) && request.header(header) == lease.token) request
+            else request.newBuilder().removeHeader(header).build()
+        handedOff = true
+        outgoing
+    }
+}
+
+private enum class CodexTurnStateEventDecision { IGNORE, CONFIRM, ABORT }
+
+/** v1059: strict SSE confirmation for Codex turn-state locking only; never alters shared ResponseApiStreamDecoder. */
+private fun evaluateCodexTurnStateEvent(
+    eventTypeHeader: String?,
+    data: String,
+    chunks: List<StreamChunk>,
+): CodexTurnStateEventDecision {
+    if (data == "[DONE]") {
+        return if (!eventTypeHeader.isNullOrEmpty()) CodexTurnStateEventDecision.ABORT else CodexTurnStateEventDecision.IGNORE
+    }
+    val payload = runCatching { json.parseToJsonElement(data) as? JsonObject }.getOrNull()
+        ?: return CodexTurnStateEventDecision.ABORT
+    val payloadType = (payload["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        ?: return CodexTurnStateEventDecision.ABORT
+    if (!eventTypeHeader.isNullOrEmpty() && eventTypeHeader != payloadType) {
+        return CodexTurnStateEventDecision.ABORT
+    }
+    if (payloadType == "response.incomplete") {
+        return CodexTurnStateEventDecision.ABORT
+    }
+    if (payloadType == "response.completed") {
+        val responseStatus = (payload["response"] as? JsonObject)
+            ?.get("status")
+            ?.let { it as? JsonPrimitive }
+            ?.takeIf { it.isString }
+            ?.content
+        val completedOk = responseStatus == "completed" && chunks.any { chunk ->
+            chunk is StreamChunk.Finish && !chunk.terminatedWithoutSentinel && chunk.finishReason == "completed"
+        }
+        return if (completedOk) CodexTurnStateEventDecision.CONFIRM else CodexTurnStateEventDecision.ABORT
+    }
+    if (payloadType == "response.output_item.done") {
+        val item = payload["item"] as? JsonObject
+        val itemType = (item?.get("type") as? JsonPrimitive)?.takeIf { it.isString }?.content
+        if (itemType == "reasoning") {
+            val rawEncrypted = item["encrypted_content"] as? JsonPrimitive
+            val hasRawEncrypted = rawEncrypted != null && rawEncrypted.isString && rawEncrypted.content.isNotBlank()
+            return if (hasRawEncrypted && chunks.any { it.isConfirmedCodexTurnStateOutput() }) {
+                CodexTurnStateEventDecision.CONFIRM
+            } else {
+                CodexTurnStateEventDecision.IGNORE
+            }
+        }
+    }
+    return if (chunks.any { it.isConfirmedCodexTurnStateOutput() }) {
+        CodexTurnStateEventDecision.CONFIRM
+    } else {
+        CodexTurnStateEventDecision.IGNORE
+    }
+}
+
+internal class CodexTurnStateDeliveryUnknown(val knownUnsent: Boolean) :
+    java.io.IOException("Codex turn-state delivery status is unknown after the request was handed off")
+
+private fun Throwable?.findCodexTurnStateDeliveryUnknown(): CodexTurnStateDeliveryUnknown? {
+    var current = this
+    repeat(16) {
+        if (current is CodexTurnStateDeliveryUnknown) return current
+        current = current?.cause
+    }
+    return null
+}
+
+private fun okhttp3.HttpUrl.codexTurnStateEndpointKey(): String = toString()
+
+private fun kotlinx.serialization.json.JsonElement?.hasSubstantiveCodexPayload(depth: Int = 0): Boolean {
+    // v1059: reaching the inspection limit is not evidence that this tool returned anything.
+    if (depth > 32) return false
+    return when (this) {
+        null, JsonNull -> false
+        is JsonPrimitive -> !isString || content.isNotBlank()
+        is JsonObject -> values.any { it.hasSubstantiveCodexPayload(depth + 1) }
+        is JsonArray -> any { it.hasSubstantiveCodexPayload(depth + 1) }
+    }
+}
+
+private fun kotlinx.serialization.json.JsonElement?.hasSubstantiveCodexToolPayload(depth: Int = 0): Boolean {
+    if (depth > 32) return false
+    return when (this) {
+        null, JsonNull -> false
+        is JsonPrimitive -> !isString || content.isNotBlank()
+        is JsonObject -> entries.any { (key, value) ->
+            key !in setOf("type", "status", "id") && value.hasSubstantiveCodexToolPayload(depth + 1)
+        }
+        is JsonArray -> any { it.hasSubstantiveCodexToolPayload(depth + 1) }
+    }
+}
+
+private fun String.hasSubstantiveCodexToolOutput(): Boolean {
+    val parsed = runCatching { json.parseToJsonElement(this) }.getOrNull()
+    return parsed?.hasSubstantiveCodexToolPayload() ?: isNotBlank()
+}
+
+private fun StreamChunk.isConfirmedCodexTurnStateOutput(): Boolean = when (this) {
+    is StreamChunk.TextDelta -> text.isNotEmpty()
+    is StreamChunk.TextSnapshot -> text.isNotEmpty()
+    is StreamChunk.ReasoningDelta -> text.isNotEmpty()
+    is StreamChunk.ReasoningSnapshot -> text.isNotEmpty()
+    is StreamChunk.ReasoningEnd -> {
+        val encrypted = metadata?.get("encrypted_content") as? JsonPrimitive
+        encrypted != null && encrypted.isString && encrypted.content.isNotBlank()
+    }
+    is StreamChunk.ToolCallStart -> toolName.isNotEmpty()
+    is StreamChunk.ToolCallOutput -> output.hasSubstantiveCodexToolOutput()
+    is StreamChunk.ServerToolStart -> input.hasSubstantiveCodexToolPayload()
+    is StreamChunk.ServerToolEnd ->
+        status == ServerToolStatus.COMPLETED &&
+            (input.hasSubstantiveCodexToolPayload() || output.hasSubstantiveCodexToolPayload())
+    is StreamChunk.ToolCallDelta -> toolNameDelta.isNotEmpty() || inputDelta.isNotEmpty()
+    is StreamChunk.ServerToolInputDelta -> inputDelta.isNotEmpty()
+    is StreamChunk.ImageDelta -> data.isNotEmpty()
+    is StreamChunk.ImageSnapshot -> data.isNotEmpty()
+    else -> false
+}
+
 internal class ResponsesEndpoint(
     val url: String,
     val capabilities: ResponseProviderCapabilities = ResponseProviderCapabilities(),
@@ -101,7 +267,10 @@ internal class ResponsesEndpoint(
     val keyRotation: KeyRotation? = null,
     // v1045：BPS 保留 configureRequest 已写入的账号鉴权，不用空 API key 覆盖。
     val preserveConfiguredAuthorization: Boolean = false,
-)
+) {
+    // Set only on this physical Codex child request, after its credential was selected.
+    internal var codexStep: me.rerere.ai.provider.CodexWireStep? = null
+}
 
 /**
  * v323：一次生成过程中的密钥轮询状态。
@@ -216,6 +385,7 @@ class ResponseAPI(
             messages = messages,
             params = params,
             stream = true,
+            owner = endpoint.codexStep?.owner,
         ))
 
         // v255/v290：密钥轮询状态（endpoint.keyRotation 为 null 时退化为单 key，与官方一致）。
@@ -238,13 +408,14 @@ class ResponseAPI(
 
         logRequestBody(TAG, "streamText") { json.encodeToString(requestBody) }
 
-        val decoder = ResponseApiStreamDecoder()
+        val cacheReceipt = endpoint.codexStep?.receipt ?: params.agentCodexCache?.prepareRequest()
+        val decoder = ResponseApiStreamDecoder(cacheReceipt?.let { it::usage })
 
         fun sendChunks(chunks: Iterable<StreamChunk>) {
             // v290：只要对用户发出去过内容就标记 —— 换 key 重发的双保险之一（见 trySwitchKey）
             if (chunks.any()) emittedAny = true
             chunks.forEach { chunk ->
-                trySend(chunk).onFailure { e ->
+                trySend(endpoint.codexStep?.stamp(chunk) ?: chunk).onFailure { e ->
                     Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
                 }
             }
@@ -270,7 +441,21 @@ class ResponseAPI(
             return true
         }
 
+        val turnStateOrigin = java.util.concurrent.atomic.AtomicReference<CodexTurnStateOrigin?>(null)
+
         val listener = object : EventSourceListener() {
+            private var pendingTurnStates: List<String> = emptyList()
+            private var turnStateAborted: Boolean = false
+
+            override fun onOpen(eventSource: EventSource, response: Response) {
+                val origin = turnStateOrigin.get() ?: return
+                if (turnStateAborted || endpoint.codexStep?.turnStateLease == null || params.agentCodexCache == null) return
+                // v1059: accept candidate turn-state headers only from the authenticated Codex endpoint on an active segment;
+                // defer locking until real SSE progress or normal completion is decoded in onEvent.
+                if (!origin.matches(response.request) || !origin.isLeaseActive()) return
+                pendingTurnStates = response.headers(me.rerere.ai.provider.CODEX_TURN_STATE_HEADER)
+            }
+
             override fun onEvent(
                 eventSource: EventSource,
                 id: String?,
@@ -280,9 +465,29 @@ class ResponseAPI(
                 Log.d(TAG, "onEvent: $id/$type $data")
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
+                    val pending = pendingTurnStates
+                    if (!turnStateAborted && pending.isNotEmpty()) {
+                        when (evaluateCodexTurnStateEvent(type, data, result.chunks)) {
+                            CodexTurnStateEventDecision.CONFIRM -> {
+                                pendingTurnStates = emptyList()
+                                val lease = endpoint.codexStep?.turnStateLease
+                                val meter = params.agentCodexCache
+                                if (lease != null && meter != null) {
+                                    pending.forEach { value -> meter.recordTurnState(lease, value) }
+                                }
+                            }
+                            CodexTurnStateEventDecision.ABORT -> {
+                                turnStateAborted = true
+                                pendingTurnStates = emptyList()
+                            }
+                            CodexTurnStateEventDecision.IGNORE -> Unit
+                        }
+                    }
                     sendChunks(result.chunks)
                     if (result.completed) close()
                 } catch (e: Throwable) {
+                    turnStateAborted = true
+                    pendingTurnStates = emptyList()
                     // v290：流内 error（HTTP 200 + SSE error 事件）以前直接 close —— 换 key 逻辑
                     // 只挂在 onFailure 的 HTTP 状态码上，流内限流一次 key 都不换就放弃。
                     // 现在按密钥类文本判定补上。
@@ -292,6 +497,15 @@ class ResponseAPI(
             }
 
             override fun onFailure(source: EventSource, t: Throwable?, response: Response?) {
+                turnStateAborted = true
+                pendingTurnStates = emptyList()
+                t.findCodexTurnStateDeliveryUnknown()?.let { unknown ->
+                    // This is scoped to a Codex child request. The caller must not classify it as a
+                    // normal IOException and issue the same physical step again.
+                    close(CodexChildDeliveryUnknown(unknown))
+                    return
+                }
+                // v1059: this failure can arrive after a successor request; it does not clear the shared turn state.
                 // v255：密钥类错误（401/402/403/429）→ 标记失败并换下一个 key 重试。
                 // v290：换 key 次数与重发保护收敛进 trySwitchKey（把密钥池轮完为止）。
                 val code = response?.code
@@ -327,11 +541,14 @@ class ResponseAPI(
                     // OkHttp 在「响应不是 event-stream」这条路上给的 t 就是 null，而错误正文又
                     // 可能读不出来（stringSafe 只认原装 RealResponseBody），两个都空是真实场景：
                     // v284 的 Grok 额度用尽就是这样变成空回复的。
-                    close(exception ?: streamFailureFallback(response, bodyRaw))
+                    val cause = exception ?: streamFailureFallback(response, bodyRaw)
+                    close(if (endpoint.codexStep != null && response?.code == 401) me.rerere.ai.provider.CodexChildUnauthorized(cause) else cause)
                 }
             }
 
             override fun onClosed(eventSource: EventSource) {
+                turnStateAborted = true
+                pendingTurnStates = emptyList()
                 sendChunks(decoder.onClosed())
                 close()
             }
@@ -342,11 +559,71 @@ class ResponseAPI(
         } else {
             requestWithKey(rotation?.currentKey.orEmpty())
         }
-        activeEventSource = client.newEventSource(firstRequest, listener)
+        val callerJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+        if (cacheReceipt != null) kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        val codexStep = endpoint.codexStep
+        val codexMeter = params.agentCodexCache
+        fun cleanupActiveStream() {
+            if (codexMeter != null) {
+                codexStep?.turnStateLease?.let { codexMeter.revokeTurnStateLease(it) }
+            }
+            activeEventSource?.cancel()
+        }
+        try {
+            activeEventSource = if (codexStep != null && codexMeter != null && codexStep.useTurnState) {
+                // v1059: check cancellation and live login lifetime, bind continuous segment + endpoint, tag origin, and enqueue atomically.
+                codexMeter.withTurnStateLock {
+                    callerJob?.ensureActive()
+                    if (!codexStep.isTurnStateOwnerActive()) {
+                        codexMeter.resetTurnState()
+                        val cleaned = firstRequest.newBuilder()
+                            .removeHeader(me.rerere.ai.provider.CODEX_TURN_STATE_HEADER)
+                            .build()
+                        client.newEventSource(cleaned, listener)
+                    } else {
+                        val lease = codexMeter.beginTurnStateRequest(
+                            owner = codexStep.turnStateOwner,
+                            endpoint = firstRequest.url.codexTurnStateEndpointKey(),
+                        ) { callerJob?.isActive != false && codexStep.isTurnStateOwnerActive() }
+                        codexStep.turnStateLease = lease
+                        val origin = CodexTurnStateOrigin(
+                            url = firstRequest.url,
+                            authorization = firstRequest.header("Authorization"),
+                            accountId = firstRequest.header("ChatGPT-Account-ID"),
+                            meter = codexMeter,
+                            lease = lease,
+                            isOwnerActive = codexStep.isTurnStateOwnerActive,
+                            onOwnerRetired = codexStep.onTurnStateOwnerRetired,
+                        )
+                        turnStateOrigin.set(origin)
+                        val wired = firstRequest.newBuilder().apply {
+                            removeHeader(me.rerere.ai.provider.CODEX_TURN_STATE_HEADER)
+                            tag(CodexTurnStateOrigin::class.java, origin)
+                            if (codexStep.isTurnStateOwnerActive()) {
+                                lease.token?.let { header(me.rerere.ai.provider.CODEX_TURN_STATE_HEADER, it) }
+                            }
+                        }.build()
+                        client.newEventSource(wired, listener)
+                    }
+                }
+            } else if (codexStep != null && codexMeter != null) {
+                codexMeter.withTurnStateLock {
+                    callerJob?.ensureActive()
+                    codexMeter.resetTurnState()
+                    client.newEventSource(firstRequest, listener)
+                }
+            } else {
+                client.newEventSource(firstRequest, listener)
+            }
+            cacheReceipt?.submitted() // only after handing the request to OkHttp; never a billing event
+        } catch (t: Throwable) {
+            cleanupActiveStream()
+            throw t
+        }
 
         awaitClose {
             println("[awaitClose] 关闭eventSource ")
-            activeEventSource?.cancel()
+            cleanupActiveStream()
         }
         // trySend 在缓冲满时会静默丢弃 delta，导致回复中间缺字 (#1295)，因此缓冲必须无界
     }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
@@ -356,6 +633,13 @@ class ResponseAPI(
         messages: List<UIMessage>,
         params: TextGenerationParams,
         stream: Boolean
+    ): JsonObject = buildRequestBody(capabilities, messages, params, stream, null)
+
+    private fun buildRequestBody(
+        capabilities: ResponseProviderCapabilities,
+        messages: List<UIMessage>,
+        params: TextGenerationParams,
+        stream: Boolean, owner: String?
     ): JsonObject {
         return buildJsonObject {
             put("model", params.model.modelId)
@@ -378,13 +662,24 @@ class ResponseAPI(
 
             // messages
             putJsonArray("input") {
-                if (!systemPrompt.isNullOrEmpty() && systemRole != null) {
+                val frame = params.agentCodexCache?.promptFrame?.takeIf { systemRole == "developer" }
+                val suffix = frame?.suffixOf(systemPrompt)
+                if (frame != null && suffix != null) {
+                    if (!frame.background.isNullOrBlank()) {
+                        add(buildJsonObject { put("role", "developer"); put("content", frame.backgroundNotice) })
+                        add(buildJsonObject { put("role", "user"); put("content", frame.background) })
+                    }
+                    add(buildJsonObject { put("role", "developer"); put("content", frame.rules + suffix) })
+                } else if (!systemPrompt.isNullOrEmpty() && systemRole != null) {
                     add(buildJsonObject {
                         put("role", systemRole)
                         put("content", systemPrompt)
                     })
                 }
-                buildMessages(messages).forEach { add(it) }
+                val effectiveMessages = owner?.let { currentOwner ->
+                    params.agentCodexCache?.refineFollowUpMessages?.invoke(messages, currentOwner)
+                } ?: messages
+                buildMessages(effectiveMessages, params.agentCodexCache, owner).forEach { add(it) }
             }
 
             // reasoning
@@ -453,10 +748,16 @@ class ResponseAPI(
                     }
                 }
             }
-        }.mergeCustomBody(params.customBody)
+        }.mergeCustomBody(params.customBody).let { body ->
+            // v1054: only the explicitly opted-in Codex agent has a private thread cache key.
+            val meter = params.agentCodexCache ?: return@let body
+            JsonObject(body + ("prompt_cache_key" to kotlinx.serialization.json.JsonPrimitive(meter.sessionId)))
+        }
     }
 
-    internal fun buildMessages(messages: List<UIMessage>) = buildJsonArray {
+    internal fun buildMessages(messages: List<UIMessage>) = buildMessages(messages, null, null)
+
+    private fun buildMessages(messages: List<UIMessage>, meter: me.rerere.ai.provider.CodexAgentCache?, owner: String?) = buildJsonArray {
         messages
             .filter { message ->
                 message.role != MessageRole.SYSTEM && (
@@ -468,15 +769,43 @@ class ResponseAPI(
             }
             .forEach { message ->
                 if (message.role == MessageRole.ASSISTANT) {
-                    addAssistantItems(message)
+                    if (owner == null) addAssistantItems(message, meter)
+                    else addScopedCodexItems(message, owner)
                 } else {
                     addUserItems(message)
                 }
             }
     }
 
-    private fun JsonArrayBuilder.addAssistantItems(message: UIMessage) {
-        val groups = groupPartsByToolBoundary(message.parts)
+    private fun JsonArrayBuilder.addScopedCodexItems(message: UIMessage, owner: String) {
+        // Model output items stay in provider order. Local tool outputs belong AFTER all model items
+        // of that same physical response, even if reasoning/text appeared between two calls.
+        var start = 0
+        while (start < message.parts.size) {
+            val step = me.rerere.ai.provider.CodexWireStep.step(message.parts[start])
+            var end = start + 1
+            while (end < message.parts.size && me.rerere.ai.provider.CodexWireStep.step(message.parts[end]) == step) end++
+            val portable = message.parts.subList(start,end).filter { part ->
+                (part !is UIMessagePart.Reasoning && part !is UIMessagePart.ServerTool) ||
+                    me.rerere.ai.provider.CodexWireStep.owner(part) == owner
+            }
+            val items = buildJsonArray { addAssistantItems(message.copy(parts=portable), null) }
+            if (step == null) items.forEach { add(it) } // checkpoint/legacy text has no inference about step identity.
+            else {
+                val (results, generated) = items.partition { (it as? JsonObject)?.get("type")?.jsonPrimitive?.contentOrNull == "function_call_output" }
+                generated.forEach { add(it) }; results.forEach { add(it) }
+            }
+            start=end
+        }
+    }
+
+    private fun JsonArrayBuilder.addAssistantItems(message: UIMessage, meter: me.rerere.ai.provider.CodexAgentCache?) {
+        val original = groupPartsByToolBoundary(message.parts)
+        // v1058: parallel calls remain together; a later model request cannot move already-sent results.
+        val groups = if (meter == null) original else original.flatMap { group ->
+            if (group is PartGroup.Tools) meter.splitObservedBatches(group.tools) { it.toolCallId }.map(PartGroup::Tools)
+            else listOf(group)
+        }
         val contentBuffer = mutableListOf<UIMessagePart>()
 
         for (group in groups) {

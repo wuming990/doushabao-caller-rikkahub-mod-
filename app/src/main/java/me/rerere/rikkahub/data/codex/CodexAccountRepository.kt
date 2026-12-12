@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.codex
 
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CompletableDeferred
@@ -36,6 +37,70 @@ class CodexAccountRepository internal constructor(
     private val resetClient by lazy { client.newBuilder().followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).callTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build() }
     private val pendingJsonImports = mutableMapOf<String, PendingJsonImport>()
+    // The winner is chosen only AFTER the remote response is verified and immediately before
+    // local settlement. A cancelled import never protects a network wait; if the local write
+    // already won, its UI finally must see that write's real outcome (including disk failure).
+    private class JoinedImport(private val caller: kotlinx.coroutines.Job?, private val signal: AtomicBoolean?) {
+        private enum class Phase { WAITING, WRITING, CANCELLED, FINISHED }
+        private var phase=Phase.WAITING
+        private val settled=CompletableDeferred<Unit>()
+        @Synchronized fun beginWrite():Boolean {
+            if (phase!=Phase.WAITING || caller?.isActive!=true) return false
+            phase=Phase.WRITING
+            return true
+        }
+        @Synchronized fun finishWrite(saved:Boolean) {
+            if (phase!=Phase.WRITING) return
+            if (saved) signal?.set(true)
+            phase=Phase.FINISHED
+            settled.complete(Unit)
+        }
+        suspend fun cancelOrWaitForLocalWrite() {
+            val writing=synchronized(this) {
+                if (phase==Phase.WAITING) phase=Phase.CANCELLED
+                phase==Phase.WRITING
+            }
+            if (writing) withContext(NonCancellable) { settled.await() }
+        }
+    }
+    private class AgentExchange(val account: CodexAccount, @Volatile var accessWasRejected: Boolean) {
+        val finished = CompletableDeferred<JsonImportOutcome>()
+        var verifiedImportIdentity = false // only a server-issued response matching the bound row qualifies
+        // Set and consumed under the repository mutex; a cancelled waiter cannot certify a login.
+        var explicitImportWaiter: JoinedImport? = null
+        @Volatile var retired = false
+            private set
+        @Volatile var cancelledBeforeSend = false
+            private set
+        lateinit var call: okhttp3.Call
+        private var sending = false
+        private val interest = java.util.IdentityHashMap<kotlinx.coroutines.Job,Int>()
+        @Synchronized fun add(job:kotlinx.coroutines.Job?) { if(job!=null) interest[job]=(interest[job]?:0)+1 }
+        @Synchronized fun drop(job:kotlinx.coroutines.Job?) {
+            if(job!=null) (interest[job]?:0).let { if(it<=1) interest.remove(job) else interest[job]=it-1 }
+            if(!sending && interest.keys.none { it.isActive }) cancelQueued()
+        }
+        @Synchronized fun retire() { retired=true; if(!sending) cancelQueued() }
+        @Synchronized fun beforePhysicalSend(): Boolean {
+            if(retired || cancelledBeforeSend || interest.keys.none { it.isActive }) { cancelQueued(); return false }
+            sending=true;return true
+        }
+        private fun cancelQueued(){ cancelledBeforeSend=true;call.cancel() }
+        suspend fun await(job:kotlinx.coroutines.Job?, alreadyAdded:Boolean=false): JsonImportOutcome {
+            if(!alreadyAdded) add(job)
+            try {return finished.await()} finally {drop(job)}
+        }
+    }
+    private val agentExchanges = mutableMapOf<String, AgentExchange>()
+    // Refresh has its own physical transport budget; long generations must not occupy its queue.
+    private val agentExchangeClient by lazy { client.newBuilder().dispatcher(okhttp3.Dispatcher())
+        .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
+        .addNetworkInterceptor { chain ->
+            val request=chain.request();val lease=request.tag(AgentExchange::class.java)
+            if (lease != null && !lease.beforePhysicalSend()) throw IOException("Codex refresh cancelled before sending")
+            chain.proceed(request)
+        }.callTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build() }
+
     private var state = store.read().let { stored ->
         stored.copy(
             accounts = stored.accounts.map { account ->
@@ -69,7 +134,7 @@ class CodexAccountRepository internal constructor(
                     it.email == identity.email
                 }
         }
-        val account = CodexAccount(
+        val account = bindModelAccessEvidence(existing, CodexAccount(
             id = existing?.id ?: "${identity.userId.ifBlank { identity.email }}:${identity.accountId}",
             userId = identity.userId,
             name = identity.name,
@@ -86,12 +151,15 @@ class CodexAccountRepository internal constructor(
             enabled = existing?.enabled ?: true,
             tokenStatus = CodexTokenStatus.AVAILABLE,
             usage = existing?.usage,
-        )
+        ), retire = false)
         updateState(
             state.copy(
                 accounts = state.accounts.filterNot { it.id == account.id } + account
             )
         )
+        // Record the successful login only after durable save, not an attempted login. A slow
+        // import may settle a rotated refresh token but cannot replace this newer interactive login.
+        pendingJsonImports.values.forEach { it.newerLogins += account.id }
         account
     }
 
@@ -106,9 +174,44 @@ class CodexAccountRepository internal constructor(
             input = input,
             json = json,
             importOne = { refreshToken ->
-                jsonImportMutex.withLock {
-                    val pending = mutex.withLock {
-                        PendingJsonImport().also { pendingJsonImports[refreshToken] = it }
+                jsonImportMutex.withLock importLock@{
+                    var cancelledFlight:AgentExchange?=null
+                    var pending:PendingJsonImport
+                    val join=JoinedImport(currentCoroutineContext()[kotlinx.coroutines.Job], commitSignal)
+                    while(true) {
+                        currentCoroutineContext().ensureActive()
+                        val (owned, rotating)=mutex.withLock {
+                            val prior=cancelledFlight
+                            if(prior!=null && (prior.retired || state.accounts.none { it.id==prior.account.id && it.refreshToken==refreshToken &&
+                                    it.agentAffinityFingerprint()==prior.account.agentAffinityFingerprint() }))
+                                throw CodexJsonImportException(CodexJsonImportError.ACCOUNT_CHANGED)
+                            val flight=agentExchanges[refreshToken]
+                            if (flight == null) {
+                                val owner = prior?.account ?: state.accounts.singleOrNull { it.refreshToken == refreshToken }
+                                PendingJsonImport(owner).also { pendingJsonImports[refreshToken] = it } to null
+                            } else {
+                                flight.explicitImportWaiter = join
+                                null to flight
+                            }
+                        }
+                        if(rotating==null){pending=checkNotNull(owned);break}
+                        // The identical refresh token was already submitted. Consume its verified local
+                        // result instead of spending a one-time refresh credential twice.
+                        val result=try { rotating.await(currentCoroutineContext()[kotlinx.coroutines.Job]) }
+                            catch (e: CancellationException) { join.cancelOrWaitForLocalWrite(); throw e }
+                        when (result) {
+                            is JsonImportOutcome.Saved -> return@importLock mutex.withLock {
+                                if (!rotating.verifiedImportIdentity) throw CodexJsonImportException(CodexJsonImportError.IDENTITY_FAILED)
+                                val saved = state.accounts.singleOrNull { it.id == result.accountId &&
+                                    it.agentAffinityFingerprint() == rotating.account.agentAffinityFingerprint() }
+                                    ?: throw CodexJsonImportException(CodexJsonImportError.ACCOUNT_CHANGED)
+                                saved.email.ifBlank { saved.name }
+                            }
+                            is JsonImportOutcome.Failed -> throw CodexJsonImportException(result.kind,result.httpStatus)
+                            // This is the only safe takeover case: the cancelled exchange never sent
+                            // the credential. A separate still-authorized import can now reserve it.
+                            JsonImportOutcome.NotStarted -> {cancelledFlight=rotating;continue}
+                        }
                     }
                     var outcome: JsonImportOutcome = JsonImportOutcome.NotStarted
                     try {
@@ -131,7 +234,20 @@ class CodexAccountRepository internal constructor(
                                             }
                                     }
                                     if (wasDeleted) throw CodexJsonImportException(CodexJsonImportError.ACCOUNT_CHANGED)
-                                    val account = mergeCodexJsonImportedAccount(state.accounts, verified)
+                                    val bound = pending.boundAccount
+                                    val live = findCodexJsonImportedAccount(state.accounts, identity)
+                                    if (bound != null && (live == null || live.id != bound.id ||
+                                                live.refreshToken != refreshToken || live.agentAffinityFingerprint() != bound.agentAffinityFingerprint()))
+                                        throw CodexJsonImportException(CodexJsonImportError.ACCOUNT_CHANGED)
+                                    val proposed = if (live != null && (live.id in pending.newerLogins ||
+                                                bound != null && live.accessToken != bound.accessToken)) {
+                                        if (live.refreshToken != refreshToken) throw CodexJsonImportException(CodexJsonImportError.ACCOUNT_CHANGED)
+                                        live.copy(refreshToken = verified.refreshToken)
+                                    } else mergeCodexJsonImportedAccount(state.accounts, verified)
+                                    // Verified import keeps the ordinary pool's original success
+                                    // semantics. Child eligibility is independent of that status.
+                                    val account = bindModelAccessEvidence(live, proposed, retire=false,
+                                        verifiedAccess = verified.accessToken)
                                     try {
                                         updateState(state.copy(accounts = state.accounts.filterNot { it.id == account.id } + account))
                                     } catch (e: CancellationException) {
@@ -139,7 +255,7 @@ class CodexAccountRepository internal constructor(
                                     } catch (_: Exception) {
                                         throw CodexJsonImportException(CodexJsonImportError.STORAGE_FAILED)
                                     }
-                                    outcome = JsonImportOutcome.Saved(account.id)
+                                    outcome = JsonImportOutcome.Saved(account.id, installedAccess = live == null || live.accessToken != account.accessToken)
                                     commitSignal?.set(true)
                                     account.email.ifBlank { account.name }
                                 }
@@ -179,7 +295,7 @@ class CodexAccountRepository internal constructor(
             if (!candidate.isAvailable()) return@repeat
             updateState(state.copy(nextAccountIndex = (index + 1) % state.accounts.size))
             val fresh = try {
-                ensureFreshLocked(candidate)
+                ensureFreshLocked(candidate, ordinaryRoundRobin=true)
             } catch (e: CancellationException) {
                 // v1009 审查位要求：这里不能吞取消 —— 用户点停止时要立刻停，
                 // 不许被当成「这个号刷新失败，换下一个」继续跑。
@@ -196,6 +312,217 @@ class CodexAccountRepository internal constructor(
         error("No available Codex account")
     }
 
+    /** v1058: only calls made by an actual Codex subagent enter here. A preferred hit does not
+     * advance the normal round-robin cursor. Revalidate against the live pool on every request. */
+    internal suspend fun acquireAgentAccount(pin: me.rerere.ai.provider.CodexAgentAccountPin): IssuedAgentLogin {
+        // Wait on already OBSERVED receipts only at the next selection, never on reply delivery.
+        val failed = mutableSetOf<String>()
+        return withCodexAccountStateLock(onFailedAgent = { failed.add(it) }) { settled ->
+            if (state.accounts.isEmpty()) error("No Codex account is signed in")
+            val saved = pin.read()
+            checkAgentReceiptFenceLocked()
+            val parked = saved?.takeIf { it.startsWith("!") }?.drop(1)
+            // An unqualified denial remains a reason to avoid that login until BOTH windows have
+            // newer committed observations. After process restart, only new status reads count.
+            val preferred = if (parked != null && bothWindowsNewer(parked, lastUnqualifiedDenial[parked] ?: 0L)) parked else saved
+            val avoided = parked.takeUnless { it == preferred }
+            val ring = state.accounts.indices.map { (state.nextAccountIndex + it).mod(state.accounts.size) }
+            val eligible = ring.filter { state.accounts[it].let { row -> row.id !in failed && !row.modelAccessRejected && row.isAvailable() } }
+            val order = eligible.sortedBy { index ->
+                val owner = state.accounts[index].agentAffinityFingerprint()
+                when { owner == preferred -> 0; owner == avoided -> 2; else -> 1 }
+            }
+            var waiting: CodexImportPending? = null
+            for (index in order) {
+                val account = state.accounts[index]
+                // Consume the exact result of the one just-completed refresh at this selection.
+                // A ticket with less than the 30-second speculative margin is still valid now.
+                val fresh = try { if(settled==account.id) {
+                    if(account.expiresAt<=System.currentTimeMillis() || account.accessToken.isBlank()) { failed.add(account.id);continue }
+                    account
+                } else ensureFreshLocked(account, protectIssuedExchange = true) }
+                    catch (e: CancellationException) { throw e }
+                    catch (e: CodexImportPending) { if(e.submittedHere) throw e; waiting = e; continue }
+                    catch (_: Exception) { currentCoroutineContext().ensureActive(); continue }
+                currentCoroutineContext().ensureActive()
+                checkAgentReceiptFenceLocked()
+                val owner = fresh.agentAffinityFingerprint()
+                if (owner != preferred) updateState(state.copy(nextAccountIndex = (index + 1) % state.accounts.size))
+                if (owner != saved) pin.write(owner)
+                return@withCodexAccountStateLock issueChildLogin(fresh)
+            }
+            waiting?.let { throw it }
+            error("No available Codex account")
+        }
+    }
+
+    private class AgentReceiptFence(val job:kotlinx.coroutines.Job):Exception()
+    private fun checkAgentReceiptFenceLocked() {
+        synchronized(agentReceiptOrder) { lastAgentReceipt?.takeUnless { it.isCompleted } }?.let { throw AgentReceiptFence(it) }
+    }
+    private val observationOrder=java.util.concurrent.atomic.AtomicLong()
+    private val authoritativeWindows=mutableMapOf<String,Pair<Long,Long>>()
+    // The status screen keeps its existing INVALID display/routing. Only an already-issued
+    // child may distinguish an access-only probe rejection from definitive credential failure.
+    private val probeOnlyInvalid = mutableSetOf<String>()
+    private val lastUnqualifiedDenial = mutableMapOf<String, Long>()
+    private fun bothWindowsNewer(owner: String, stamp: Long): Boolean =
+        authoritativeWindows[owner]?.let { minOf(it.first, it.second) > stamp } == true
+    internal fun nextObservation():Long=observationOrder.incrementAndGet()
+    private val agentReceiptOrder = Any()
+    private var lastAgentReceipt: kotlinx.coroutines.Job? = null
+    internal fun queueAgentReceipt(scope: kotlinx.coroutines.CoroutineScope, save: suspend () -> Unit) {
+        val job = synchronized(agentReceiptOrder) {
+            val before = lastAgentReceipt
+            scope.launch(Dispatchers.IO, start=kotlinx.coroutines.CoroutineStart.LAZY) { before?.join(); save() }
+                .also { lastAgentReceipt=it }
+        }
+        job.invokeOnCompletion { synchronized(agentReceiptOrder) { if(lastAgentReceipt===job) lastAgentReceipt=null } }
+        job.start()
+    }
+
+    // No persistent identity or limits are added. Deleting the row severs any waiting handshake,
+    // including when an interactive login recreates exactly the same id before the waiter wakes.
+    internal class ObservedAccess { @Volatile var generation401: Boolean = false }
+    internal class LoginLifetime(val id: Long) {
+        @Volatile var active: Boolean = true
+        private val retireHooks = mutableSetOf<() -> Unit>()
+        fun registerOnRetire(hook: () -> Unit): () -> Unit {
+            val fireNow = synchronized(this) {
+                if (!active) true else {
+                    retireHooks += hook
+                    false
+                }
+            }
+            if (fireNow) {
+                runCatching { hook() }
+                return {}
+            }
+            return { synchronized(this) { retireHooks -= hook } }
+        }
+        fun retire() {
+            val hooks = synchronized(this) {
+                if (!active) return
+                active = false
+                retireHooks.toList().also { retireHooks.clear() }
+            }
+            hooks.forEach { runCatching { it() } }
+        }
+    }
+    internal class IssuedAgentLogin(val account: CodexAccount, val lifetime: LoginLifetime, val observed: ObservedAccess)
+    private val nextLifetimeId = java.util.concurrent.atomic.AtomicLong()
+    private val loginLifetimes = mutableMapOf<String, LoginLifetime>()
+    // One bit for the currently installed access on that row. A late callback can set only
+    // the old object captured when its request was issued. No ticket text is stored here.
+    private val observedAccess = mutableMapOf<String, ObservedAccess>()
+    private fun issueChildLogin(account: CodexAccount) = IssuedAgentLogin(account,
+        loginLifetimes.getOrPut(account.id) { LoginLifetime(nextLifetimeId.incrementAndGet()) },
+        observedAccess.getOrPut(account.id) { ObservedAccess() })
+
+    /** Resolve this physical request's rejected ACCESS credential, not the outcome of some other
+     * operation. A successful import may have changed only RT, and a superseded import may fail
+     * while the actual account already has a perfectly valid new AT. Never replay a submitted RT. */
+    internal suspend fun refreshAgentCredential(issued: IssuedAgentLogin, rejected: String): IssuedAgentLogin {
+        val owner = issued.account.agentAffinityFingerprint()
+        val unusableAccess = mutableSetOf(rejected)
+        val spentRefresh = mutableSetOf<String>()
+        var generationRefreshSettled = false
+        var observeOnly = false
+        var lastFailure: JsonImportOutcome.Failed? = null
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            var awaitingRefresh: String? = null
+            try {
+                return mutex.withLock {
+                    // A finalized physical 401 may already be queued for local bookkeeping. Wait
+                    // outside this lock so its durable account state participates in this choice.
+                    checkAgentReceiptFenceLocked()
+                    val current = state.accounts.singleOrNull { it.agentAffinityFingerprint() == owner && it.enabled }
+                        ?: error("Codex account no longer available")
+                    check(loginLifetimes[current.id] === issued.lifetime) { "Codex account changed during authentication" }
+                    awaitingRefresh = current.refreshToken
+                    val hard = current.modelAccessRejected || (current.tokenStatus == CodexTokenStatus.INVALID && current.id !in probeOnlyInvalid)
+                    if (hard) {
+                        observeOnly = true
+                        unusableAccess += current.accessToken
+                    }
+                    if (observeOnly) {
+                        // Once this request became a passive observer it cannot become a refresh
+                        // owner, even after the observed operation returned a different RT.
+                        val other = agentExchanges[current.refreshToken]?.takeIf { it.account.id == current.id }
+                        if (other != null) throw CodexImportPending(other.finished, exchange=other)
+                        pendingJsonImports[current.refreshToken]?.let { throw CodexImportPending(it.finished) }
+                        if (hard) error("Codex account no longer available")
+                    } else awaitChangingTicketLocked(current, rejected)
+                    if (current.tokenStatus != CodexTokenStatus.INVALID && current.accessToken.isNotBlank() &&
+                        current.accessToken !in unusableAccess && current.expiresAt > System.currentTimeMillis()) return@withLock issueChildLogin(current)
+                    if (observeOnly || generationRefreshSettled || current.refreshToken in spentRefresh) {
+                        lastFailure?.let { throw CodexJsonImportException(it.kind, it.httpStatus) }
+                        error("No replacement for the rejected Codex access credential")
+                    }
+                    issueChildLogin(ensureFreshLocked(current, force=true, protectIssuedExchange=true, rejectedAccess=rejected))
+                }
+            } catch (fence: AgentReceiptFence) {
+                fence.job.join()
+            } catch (pending: CodexImportPending) {
+                val flight=pending.exchange
+                // If somebody was already replacing a rejected intermediate AT, do not reuse it
+                // for a late 401 just because it is different from this request's original AT.
+                val result = if (flight == null || observeOnly) pending.finished.await()
+                    else flight.await(currentCoroutineContext()[kotlinx.coroutines.Job], pending.submittedHere)
+                currentCoroutineContext().ensureActive()
+                if (flight?.accessWasRejected == true) unusableAccess += flight.account.accessToken
+                if (result != JsonImportOutcome.NotStarted) spentRefresh += checkNotNull(awaitingRefresh)
+                lastFailure = result as? JsonImportOutcome.Failed
+                // Limit only this exact physical refresh: an import/merge of RT alone is not an
+                // authentication retry. An unrelated failed wait does not invalidate a newer login.
+                if (flight != null && result is JsonImportOutcome.Saved && result.installedAccess) generationRefreshSettled = true
+            }
+        }
+    }
+
+    internal suspend fun recordAgentAccountResult(pin: me.rerere.ai.provider.CodexAgentAccountPin,
+            issued: IssuedAgentLogin, status: Int, received: CodexUsageSnapshot?, renewed: Boolean, stamp:Long) = mutex.withLock {
+        val account = issued.account
+        if (loginLifetimes[account.id] !== issued.lifetime) return@withLock
+        val owner = account.agentAffinityFingerprint()
+        val current = state.accounts.singleOrNull { it.id == account.id && it.agentAffinityFingerprint() == owner }
+            ?: return@withLock
+        // A late account-wide 429/limit remains valid after token refresh. A stale token-specific
+        // 401 must never retire the replacement token or undo a later healthy binding.
+        val sameTicket = current.accessToken == account.accessToken
+        val fence=authoritativeWindows[owner] ?: (0L to 0L)
+        val usage=received?.copy(primary=received.primary.takeIf{stamp>fence.first},secondary=received.secondary.takeIf{stamp>fence.second})
+            ?.takeIf{it.primary!=null || it.secondary!=null}
+        // A quantified full window already excludes the account through isAvailable() and can
+        // recover on its own reset. Do not make that temporary quota into a permanent thread ban.
+        // Classify at observed headers; saving may have been queued until AFTER this known reset.
+        val identifiedFull = received != null && !current.copy(enabled=true, tokenStatus=CodexTokenStatus.AVAILABLE, usage=received).isAvailable(received.updatedAt)
+        val definitive401 = status == 401 && renewed && sameTicket
+        if (definitive401) {
+            // The last HTTP retry has no further authenticator callback. Propagate its actual
+            // rejection to an already-issued refresh for this same identity and access ticket.
+            agentExchanges[current.refreshToken]?.takeIf { it.account.id == current.id && it.account.accessToken == account.accessToken }
+                ?.accessWasRejected = true
+        }
+        val unqualified = status == 429 && !identifiedFull || status == 401 && sameTicket
+        val avoid = unqualified && (definitive401 || !bothWindowsNewer(owner, stamp))
+        if (avoid) lastUnqualifiedDenial[owner] = maxOf(stamp, lastUnqualifiedDenial[owner] ?: 0L)
+        // The account's durable receipt and the child's soft preference live in different stores.
+        // Failure of either must not withhold an otherwise writable update from the other one.
+        var accountWriteFailure: Exception? = null
+        try {
+            if (usage != null || definitive401) replaceAccount(current.id) {
+                it.copy(usage = mergeCodexAgentUsage(it.usage, usage),
+                    tokenStatus = if (definitive401) CodexTokenStatus.INVALID else it.tokenStatus,
+                    modelAccessRejected = definitive401 || it.modelAccessRejected)
+            }
+            if (definitive401) probeOnlyInvalid.remove(current.id)
+        } catch (e: CancellationException) { throw e } catch (e: Exception) { accountWriteFailure=e }
+        if (avoid && pin.read() == owner) pin.write("!$owner")
+        accountWriteFailure?.let { throw it }
+    }
+
     suspend fun updateUsage(accountId: String, usage: CodexUsageSnapshot) = mutex.withLock {
         replaceAccount(accountId) { it.copy(usage = usage) }
     }
@@ -204,12 +531,20 @@ class CodexAccountRepository internal constructor(
         replaceAccount(accountId) { it.copy(enabled = enabled) }
     }
 
-    suspend fun markInvalid(accountId: String, expectedAccessToken: String? = null) = mutex.withLock {
+    suspend fun markInvalid(accountId: String, expectedAccessToken: String? = null) =
+        markInvalid(accountId, expectedAccessToken, fromModel = false)
+
+    internal suspend fun markGenerationInvalid(accountId: String, expectedAccessToken: String) =
+        markInvalid(accountId, expectedAccessToken, fromModel = true)
+
+    private suspend fun markInvalid(accountId: String, expectedAccessToken: String?, fromModel: Boolean) = mutex.withLock {
         // v1052: an old queued401 must not retire credentials already replaced by login/refresh.
         if (expectedAccessToken != null && state.accounts.firstOrNull { it.id == accountId }?.accessToken != expectedAccessToken) {
             return@withLock
         }
-        replaceAccount(accountId) { it.copy(tokenStatus = CodexTokenStatus.INVALID) }
+        replaceAccount(accountId) { it.copy(tokenStatus = CodexTokenStatus.INVALID,
+            modelAccessRejected = fromModel || it.modelAccessRejected) }
+        probeOnlyInvalid.remove(accountId)
     }
 
     suspend fun delete(accountId: String) = mutex.withLock {
@@ -222,19 +557,27 @@ class CodexAccountRepository internal constructor(
                 // Keep only an unresolved receipt when signing out: no credentials or plaintext identity.
                 resetReceipts = if (resetOwner != null && state.resetReceipts[resetOwner]?.outcome != null)
                     state.resetReceipts - resetOwner else state.resetReceipts,
-            )
+            ),
+            beforePublish = {
+                // v1059: retire LoginLifetime after durable write succeeds and BEFORE publishing updated accounts.
+                if (deleted != null) loginLifetimes.remove(deleted.id)?.retire()
+            },
         )
         // v1052: scoped to active imports only; an explicit delete wins even if a new login reuses the ID.
         if (deleted != null) {
+            val owner = deleted.agentAffinityFingerprint()
+            authoritativeWindows.remove(owner); lastUnqualifiedDenial.remove(owner)
+            agentExchanges.values.filter { it.account.id == accountId }.forEach { it.retire() }
             val identity = CodexIdentity(deleted.chatgptAccountId, deleted.userId, deleted.email, deleted.name)
             pendingJsonImports.values.forEach { it.deletedAccounts += identity }
         }
     }
 
-    suspend fun refreshAccount(accountId: String): CodexAccount = withCodexAccountStateLock { _ ->
+    suspend fun refreshAccount(accountId: String): CodexAccount = withCodexAccountStateLock { settled ->
         val account = state.accounts.firstOrNull { it.id == accountId }
             ?: error("Codex account not found")
-        val fresh = ensureFreshLocked(account)
+        awaitChangingTicketLocked(account)
+        val fresh = if(settled==account.id && account.expiresAt>System.currentTimeMillis()) account else ensureFreshLocked(account)
         fetchUsageLocked(fresh)
     }
 
@@ -347,67 +690,207 @@ class CodexAccountRepository internal constructor(
 
     private sealed interface JsonImportOutcome {
         data object NotStarted : JsonImportOutcome
-        data class Saved(val accountId: String) : JsonImportOutcome
+        data class Saved(val accountId: String, val installedAccess: Boolean = true) : JsonImportOutcome
         data class Failed(val kind: CodexJsonImportError, val httpStatus: Int? = null, val uncertain: Boolean) : JsonImportOutcome
     }
 
-    private class PendingJsonImport {
+    private class PendingJsonImport(val boundAccount: CodexAccount?) {
+        val newerLogins = mutableSetOf<String>()
         val finished = CompletableDeferred<JsonImportOutcome>()
         val deletedAccounts = mutableListOf<CodexIdentity>()
     }
 
-    private class CodexImportPending(val finished: CompletableDeferred<JsonImportOutcome>) :
+    private class CodexImportPending(val finished: CompletableDeferred<JsonImportOutcome>, val agentOwner: String? = null,
+                                     val submittedHere: Boolean = false, val exchange: AgentExchange? = null) :
         Exception("Codex JSON verification is in progress")
 
     // v1052: only an account needing the same in-flight RT waits; release the pool lock while it does.
     // The original refresh/usage protocol stays below; a completed same-account import is already a refresh.
-    private suspend fun <T> withCodexAccountStateLock(action: suspend (String?) -> T): T {
+    private suspend fun <T> withCodexAccountStateLock(onFailedAgent: ((String) -> Unit)? = null,
+                                                       action: suspend (String?) -> T): T {
         var importedAccountId: String? = null
         while (true) {
             currentCoroutineContext().ensureActive()
             try {
                 return mutex.withLock { action(importedAccountId) }
+            } catch (fence: AgentReceiptFence) {
+                fence.job.join() // outside the account lock. Recheck inside, even if the reader was already queued.
             } catch (pending: CodexImportPending) {
-                when (val result = pending.finished.await()) {
+                val result = pending.exchange?.await(currentCoroutineContext()[kotlinx.coroutines.Job], pending.submittedHere)
+                    ?: pending.finished.await()
+                currentCoroutineContext().ensureActive()
+                when (result) {
                     is JsonImportOutcome.Saved -> importedAccountId = result.accountId
                     JsonImportOutcome.NotStarted -> importedAccountId = null
-                    is JsonImportOutcome.Failed -> throw CodexJsonImportException(result.kind, result.httpStatus)
+                    is JsonImportOutcome.Failed -> {
+                        if (pending.agentOwner != null && onFailedAgent != null) onFailedAgent(pending.agentOwner)
+                        else throw CodexJsonImportException(result.kind, result.httpStatus)
+                    }
                 }
             }
         }
     }
 
+    private fun awaitChangingTicketLocked(account:CodexAccount, rejectedAccess: String? = null) {
+        agentExchanges[account.refreshToken]?.let {
+            if (rejectedAccess == it.account.accessToken) it.accessWasRejected = true
+            throw CodexImportPending(it.finished,it.account.id,exchange=it)
+        }
+        pendingJsonImports[account.refreshToken]?.let {throw CodexImportPending(it.finished)}
+    }
+
     private suspend fun ensureFreshLocked(
         account: CodexAccount,
         force: Boolean = false,
+        protectIssuedExchange: Boolean = false,
+        ordinaryRoundRobin:Boolean = false,
+        rejectedAccess: String? = null,
     ): CodexAccount {
-        if (!force && account.expiresAt > System.currentTimeMillis() + REFRESH_MARGIN_MS) {
-            return account
-        }
+        val inFlight=agentExchanges[account.refreshToken]
+        // Only join when this request would have to use the same refresh credential. In particular
+        // an unmarked ordinary directory request keeps v1057's valid-access-ticket round robin.
+        if (!force && account.expiresAt > System.currentTimeMillis() + REFRESH_MARGIN_MS &&
+            (ordinaryRoundRobin || inFlight==null)) return account
+        inFlight?.let { throw CodexImportPending(it.finished, it.account.id, exchange=it) }
         pendingJsonImports[account.refreshToken]?.let { throw CodexImportPending(it.finished) }
-        val response = withContext(Dispatchers.IO) {
+        fun refreshCall(lease:AgentExchange?=null): okhttp3.Call {
             val body = FormBody.Builder()
                 .add("grant_type", "refresh_token")
                 .add("client_id", CodexOAuthManager.CLIENT_ID)
                 .add("refresh_token", account.refreshToken)
                 .add("scope", CodexOAuthManager.REFRESH_SCOPES)
                 .build()
-            client.newCall(
+            return (if (protectIssuedExchange) agentExchangeClient else client).newCall(
                 Request.Builder()
                     .url(CodexOAuthManager.TOKEN_URL)
+                    .apply { if(lease!=null) tag(AgentExchange::class.java,lease) }
                     .post(body)
                     .build()
-            ).await()
+            )
         }
-        val responseBody = response.body.string()
-        if (!response.isSuccessful) {
-            if (isCodexRefreshAuthenticationFailure(response.code, responseBody, json)) {
-                replaceAccount(account.id) { it.copy(tokenStatus = CodexTokenStatus.INVALID) }
+        if (!protectIssuedExchange) {
+            val response = withContext(Dispatchers.IO) { refreshCall().await() }
+            return response.use { saveRefreshLocked(account,it) }
+        }
+        // The OAuth server may rotate a one-time refresh credential as soon as this request is
+        // accepted. Protect *only receipt+commit of that already-submitted exchange*, not generation.
+        currentCoroutineContext().ensureActive()
+        val flight=AgentExchange(account, accessWasRejected = rejectedAccess == account.accessToken)
+        val call=refreshCall(flight);flight.call=call
+        flight.add(currentCoroutineContext()[kotlinx.coroutines.Job])
+        agentExchanges[account.refreshToken]=flight
+        try {
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: IOException) { settleAgentRefresh(flight, null, null) }
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    val code=response.code
+                    val body=try { response.use { it.body.string() } } catch (_: IOException) { null }
+                    settleAgentRefresh(flight, code, body)
+                }
+            })
+        } catch(e:Exception) { agentExchanges.remove(account.refreshToken,flight);throw e }
+        // Reserved + submitted exactly once. All network and response-body reads are outside the
+        // mutex. Cancellation stops waiting/selection; only settlement of the issued exchange lives on.
+        throw CodexImportPending(flight.finished,account.id,submittedHere=true,exchange=flight)
+    }
+
+    private fun settleAgentRefresh(flight: AgentExchange, status: Int?, body: String?) {
+        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+            mutex.withLock {
+                var result: JsonImportOutcome = JsonImportOutcome.Failed(CodexJsonImportError.NETWORK_FAILED, status, true)
+                var committingImport: JoinedImport? = null
+                try {
+                    val old=flight.account
+                    val live=state.accounts.singleOrNull { it.id==old.id && it.agentAffinityFingerprint()==old.agentAffinityFingerprint() }
+                    if(flight.cancelledBeforeSend && !flight.retired) {
+                        result=JsonImportOutcome.NotStarted
+                    } else if(flight.retired || live==null || live.refreshToken!=old.refreshToken) {
+                        result=JsonImportOutcome.Failed(CodexJsonImportError.ACCOUNT_CHANGED, null, false)
+                    } else if(status!=null && body!=null) {
+                        result=JsonImportOutcome.Failed(CodexJsonImportError.REFRESH_FAILED,status,status>=500)
+                        val verified = if(status in 200..299) try {
+                            parseCodexJsonTokenResponse(body,old.refreshToken,json)
+                        } catch (_: CodexJsonImportException) { null } else null
+                        val identity=verified?.identity
+                        val same = identity != null && findCodexJsonImportedAccount(listOf(live),identity)?.id==live.id
+                        val contradictory = identity != null && (identity.accountId != live.chatgptAccountId ||
+                            live.userId.isNotBlank() && identity.userId.isNotBlank() && identity.userId!=live.userId ||
+                            live.userId.isBlank() && live.email.isNotBlank() && identity.email.isNotBlank() && !identity.email.equals(live.email,true))
+                        if (contradictory || (status !in 200..299 && live.accessToken!=old.accessToken)) {
+                            result=JsonImportOutcome.Failed(CodexJsonImportError.ACCOUNT_CHANGED,null,false)
+                        } else {
+                            if(status !in 200..299) saveRefreshDataLocked(live,status,body,
+                                modelRejected = flight.accessWasRejected && live.accessToken == old.accessToken)
+                            else {
+                                val data=json.parseToJsonElement(body).jsonObject
+                                val access=verified?.accessToken ?: (data["access_token"] as? kotlinx.serialization.json.JsonPrimitive)
+                                    ?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf {it.isNotEmpty()} ?: error("Empty refreshed access token")
+                                val rt=verified?.refreshToken ?: (data["refresh_token"] as? kotlinx.serialization.json.JsonPrimitive)
+                                    ?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf {it.isNotEmpty()} ?: old.refreshToken
+                                val now=System.currentTimeMillis()
+                                val expiry=verified?.expiresAt ?: (data["expires_in"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.toLongOrNull()
+                                    ?.takeIf{it>0 && it<=(Long.MAX_VALUE-now)/1000}?.let{now+it*1000} ?: (now+3_600_000L)
+                                // The current login may have obtained a newer access token while still
+                                // depending on this rotated RT. Never replace that newer access token.
+                                val proposed=if(live.accessToken!=old.accessToken) live.copy(refreshToken=rt)
+                                    else live.copy(accessToken=access, refreshToken=rt, expiresAt=expiry, tokenStatus=CodexTokenStatus.AVAILABLE)
+                                // When import joins this already-issued exchange it must have the
+                                // same verified outcome as starting its own. Settle here, NOT on
+                                // late waiter wakeup: a later login/deletion/401 must never be undone.
+                                committingImport=flight.explicitImportWaiter?.takeIf { same && it.beginWrite() }
+                                val retained=bindModelAccessEvidence(live, proposed, retire=committingImport==null, verifiedAccess=access)
+                                // This physical access already got a generation 401. A successful
+                                // refresh that echoes the very same access is not a fresh model ticket.
+                                // Keep the new refresh credential, without changing ordinary routing.
+                                val saved=if (flight.accessWasRejected && live.accessToken == old.accessToken &&
+                                    retained.accessToken == old.accessToken) retained.copy(modelAccessRejected=true) else retained
+                                updateState(state.copy(accounts=state.accounts.map { if(it.id==live.id)saved else it }))
+                            }
+                            flight.verifiedImportIdentity=same
+                            result=JsonImportOutcome.Saved(live.id, installedAccess = live.accessToken == old.accessToken)
+                        }
+                    }
+                } catch (_: Exception) { /* No stale retry or secret error body. The caller gets typed failure. */ }
+                finally {
+                    agentExchanges.remove(flight.account.refreshToken,flight)
+                    committingImport?.finishWrite(result is JsonImportOutcome.Saved)
+                    flight.finished.complete(result)
+                }
             }
-            error("Token refresh failed: ${response.code}")
+        }
+    }
+
+    // Both verified import and child rotation settle RT independently from whether this AT works.
+    private fun bindModelAccessEvidence(live: CodexAccount?, proposed: CodexAccount, retire: Boolean,
+                                        verifiedAccess: String? = null): CodexAccount {
+        val same = live != null && live.id == proposed.id && live.chatgptAccountId == proposed.chatgptAccountId &&
+            live.accessToken == proposed.accessToken
+        val denied = same && (live!!.modelAccessRejected ||
+            (proposed.accessToken == verifiedAccess && observedAccess[proposed.id]?.generation401 == true))
+        // Ordinary login/refresh keep their original status semantics. Child selection also
+        // checks the marker itself, so a successful quota query is not a model authorization.
+        // A previously restored shared row must stay restored for ordinary calls. This private
+        // evidence is checked independently by child selection, even when shared status is healthy.
+        val status = if (retire && denied && live?.tokenStatus == CodexTokenStatus.INVALID) CodexTokenStatus.INVALID else proposed.tokenStatus
+        return if (proposed.modelAccessRejected == denied && proposed.tokenStatus == status) proposed
+            else proposed.copy(modelAccessRejected = denied, tokenStatus = status)
+    }
+
+    private fun saveRefreshLocked(account: CodexAccount, response: okhttp3.Response): CodexAccount =
+        saveRefreshDataLocked(account,response.code,response.body.string())
+
+    private fun saveRefreshDataLocked(account: CodexAccount, status: Int, responseBody: String,
+                                      modelRejected: Boolean = false): CodexAccount {
+        if (status !in 200..299) {
+            if (isCodexRefreshAuthenticationFailure(status, responseBody, json)) {
+                replaceAccount(account.id) { it.copy(tokenStatus = CodexTokenStatus.INVALID,
+                    modelAccessRejected = modelRejected || it.modelAccessRejected) }
+                probeOnlyInvalid.remove(account.id)
+            }
+            error("Token refresh failed: $status")
         }
         val token = json.parseToJsonElement(responseBody).jsonObject
-        val updated = account.copy(
+        val updated = bindModelAccessEvidence(account, account.copy(
             accessToken = token["access_token"]?.jsonPrimitive?.contentOrNull
                 ?: error("Missing refreshed access token"),
             refreshToken = token["refresh_token"]?.jsonPrimitive?.contentOrNull
@@ -416,34 +899,55 @@ class CodexAccountRepository internal constructor(
                 token["expires_in"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 3600L
                 ) * 1000,
             tokenStatus = CodexTokenStatus.AVAILABLE,
-        )
+        ), retire = false)
         replaceAccount(account.id) { updated }
         return updated
     }
 
+    // The final network interceptor sees headers before outer interceptors or callback
+    // dispatch can stall. Only tagged local probes/child requests are measured; no HTTP header.
+    internal class HeaderArrival { @Volatile var sequence: Long? = null }
+    internal fun stampCodexHeaderArrival(chain: okhttp3.Interceptor.Chain): okhttp3.Response {
+        val request = chain.request()
+        return chain.proceed(request).also { request.tag(HeaderArrival::class.java)?.sequence = nextObservation() }
+    }
+    private val usageStatusClient by lazy { client.newBuilder().addNetworkInterceptor(::stampCodexHeaderArrival).build() }
+
     private suspend fun fetchUsageLocked(account: CodexAccount): CodexAccount {
-        val response = withContext(Dispatchers.IO) {
-            client.newCall(
-                Request.Builder()
-                    .url("$CODEX_BASE_URL/wham/usage")
-                    .codexHeaders(account)
-                    .get()
-                    .build()
-            ).await()
+        val arrival = HeaderArrival()
+        val request = Request.Builder().url("$CODEX_BASE_URL/wham/usage").codexHeaders(account)
+            .tag(HeaderArrival::class.java, arrival).get().build()
+        val (response,stamp) = kotlinx.coroutines.suspendCancellableCoroutine<Pair<okhttp3.Response,Long>> { cont ->
+            val call=usageStatusClient.newCall(request);cont.invokeOnCancellation {call.cancel()}
+            call.enqueue(object:okhttp3.Callback {
+                override fun onFailure(call:okhttp3.Call,e:IOException){if(cont.isActive)cont.resumeWith(Result.failure(e))}
+                override fun onResponse(call:okhttp3.Call,response:okhttp3.Response){
+                    // Snapshot at accepted RESPONSE HEADERS, like generation, not after a potentially
+                    // stalled body. Ignore it as an authority unless parsing and commit succeed.
+                    cont.resume(response to (arrival.sequence ?: nextObservation())) { _,pair,_-> pair.first.close() }
+                }
+            })
         }
-        if (!response.isSuccessful) {
-            if (response.code == 401) {
-                replaceAccount(account.id) { it.copy(tokenStatus = CodexTokenStatus.INVALID) }
+        return response.use {
+            if(!it.isSuccessful){
+                if (it.code == 401) {
+                    replaceAccount(account.id) { row -> row.copy(tokenStatus=CodexTokenStatus.INVALID) }
+                    if (account.tokenStatus != CodexTokenStatus.INVALID) probeOnlyInvalid.add(account.id)
+                }
+                error("Failed to fetch Codex usage: ${it.code}")
             }
-            error("Failed to fetch Codex usage: ${response.code}")
+            val usage=parseCodexUsage(json.parseToJsonElement(it.body.string()).jsonObject)
+            // A partial status response is authoritative for just the windows it actually reports.
+            val previous=account.usage
+            val updated=account.copy(tokenStatus=CodexTokenStatus.AVAILABLE,usage=usage.copy(
+                primary=usage.primary?:previous?.primary,secondary=usage.secondary?:previous?.secondary,
+                primaryObservedAt=if(usage.primary!=null)usage.updatedAt else previous?.primaryObservedAt?:previous?.updatedAt,
+                secondaryObservedAt=if(usage.secondary!=null)usage.updatedAt else previous?.secondaryObservedAt?:previous?.updatedAt))
+            replaceAccount(account.id){updated}
+            val owner=account.agentAffinityFingerprint();val old=authoritativeWindows[owner] ?: (0L to 0L)
+            authoritativeWindows[owner]=(if(usage.primary!=null)stamp else old.first) to (if(usage.secondary!=null)stamp else old.second)
+            updated
         }
-        val usage = parseCodexUsage(json.parseToJsonElement(response.body.string()).jsonObject)
-        val updated = account.copy(
-            tokenStatus = CodexTokenStatus.AVAILABLE,
-            usage = usage,
-        )
-        replaceAccount(account.id) { updated }
-        return updated
     }
 
     private fun Request.Builder.codexHeaders(account: CodexAccount): Request.Builder {
@@ -466,10 +970,22 @@ class CodexAccountRepository internal constructor(
         )
     }
 
-    private fun updateState(newState: CodexAccountState) {
+    private fun updateState(newState: CodexAccountState, beforePublish: () -> Unit = {}) {
         // v1052: a disk failure must leave BOTH private state and the published list unchanged.
         store.write(newState)
+        if (observedAccess.isNotEmpty() && state.accounts !== newState.accounts) {
+            val previous = state.accounts.associateBy { it.id }
+            observedAccess.keys.retainAll(newState.accounts.filter { row -> previous[row.id]?.let { old ->
+                old.chatgptAccountId == row.chatgptAccountId && old.accessToken == row.accessToken } == true }.map { it.id }.toSet())
+        }
+        // Only the status probe is transient; a confirmed model rejection was written with its row.
+        // Do not publish a new access ticket or its evidence before the durable write succeeds.
+        if (probeOnlyInvalid.isNotEmpty()) probeOnlyInvalid.retainAll(newState.accounts.filter {
+            it.tokenStatus == CodexTokenStatus.INVALID && state.accounts.any { old -> old.id == it.id &&
+                old.accessToken == it.accessToken && old.refreshToken == it.refreshToken }
+        }.map { it.id }.toSet())
         state = newState
+        beforePublish()
         _accounts.value = newState.accounts
     }
 

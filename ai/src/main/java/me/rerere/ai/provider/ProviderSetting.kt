@@ -449,6 +449,8 @@ sealed class ProviderSetting {
          * 留空时退回内置默认 UA，老配置与手动粘贴的行为完全不变。
          */
         val userAgent: String = "",
+        // v1060：仅 Gemini 网页版生成请求试用。缺少此字段的旧设置继续走原方式。
+        val useNewWebRequest: Boolean = false,
     ) : ProviderSetting() {
 
         override fun copyProvider(

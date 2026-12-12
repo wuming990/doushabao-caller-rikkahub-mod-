@@ -20,7 +20,9 @@ import me.rerere.ai.util.json
 import me.rerere.ai.util.parseErrorDetail
 import me.rerere.common.http.jsonObjectOrNull
 
-internal class ResponseApiStreamDecoder : StreamChunkDecoder {
+internal class ResponseApiStreamDecoder(
+    private val onAgentCacheUsage: ((Int?, Int?) -> Unit)? = null,
+) : StreamChunkDecoder {
     private val state = ResponseStreamState()
 
     override fun accept(event: SseEvent): DecodeResult {
@@ -214,7 +216,9 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
         }
 
         return buildList {
-            parseUsage(response?.get("usage") as? JsonObject)?.let { add(StreamChunk.Usage(it)) }
+            val usage = response?.get("usage") as? JsonObject
+            observeAgentCache(usage)
+            parseUsage(usage)?.let { add(StreamChunk.Usage(it)) }
             addAll(state.finish(
                 finishReason = finishReason,
                 responseId = response?.get("id")?.jsonPrimitive?.contentOrNull,
@@ -223,8 +227,16 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
         }
     }
 
+    private fun observeAgentCache(usage: JsonObject?) {
+        onAgentCacheUsage?.invoke(
+                (usage?.get("input_tokens") as? kotlinx.serialization.json.JsonPrimitive)?.intOrNull,
+                ((usage?.get("input_tokens_details") as? JsonObject)?.get("cached_tokens") as? kotlinx.serialization.json.JsonPrimitive)?.intOrNull,
+            )
+    }
+
     private fun failWithResponseError(payload: JsonObject): Nothing {
         val response = payload["response"]?.jsonObject
+        observeAgentCache(response?.get("usage") as? JsonObject)
         return failWithError(
             response?.get("error")?.takeUnless { it is JsonNull }
                 ?: response

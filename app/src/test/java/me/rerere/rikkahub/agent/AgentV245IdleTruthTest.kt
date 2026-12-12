@@ -410,8 +410,8 @@ class AgentV245IdleTruthTest {
         )
         assertTrue(
             "消息和事件两条路都要打点",
-            manager.contains("repository.insertMessage(it)") &&
-                manager.contains("repository.insertEvent(it)") &&
+            manager.substringAfter("onMessage = message@{").substringBefore("onEvent = event@{").let { branch -> branch.contains("repository.insertMessage(") && branch.indexOf("touchActivity(threadId)") > branch.indexOf("repository.insertMessage(") } &&
+                manager.substringAfter("onEvent = event@{").substringBefore("val assessment = outcome.assessment").let { branch -> branch.contains("repository.insertEvent(") && branch.indexOf("touchActivity(threadId)") > branch.indexOf("repository.insertEvent(") } &&
                 Regex("touchActivity\\(threadId\\)").findAll(manager).count() >= 3,
         )
         assertTrue(
@@ -433,7 +433,8 @@ class AgentV245IdleTruthTest {
         )
         assertTrue(
             "也要回传「它马上会自己接着跑」",
-            tools.contains("put(\"auto_resume_planned\", manager.isAutoResumePlanned(t.id))"),
+            tools.contains("put(\"auto_resume_planned\", observation.auto)") &&
+                manager.contains("TurnView(current,false,idleSecondsOrNull(id),willAutoResume(id))"),
         )
         // AgentDatabase 版本是禁区，这里顺手守住
         val db = source("app/src/main/java/me/rerere/rikkahub/agent/db/AgentDatabase.kt")

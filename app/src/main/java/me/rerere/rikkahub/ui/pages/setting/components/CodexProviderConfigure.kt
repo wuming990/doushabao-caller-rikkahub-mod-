@@ -120,13 +120,13 @@ fun CodexProviderConfigure(
 
     LaunchedEffect(resetCardsAccountId, accounts) {
         val selectedId = resetCardsAccountId ?: return@LaunchedEffect
-        if (accounts.none { it.id == selectedId }) {
+        if (accounts.singleOrNull { it.id == selectedId } == null) {
             resetCardsAccountId = null
         }
     }
 
     resetCardsAccountId?.let { selectedId ->
-        accounts.firstOrNull { it.id == selectedId }?.let { selectedAccount ->
+        accounts.singleOrNull { it.id == selectedId }?.let { selectedAccount ->
             key(selectedAccount.id) {
                 CodexResetCardsDialog(
                     repository = repository,
@@ -213,7 +213,7 @@ fun CodexProviderConfigure(
             OutlinedButton(
                 onClick = {
                     scope.launch {
-                        repository.refreshAll()
+                        refreshDisplayedAccounts({ repository.accounts.value.map { it.id } }, repository::refreshAll) { repository.refreshAccount(it) }
                     }
                 },
                 enabled = accounts.isNotEmpty(),
@@ -236,14 +236,24 @@ fun CodexProviderConfigure(
                 )
             }
         } else {
-            accounts.forEach { account ->
+            AccountDisplayList(
+                pool = DisplayPool.Codex,
+                accounts = accounts,
+                id = { it.id },
+                currentAccounts = { repository.accounts.value },
+            ) { account, uniquelyIdentified ->
                 CodexAccountCard(
+                    uniquelyIdentified = uniquelyIdentified,
                     account = account,
                     onEnabledChange = { enabled ->
-                        scope.launch { repository.setEnabled(account.id, enabled) }
+                        scope.launch {
+                            if (repository.accounts.value.count { it.id == account.id } != 1) return@launch
+                            repository.setEnabled(account.id, enabled)
+                        }
                     },
                     onRefresh = {
                         scope.launch {
+                            if (repository.accounts.value.count { it.id == account.id } != 1) return@launch
                             runCatching { repository.refreshAccount(account.id) }
                                 .onFailure {
                                     toaster.show(
@@ -256,9 +266,14 @@ fun CodexProviderConfigure(
                         }
                     },
                     onReauthenticate = oauthManager::startLogin,
-                    onResetCards = { resetCardsAccountId = account.id },
+                    onResetCards = {
+                        if (repository.accounts.value.count { it.id == account.id } == 1) {
+                            resetCardsAccountId = account.id
+                        }
+                    },
                     onDelete = {
                         scope.launch {
+                            if (repository.accounts.value.count { it.id == account.id } != 1) return@launch
                             repository.delete(account.id)
                             if (repository.accounts.value.isEmpty() && provider.enabled) {
                                 onEdit(provider.copy(enabled = false))
@@ -289,6 +304,7 @@ internal fun mergeCodexModels(existing: List<Model>, refreshed: List<Model>): Li
 @Composable
 private fun CodexAccountCard(
     account: CodexAccount,
+    uniquelyIdentified: Boolean,
     onEnabledChange: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onReauthenticate: () -> Unit,
@@ -297,7 +313,7 @@ private fun CodexAccountCard(
 ) {
     var showDeleteConfirmation by remember { mutableStateOf(false) }
 
-    if (showDeleteConfirmation) {
+    if (showDeleteConfirmation && uniquelyIdentified) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirmation = false },
             title = { Text(stringResource(R.string.codex_remove_account_title)) },
@@ -349,6 +365,8 @@ private fun CodexAccountCard(
                     }
                 }
                 Switch(
+                    modifier = Modifier.accountDragAction(),
+                    enabled = uniquelyIdentified,
                     checked = account.enabled,
                     onCheckedChange = onEnabledChange,
                 )
@@ -387,13 +405,13 @@ private fun CodexAccountCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
             ) {
-                TextButton(onClick = onRefresh) {
+                TextButton(modifier = Modifier.accountDragAction(), enabled = uniquelyIdentified, onClick = onRefresh) {
                     Text(stringResource(R.string.codex_refresh))
                 }
-                TextButton(onClick = onReauthenticate) {
+                TextButton(modifier = Modifier.accountDragAction(), onClick = onReauthenticate) {
                     Text(stringResource(R.string.codex_reauthenticate))
                 }
-                TextButton(onClick = { showDeleteConfirmation = true }) {
+                TextButton(modifier = Modifier.accountDragAction(), enabled = uniquelyIdentified, onClick = { showDeleteConfirmation = true }) {
                     Text(
                         stringResource(R.string.delete),
                         color = MaterialTheme.colorScheme.error,
@@ -401,8 +419,9 @@ private fun CodexAccountCard(
                 }
             }
             OutlinedButton(
+                enabled = uniquelyIdentified,
                 onClick = onResetCards,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().accountDragAction(),
             ) {
                 Text(stringResource(R.string.codex_reset_cards_button))
             }

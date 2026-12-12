@@ -103,7 +103,7 @@ class AgentWiringRegressionGuardTest {
         assertTrue("面板必须过滤 CLOSED 线程", panel.contains("visibleAgentThreads"))
         assertTrue("ChatVM 必须暴露 closeAgent", vm.contains("fun closeAgent("))
         assertTrue("ChatVM 必须暴露 closeFinishedAgents", vm.contains("fun closeFinishedAgents("))
-        assertTrue("ChatPage 必须接线 onCloseFinished", page.contains("onCloseFinished = { vm.closeFinishedAgents() }"))
+        assertTrue("ChatPage 必须接线 onCloseFinished", page.contains("onCloseFinished = { vm.closeFinishedAgents(it) }"))
         assertTrue("ChatPage 必须接线 onClose", page.contains("onClose = { vm.closeAgent(it) }"))
     }
 }

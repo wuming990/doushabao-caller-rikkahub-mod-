@@ -1,0 +1,6 @@
+<resources>
+    <string name="account_display_order_hint">Long press an account card and drag to reorder. This does not change account rotation.</string>
+    <string name="account_display_order_conflict">Reordering is unavailable. All accounts are shown in their original order. Accounts sharing an internal ID are read-only.</string>
+    <string name="account_display_order_read_only">Read-only</string>
+    <string name="account_display_order_unnamed">Unnamed account</string>
+</resources>

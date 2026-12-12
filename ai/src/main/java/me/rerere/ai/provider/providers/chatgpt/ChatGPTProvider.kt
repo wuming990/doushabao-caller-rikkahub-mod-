@@ -1,5 +1,20 @@
 package me.rerere.ai.provider.providers.chatgpt
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.sync.withLock
+import me.rerere.ai.provider.CodexChildInterrupted
+import me.rerere.ai.provider.CodexChildUnauthorized
+import me.rerere.ai.provider.providers.openai.CodexTurnStateDeliveryUnknown
+import me.rerere.ai.provider.CodexRequestCredentialSource
+import me.rerere.ai.provider.CodexWireStep
+import me.rerere.ai.provider.hasCodexChildOutput
+import me.rerere.ai.provider.providers.configureCodexAgentAuth
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -23,6 +38,7 @@ import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.UsageWindow
 import me.rerere.ai.provider.providers.configureAccountAuth
+import me.rerere.ai.provider.providers.openai.CodexTurnStateOrigin
 import me.rerere.ai.provider.providers.openai.ResponseAPI
 import me.rerere.ai.provider.providers.openai.ResponseProviderCapabilities
 import me.rerere.ai.provider.providers.openai.ResponsesEndpoint
@@ -34,8 +50,21 @@ import me.rerere.ai.util.fetchBody
 import me.rerere.ai.util.json
 import me.rerere.common.http.jsonPrimitiveOrNull
 import me.rerere.common.http.stringOrNull
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import okhttp3.Call
+import okhttp3.Connection
+import okhttp3.Dispatcher
+import okhttp3.EventListener
+import okhttp3.Handshake
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
 import kotlin.time.Instant
 
 // 参照 openai/codex（codex-rs/model-provider-info、codex-rs/login）
@@ -47,7 +76,8 @@ private const val CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 
 // 模型列表按客户端版本过滤，太旧会拿不到新模型
 // v1039：对齐 Codex CLI 0.170.0；仅影响模型目录，GPT-6.2 的目录最低版本为 0.166.0。
-private const val CODEX_CLIENT_VERSION = "0.170.0"
+// v1060：目录对齐 Codex CLI 0.177.3，支持请求 GPT-6.3 Astra 的账号清单；不预置模型。
+private const val CODEX_CLIENT_VERSION = "0.177.3"
 
 /**
  * Codex 后端对请求体的要求，Codex CLI 也是这样发的：
@@ -63,6 +93,63 @@ internal val CODEX_CAPABILITIES = ResponseProviderCapabilities(
 )
 
 /**
+ * v1059: for a routed child request, run its existing pre-header observer just before the last
+ * interceptor hands the request to the transport. Header-change decisions stay in the interceptor;
+ * an OkHttp event callback neither throws nor tries to cancel a request that may be writing.
+ * All other events keep their original time and delegate. A Call has sequential network exchanges.
+ */
+private class CodexPreHeaderObserver(private val delegate: EventListener) : EventListener() {
+    private var startForwarded = false
+
+    fun beforeHandoff(call: Call) {
+        delegate.requestHeadersStart(call)
+        startForwarded = true
+    }
+
+    fun clearHandoff() { startForwarded = false }
+
+    override fun requestHeadersStart(call: Call) {
+        if (!startForwarded) delegate.requestHeadersStart(call)
+        clearHandoff()
+    }
+
+    override fun callStart(call: Call) = delegate.callStart(call)
+    override fun dispatcherQueueStart(call: Call, dispatcher: Dispatcher) = delegate.dispatcherQueueStart(call, dispatcher)
+    override fun dispatcherQueueEnd(call: Call, dispatcher: Dispatcher) = delegate.dispatcherQueueEnd(call, dispatcher)
+    override fun proxySelectStart(call: Call, url: HttpUrl) = delegate.proxySelectStart(call, url)
+    override fun proxySelectEnd(call: Call, url: HttpUrl, proxies: List<Proxy>) = delegate.proxySelectEnd(call, url, proxies)
+    override fun dnsStart(call: Call, domainName: String) = delegate.dnsStart(call, domainName)
+    override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) = delegate.dnsEnd(call, domainName, inetAddressList)
+    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) = delegate.connectStart(call, inetSocketAddress, proxy)
+    override fun secureConnectStart(call: Call) = delegate.secureConnectStart(call)
+    override fun secureConnectEnd(call: Call, handshake: Handshake?) = delegate.secureConnectEnd(call, handshake)
+    override fun connectEnd(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?) =
+        delegate.connectEnd(call, inetSocketAddress, proxy, protocol)
+    override fun connectFailed(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?, ioe: IOException) =
+        delegate.connectFailed(call, inetSocketAddress, proxy, protocol, ioe)
+    override fun connectionAcquired(call: Call, connection: Connection) = delegate.connectionAcquired(call, connection)
+    override fun connectionReleased(call: Call, connection: Connection) = delegate.connectionReleased(call, connection)
+    override fun requestHeadersEnd(call: Call, request: Request) = delegate.requestHeadersEnd(call, request)
+    override fun requestBodyStart(call: Call) = delegate.requestBodyStart(call)
+    override fun requestBodyEnd(call: Call, byteCount: Long) = delegate.requestBodyEnd(call, byteCount)
+    override fun requestFailed(call: Call, ioe: IOException) = delegate.requestFailed(call, ioe)
+    override fun responseHeadersStart(call: Call) = delegate.responseHeadersStart(call)
+    override fun responseHeadersEnd(call: Call, response: Response) = delegate.responseHeadersEnd(call, response)
+    override fun responseBodyStart(call: Call) = delegate.responseBodyStart(call)
+    override fun responseBodyEnd(call: Call, byteCount: Long) = delegate.responseBodyEnd(call, byteCount)
+    override fun responseFailed(call: Call, ioe: IOException) = delegate.responseFailed(call, ioe)
+    override fun callEnd(call: Call) = delegate.callEnd(call)
+    override fun callFailed(call: Call, ioe: IOException) = delegate.callFailed(call, ioe)
+    override fun canceled(call: Call) = delegate.canceled(call)
+    override fun satisfactionFailure(call: Call, response: Response) = delegate.satisfactionFailure(call, response)
+    override fun cacheHit(call: Call, response: Response) = delegate.cacheHit(call, response)
+    override fun cacheMiss(call: Call) = delegate.cacheMiss(call)
+    override fun cacheConditionalHit(call: Call, cachedResponse: Response) = delegate.cacheConditionalHit(call, cachedResponse)
+    override fun retryDecision(call: Call, exception: IOException, retry: Boolean) = delegate.retryDecision(call, exception, retry)
+    override fun followUpDecision(call: Call, response: Response, nextRequest: Request?) = delegate.followUpDecision(call, response, nextRequest)
+}
+
+/**
  * ChatGPT 账号登录后走 Codex 后端。协议是 Responses API，但和 api.openai.com 有几处不同：
  *
  * - 只支持流式；[generateText] 用流式结果拼出完整消息
@@ -73,7 +160,40 @@ class ChatGPTProvider(
     client: OkHttpClient,
     private val credentials: AccountCredentialProvider,
 ) : Provider<ProviderSetting.ChatGPT> {
-    private val client = client.withAccountAuthenticator(credentials)
+    private val client = client.withAccountAuthenticator(credentials).let { authed ->
+        val baseEventListenerFactory = authed.eventListenerFactory
+        authed.newBuilder()
+            // v1059: compose per-call header-commit boundaries ONLY for scoped Codex child requests carrying CodexTurnStateOrigin;
+            // ordinary/main-chat requests receive the caller's original EventListener unchanged.
+            .eventListenerFactory { call ->
+                val delegate = baseEventListenerFactory.create(call)
+                val request = call.request()
+                if (delegate === EventListener.NONE || request.tag(CodexTurnStateOrigin::class.java) == null ||
+                    request.header(me.rerere.ai.provider.CODEX_TURN_STATE_HEADER) == null
+                ) delegate else CodexPreHeaderObserver(delegate)
+            }
+            // v1059: only scoped Codex child requests carry CodexTurnStateOrigin; if OkHttp follows a redirect
+            // off the authenticated Codex endpoint (or auth/method/segment/login changed before bytes hit the wire),
+            // strip x-codex-turn-state before sending. Do not cancel a potentially sent POST and then replay it.
+            .addNetworkInterceptor { chain ->
+                val request = chain.request()
+                val call = chain.call()
+                val origin = call.request().tag(CodexTurnStateOrigin::class.java)
+                    ?: return@addNetworkInterceptor chain.proceed(request)
+                val observer = chain.eventListener as? CodexPreHeaderObserver
+                val unsubscribe = origin.watchOwnerRetirement()
+                try {
+                    if (call.isCanceled()) throw InterruptedIOException("Canceled")
+                    observer?.beforeHandoff(call)
+                    if (call.isCanceled()) throw InterruptedIOException("Canceled")
+                    chain.proceed(origin.prepareForHandoff(request))
+                } finally {
+                    observer?.clearHandoff()
+                    unsubscribe()
+                }
+            }
+            .build()
+    }
 
     // v1044：Codex 的 Basis Points 路由在这里注入，官方 ChatGPT/Codex 默认值完全不变。
     // 必须是属性而不是构造参数：构造函数要保住 (client, credentials) 这个两参形状。
@@ -84,7 +204,10 @@ class ChatGPTProvider(
     var requestBodyRewriter: ((JsonObject) -> JsonObject)? = null
     var requestUrlRewriter: ((String) -> String)? = null
     var requestHeadersRewriter: (Request.Builder.(OAuthCredential) -> Unit)? = null
-    var sessionHeaderEnabled: Boolean = true
+    @Volatile var sessionHeaderEnabled: Boolean = true
+    // Optional only for the app's Codex account pool. A new binding is made per physical request,
+    // so an authentication retry cannot borrow a sibling's selected account.
+    var agentCredentialsFor: ((me.rerere.ai.provider.CodexAgentCache) -> CodexRequestCredentialSource)? = null
     // v1045：仅 BPS 显式开启，普通账号通道保持原样。
     var preserveConfiguredAuthorization: Boolean = false
 
@@ -114,19 +237,81 @@ class ChatGPTProvider(
         providerSetting: ProviderSetting.ChatGPT,
         messages: List<UIMessage>,
         params: TextGenerationParams
-    ): Flow<StreamChunk> = responseAPI.streamText(
-        endpoint = ResponsesEndpoint(
-            url = requestUrlRewriter?.invoke("$CODEX_BASE_URL/responses") ?: "$CODEX_BASE_URL/responses",
-            capabilities = CODEX_CAPABILITIES,
-            configureRequest = {
-                configureAuth(providerSetting, params.customHeaders, requestHeadersRewriter ?: defaultHeaders)
-                if (sessionHeaderEnabled) params.sessionId?.let { header("session-id", it) }
-            },
-            preserveConfiguredAuthorization = preserveConfiguredAuthorization,
-        ),
-        messages = messages,
-        params = params,
-    )
+    ): Flow<StreamChunk> {
+        fun raw(source: CodexRequestCredentialSource?, credential: OAuthCredential?, step: CodexWireStep?): Flow<StreamChunk> =
+            responseAPI.streamText(ResponsesEndpoint(
+                url = requestUrlRewriter?.invoke("$CODEX_BASE_URL/responses") ?: "$CODEX_BASE_URL/responses",
+                capabilities = CODEX_CAPABILITIES,
+                configureRequest = {
+                    if (source == null) configureAuth(providerSetting, params.customHeaders, requestHeadersRewriter ?: defaultHeaders)
+                    else {
+                        configureCodexAgentAuth(providerSetting, params.customHeaders, source, checkNotNull(credential), requestHeadersRewriter ?: defaultHeaders)
+                        // v1059: clear any pre-filled turn-state on the scoped Codex child branch so only a trusted
+                        // same-segment server token can be sent; ordinary/main-chat requests stay untouched.
+                        removeHeader(me.rerere.ai.provider.CODEX_TURN_STATE_HEADER)
+                    }
+                    if (step?.useTurnState ?: sessionHeaderEnabled) {
+                        params.sessionId?.let { header("session-id", it) }
+                        params.agentCodexCache?.let { cache ->
+                            header("thread-id", cache.threadId)
+                        }
+                    }
+                },
+                preserveConfiguredAuthorization = source != null || preserveConfiguredAuthorization,
+            ).also { it.codexStep = step }, messages, params)
+
+        val meter = params.agentCodexCache ?: return raw(null,null,null)
+        val factory = agentCredentialsFor ?: return raw(null,null,null)
+        return flow {
+            // v1059: enforce cancellable single-flight order on a single CodexAgentCache so turn-state
+            // segments and physical HTTP sends stay strictly aligned; sibling subagents use distinct meters.
+            meter.requestGate.withLock {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                val binding = factory(meter)
+                val receipt = meter.prepareRequest() // 401 handshake is not a second billable model step.
+                try {
+                    var credential = binding.getCredential(providerSetting,null)
+                    var produced = false
+                    var retriedUnauthorized = false
+                    emitAll(flow {
+                        emitAll(raw(binding, credential, CodexWireStep(
+                            binding.ownerKey,
+                            receipt,
+                            useTurnState = sessionHeaderEnabled,
+                            turnStateOwner = binding.turnStateOwnerKey,
+                            isTurnStateOwnerActive = binding::isTurnStateOwnerActive,
+                            onTurnStateOwnerRetired = binding::onTurnStateOwnerRetired,
+                        )))
+                    }.onEach {
+                        if (it.hasCodexChildOutput()) produced=true
+                        if (it is StreamChunk.Finish && it.terminatedWithoutSentinel) throw java.io.IOException("Codex reply interrupted: missing end frame")
+                    }.retryWhen { cause, _ ->
+                        if (produced) return@retryWhen false
+                        if (cause !is CodexChildUnauthorized || retriedUnauthorized) return@retryWhen false
+                        retriedUnauthorized = true
+                        // This coroutine, not an OkHttp network thread, now owns the one same-account refresh.
+                        val fresh = try { binding.getCredential(providerSetting,credential.accessToken) }
+                            catch (e: CancellationException) { throw e }
+                            catch (_: Exception) { return@retryWhen false }
+                        if (fresh.accessToken == credential.accessToken) return@retryWhen false
+                        credential = fresh; true
+                    }.catch { error ->
+                        if (error is CancellationException) throw error
+                        // Preserve child-only no-replay errors so GenerationLoop does not classify them
+                        // as a normal IOException and submit the same physical step again.
+                        if (error is CodexChildInterrupted) throw error
+                        val cause = when (error) {
+                            is CodexChildUnauthorized -> error.original
+                            else -> error
+                        }
+                        if (produced) throw CodexChildInterrupted(cause) else throw cause
+                    })
+                } finally {
+                    binding.finish() // enqueue any last receipt; no I/O on reply delivery or cancellation
+                }
+            }
+        }
+    }
 
     override suspend fun generateText(
         providerSetting: ProviderSetting.ChatGPT,
@@ -136,9 +321,15 @@ class ChatGPTProvider(
         val handler = StreamChunkHandler(params.model)
         var result = listOf(UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = params.model.id))
         var finish: StreamChunk.Finish? = null
-        streamText(providerSetting, messages, params).collect { chunk ->
-            if (chunk is StreamChunk.Finish) finish = chunk
-            result = handler.handle(result, chunk)
+        try {
+            streamText(providerSetting, messages, params).collect { chunk ->
+                if (chunk is StreamChunk.Finish) finish = chunk
+                result = handler.handle(result, chunk)
+            }
+        } catch (e: CodexChildInterrupted) {
+            val partial = result.last()
+            throw CodexChildInterrupted(e.original, TextGenerationResult("", params.model.modelId, partial,
+                finishReason="incomplete:transport", usage=handler.reportedUsage))
         }
         val message = result.last()
         return TextGenerationResult(

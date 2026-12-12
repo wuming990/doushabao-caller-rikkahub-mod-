@@ -172,7 +172,8 @@ class AgentAutoResumeTest {
         assertTrue("必须提供 run_agent_pipeline", names.contains("run_agent_pipeline"))
         // v1029：新增 list_agent_models（主模型据此用 model_ref 点名备用模型）
         assertTrue("必须提供 list_agent_models", names.contains("list_agent_models"))
-        assertEquals("控制工具应为 9 个", 9, names.size)
+        assertTrue(names.contains("follow_up_agent"))
+        assertEquals("新增完成后追加入口，保留原九个工具", 10, names.size)
     }
 
     @Test
@@ -235,7 +236,7 @@ class AgentAutoResumeTest {
             "失败分支必须先分类错误（分类仍用于事件标注与展示）",
             manager.contains("val kind = AgentErrorKind.classify(message)"),
         )
-        assertTrue("必须调用自动续跑调度", manager.contains("scheduleAutoResume(threadId, kind)"))
+        assertTrue("必须调用自动续跑调度", manager.contains("scheduleAutoResume(threadId, kind, runningTurnForTimer)"))
         assertTrue(
             // v292：用户拍板「全拆黑名单」——任何错误（含 FATAL）都自动续跑到次数用尽。
             // 反向断言钉住：不许把 FATAL 拦截加回来。
@@ -586,7 +587,10 @@ class AgentAutoResumeTest {
         )
         assertTrue(
             "换模型前必须先把当前那次生成停下来",
-            manager.contains("emitEvent(\n                threadId,\n                \"MODEL_SWITCH_PENDING\","),
+            manager.substringAfter("suspend fun switchModelAndResume(").substringBefore("suspend fun close(").let { body ->
+                val stopping = body.indexOf("requestStop(threadId, expectedStopEpoch, expectedRun) ?: return null")
+                stopping >= 0 && body.indexOf("return resumeWithValidatedModel(") > stopping && body.contains("MODEL_SWITCH_PENDING")
+            },
         )
         assertTrue(
             "换模型是用户明确意图，必须清掉停止闩锁",
@@ -595,7 +599,7 @@ class AgentAutoResumeTest {
         val page = source("app/src/main/java/me/rerere/rikkahub/ui/pages/chat/AgentThreadPage.kt")
         assertTrue(
             "详情页必须走 switchModelAndResume（否则运行中换不了）",
-            page.contains("manager.switchModelAndResume(threadId, model.id.toString())"),
+            page.contains("manager.switchModelAndResume(threadId, model.id.toString(), expectedTurn = expected)"),
         )
         val tools = source("app/src/main/java/me/rerere/rikkahub/agent/tools/AgentControlTools.kt")
         assertTrue("resume_agent 必须支持 model_id", tools.contains("put(\"model_id\", buildJsonObject {"))
@@ -610,7 +614,7 @@ class AgentAutoResumeTest {
         val backend = source("app/src/main/java/me/rerere/rikkahub/agent/runtime/GenerationAgentBackend.kt")
         assertTrue(
             "续跑时必须留住中断前已经写出来的内容",
-            backend.contains("val carriedText = if (resume) {"),
+            backend.contains("val carriedText = if (resumeThisRound) {") && backend.contains("followUpIsResume(resume, turnNumber, checkpoint,"),
         )
         assertTrue(
             "本次运行内的多条产出也要全部算上，不能只取最后一条",

@@ -13,6 +13,9 @@ import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.Tool
+import me.rerere.ai.provider.CodexAgentCache
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.agent.model.AGENT_EVENT_TYPE_MODEL_ACTIVE
@@ -47,8 +50,44 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.data.repository.fileTargetIdentity
+import me.rerere.rikkahub.data.repository.BoundFileOperation
 import java.time.Instant
 import kotlin.uuid.Uuid
+
+internal suspend fun <T:Any> preferLiveAgentMetadata(live: () -> T?, disk: suspend () -> T?): T? {
+    live()?.let { return it }
+    val stored = disk()
+    return live() ?: stored
+}
+
+internal suspend fun <T:Any> existingAgentDispatchMetadata(live: () -> T?, disk: suspend () -> T?): T? {
+    val existing = disk() ?: return null
+    return live() ?: existing
+}
+
+internal class AgentProviderStepEnd {
+    var observed = false; private set
+    var raw: String? = null; private set
+    var wantsTools = false; private set
+    private var missingEnd = false
+    private var protocolIssue: String? = null
+    private var noAnswerAfterTools = false
+    val assessmentReason: String? get() = when {
+        protocolIssue != null -> protocolIssue
+        wantsTools -> "tool_calls"
+        noAnswerAfterTools && !AgentFinishReason.isBlockedByPolicy(raw) &&
+            !AgentFinishReason.isTruncated(raw) && !AgentFinishReason.isUnfinished(raw) -> "incomplete:empty_after_tools"
+        missingEnd && raw.isNullOrBlank() -> "incomplete:missing_sentinel"
+        else -> raw
+    }
+    fun record(reason: String?, pendingTools: Boolean, missingSentinel: Boolean = false, finalStepHasText: Boolean? = null, agentProtocolIssue: String? = null) {
+        protocolIssue = agentProtocolIssue
+        // The previous step may contain commentary. Check the provider reply before it is merged.
+        noAnswerAfterTools = wantsTools && !pendingTools && finalStepHasText == false
+        observed = true; raw = reason; wantsTools = pendingTools; missingEnd = missingSentinel
+    }
+}
 
 /** 模型不可用（未配置/已删除）时抛出 */
 class AgentModelUnavailableException(message: String) : IllegalStateException(message)
@@ -602,6 +641,15 @@ internal fun mergeResumeText(carried: String, fresh: String): String {
     return head + "\n" + deduped
 }
 
+/** Keep the raw checkpoint for history. A closed pre-tool draft must not swallow a new plain-text answer. */
+internal fun agentReportTextForReadout(carried: String, fresh: String, merged: String = mergeResumeText(carried, fresh)): String {
+    if (fresh.isBlank() || !carried.contains("</report>", ignoreCase=true)) return merged
+    // If the newest report block is wholly before this continuation, it supplies no part of the new answer.
+    if (!fresh.contains("</report>", ignoreCase=true) && !isMetaTalkOnly(fresh) &&
+        extractAgentReportPayload(merged) == extractAgentReportPayload(carried)) return fresh.trim()
+    return merged
+}
+
 /**
  * v251：报告评估器（纯逻辑，可单测）。
  *
@@ -627,6 +675,11 @@ internal fun assessAgentReport(
     resumeMode: AgentResumeMode? = null,
 ): AgentReportAssessment {
     val fresh = freshText.trim()
+    if (AgentFinishReason.isUnfinished(finishReason)) return AgentReportAssessment.CONTINUE_SUFFIX
+    if (AgentFinishReason.isTruncated(finishReason)) {
+        return if (isResume && (fresh.isBlank() || isMetaTalkOnly(fresh))) AgentReportAssessment.NO_PROGRESS
+        else AgentReportAssessment.CONTINUE_SUFFIX
+    }
     // v254：只有「接尾模式 + 确实有断点原文」才走宽松收尾；
     // 修复（REPAIR）模式要的本来就是一份结构化替换稿，行为一个字都不变。
     val suffixMode = resumeMode == AgentResumeMode.SUFFIX && carriedText.isNotBlank()
@@ -645,7 +698,7 @@ internal fun assessAgentReport(
     }
 
     // 3) 合并（去重）后解析
-    val merged = mergeResumeText(carriedText, freshText)
+    val merged = agentReportTextForReadout(carriedText, freshText)
     val payload = normalizeAgentReportText(extractAgentReportPayload(merged))
     val mergedReport = parseAgentReport(payload)
     if (looksLikeAgentReportJson(payload) &&
@@ -845,7 +898,35 @@ class GenerationAgentBackend(
     // v1027：只用于「允许子代理调用 MCP」这一个开关打开时装配 MCP 工具；
     // 开关默认关，关着时这个依赖完全不被触碰 —— 与上面 conversationRepository 的处理一致。
     private val mcpManager: McpManager,
-) : AgentBackend {
+    private val cacheWriteScope: me.rerere.rikkahub.AppScope,
+    private val liveConversationById: (Uuid) -> Conversation? = { null },
+    private val bindingReadTransaction: suspend (suspend () -> Boolean) -> Boolean,
+) : AgentBackend, me.rerere.rikkahub.agent.model.FollowUpWorkspaceBinding {
+
+    override suspend fun fileTarget(id: String): String? = try {
+        workspaceRepository.getById(id)?.fileTargetIdentity()
+    } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+
+    override suspend fun workspaceMatches(thread: AgentThread, workspace: String?, target: String?): Boolean =
+        matchDispatchScope(thread, workspace, target) { _, _ -> }
+
+    // The actual target and persisted metadata share a Room snapshot. Read any active session
+    // last; pass the same effective conversation to the plugin policy before dispatch.
+    private suspend fun matchDispatchScope(thread: AgentThread, workspace: String?, target: String?,
+        onMatch: (me.rerere.rikkahub.data.datastore.Settings, Conversation) -> Unit,
+    ): Boolean = try {
+        bindingReadTransaction {
+            if (workspace != null && (target == null || fileTarget(workspace) != target)) return@bindingReadTransaction false
+            val id = Uuid.parse(thread.conversationId)
+            val conv = existingAgentDispatchMetadata({ liveConversationById(id) }) { threadConversation(thread) } ?: return@bindingReadTransaction false
+            val current = settingsStore.settingsFlow.value
+            if (conv.config == null && current.getAssistantById(conv.assistantId) == null) return@bindingReadTransaction false
+            if (current.getAssistantOf(conv).workspaceId?.toString() != workspace) return@bindingReadTransaction false
+            onMatch(current, conv)
+            true
+        }
+    } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+
 
     /**
      * v304：上层指定的「这一趟从哪个候选模型开始」（线程 id → 模型 id）。
@@ -895,14 +976,24 @@ class GenerationAgentBackend(
             )
         }
 
-        val history = agentRepository.messages(thread.id)
+        val turns = agentRepository.followUpTurnsFlow(thread.id).first()
+        val turnNumber = turns.maxOfOrNull { it.number } ?: 0
+        val runKey = followUpRunKey(thread.id, turnNumber)
+        val history = agentRepository.messages(thread.id).let { all ->
+            if (turnNumber == 0) all else all.filter { it.id.startsWith("$runKey:") }
+        }
         // v251：续跑必须优先读「未裁剪的完整原文检查点」，不能再读界面裁剪过的消息。
         // 检查点存 agent_events 表的 detail（事件类型 RESUME_CHECKPOINT、稳定 id 按 threadId），
         // 与普通显示消息完全分离：eventsFlow 已排除它，UI 看不到，messages() 也读不到。
-        val checkpoint = if (resume) agentRepository.resumeCheckpoint(thread.id) else null
+        val checkpoint = when {
+            !resume -> null
+            turnNumber == 0 -> agentRepository.resumeCheckpoint(thread.id)
+            else -> agentRepository.followUpCheckpoint(thread.id, resumeCheckpointEventId(runKey))
+        }
         // v254：续跑模式由检查点（断点完整原文）推导 —— 不再看 reportJson
         //（手动停止时报告未落库、reportJson 为空，不能作为判定依据）
-        val resumeMode = if (resume) resolveAgentResumeMode(thread, checkpoint) else null
+        val resumeThisRound = followUpIsResume(resume, turnNumber, checkpoint, history.any { it.role == "assistant" && it.content.isNotBlank() })
+        val resumeMode = if (resumeThisRound) resolveAgentResumeMode(thread, checkpoint) else null
         // v324：联网开关只算一次，工具装配与提示词共用同一个值（单一事实来源）。
         //
         // 为什么必须共用：提示词会被生成两次（进 messages 一次、进隔离助手副本一次），
@@ -917,17 +1008,23 @@ class GenerationAgentBackend(
         val needsConversation = thread.role == AgentRole.EXPLORER || settings.allowAgentMcp
         val dispatchConversation = if (needsConversation) threadConversation(thread) else null
         val webSearchEnabled = agentWebSearchEnabled(thread, settings, dispatchConversation)
-        val mcpCapability = agentMcpTools(thread, settings, dispatchConversation)
+        val followUpMcp = if (thread.observedTurn == 0 && turns.isEmpty()) null else
+            FollowUpMcpPermission(thread, turns.lastOrNull { it.number == thread.observedTurn }, this, agentRepository)
+        val configuredMcp = agentMcpTools(thread, settings, dispatchConversation, followUpMcp)
+        val mcpCapability = if (configuredMcp.tools.isNotEmpty() && followUpMcp != null && !followUpMcp.allows())
+            AgentMcpCapability() else configuredMcp
         // v324：先装配，再把**实际装配到的工具名**交给说明书。
         //
         // 顺序很重要：装配在前、说明书在后，说明书照抄结果，就不可能凭空宣称一个没装配的工具。
         // 第一版按布尔写说明书时，审查抓到「Brave 这类不提供抓取参数的服务根本不会装配
         // scrape_web，却被无条件写进说明书」—— 照抄结果以后这类分叉结构上无法出现。
         // MCP 同理：名字来自实际装配结果，被跳过的非法服务器不会出现在说明书里。
-        val tools: List<Tool> = buildAgentTools(thread, settings, webSearchEnabled, mcpCapability.tools)
+        val tools: List<Tool> = buildAgentTools(thread, settings, webSearchEnabled, mcpCapability.tools, followUpMcp)
         val webSearchToolNames = tools.map { it.name }.filter { it == "search_web" || it == "scrape_web" }
+        val requestThread = if (turnNumber > 0 && tools.none { it.name == "workspace_read_file" })
+            thread.copy(workspaceId = null, writablePaths = emptyList()) else thread
         val messages = buildAgentInputMessages(
-            thread, history, resume, resumeMode, checkpoint,
+            requestThread, history, resumeThisRound, resumeMode, checkpoint,
             memoryEnabled = settings.allowAgentConversationSearch,
             webSearchToolNames = webSearchToolNames,
             mcp = mcpCapability,
@@ -942,7 +1039,7 @@ class GenerationAgentBackend(
         // v251：数据源改成检查点优先。没有检查点的旧线程只能从已裁剪的历史回退，
         // 这是**兼容有损回退**：必须发事件明确说明，且后续按 REPAIR 模式处理，
         // 不得声称找回中间内容。
-        val carriedText = if (resume) {
+        val carriedText = if (resumeThisRound) {
             if (!checkpoint.isNullOrBlank()) {
                 checkpoint.trim()
             } else {
@@ -1058,13 +1155,15 @@ class GenerationAgentBackend(
                         progress = progress,
                     ) {
                         runWithModel(
-                            thread = thread,
+                            thread = requestThread,
                             // v1032：token 事件 id 用「候选模型序号-尝试序号」区分，互不覆盖
                             usageOrdinal = "${index + 1}-$attempt",
-                            resume = resume,
+                            turnNumber = turnNumber,
+                            resume = resumeThisRound,
                             settings = settings,
                             model = model,
-                            messages = messages,
+                            messages = withFollowUpReports(messages, turns, model.contextLength),
+                            previousTurns = turns,
                             tools = tools,
                             webSearchToolNames = webSearchToolNames,
                             mcp = mcpCapability,
@@ -1244,13 +1343,16 @@ class GenerationAgentBackend(
          * 同一次尝试反复上报覆盖自己（不重复计），不同尝试各留一条（失败重试花掉的钱也算进去）。
          */
         usageOrdinal: String = "1-1",
+        turnNumber: Int = 0,
+        previousTurns: List<me.rerere.rikkahub.agent.model.AgentFollowUpTurn> = emptyList(),
     ): AgentRunOutcome {
         // 独立助手副本：清空一切可能污染子代理上下文的字段
         //
         // v324：这里必须把 webSearchToolNames 一起传下去。这份副本里的 systemPrompt 与
         // messages 里那条 system 是**同一段话生成两次**，两边用的值必须相同，否则说明书
         // 会与手里实际的工具分叉（「有工具却自称没工具」就是这么来的）。
-        val assistant = buildIsolatedAssistant(
+        val poolAgent = model.findProvider(settings.providers) is ProviderSetting.Codex
+        val assistantBase = buildIsolatedAssistant(
             settings.getCurrentAssistant(),
             thread,
             memoryEnabled = settings.allowAgentConversationSearch,
@@ -1258,8 +1360,30 @@ class GenerationAgentBackend(
             // v1027 复审后整条链只传一个对象，串参数/漏传这两类错误结构上不可能再发生
             mcp = mcp,
             reasoningLevelOverride = settings.agentReasoningLevel,
+            rulesOnly = poolAgent,
         )
+        val frame = if (poolAgent) codexPromptForThread(thread, previousTurns, assistantBase.systemPrompt) else null
+        val assistant = if (frame == null) assistantBase else assistantBase.copy(systemPrompt = frame.localText)
 
+        // v1054: private to this attempt; other agents, the parent chat and fallback providers cannot share it.
+        fun attemptUsageId() = if (turnNumber == 0) agentTokenUsageEventId(thread.id, thread.resumeCount, usageOrdinal)
+            else agentTokenUsageEventId(thread.id, thread.resumeCount, followUpOrdinal(turnNumber, usageOrdinal))
+        val followUpFrame = if (turnNumber == 0) null else FollowUpRequestFrame(messages, previousTurns)
+        val cacheMeter = if (frame != null) {
+            val baseId = attemptUsageId()
+            val queue = AgentCacheWriteQueue(cacheWriteScope) { coverage ->
+                val detail = AgentUsageSnapshot(modelId = model.id.toString(), cacheOnly = true, cacheCoverage = coverage)
+                agentRepository.insertEvent(AgentEvent(id = "$baseId:cache-start", threadId = thread.id,
+                    type = AGENT_EVENT_TYPE_TOKEN_USAGE, detail = "cache-v1:" + AgentUsageSnapshot.encode(detail), createdAt = Instant.now()))
+            }
+            val outputReserve = followUpOutputReserve(assistant, model)
+            val refineFollowUp = followUpFrame?.let { f ->
+                { wireMsgs: List<UIMessage>, owner: String ->
+                    f.outgoingForCodexOwner(wireMsgs, modelWindow = model.contextLength, outputReserve = outputReserve, owner = owner)
+                }
+            }
+            codexCacheForThread(thread, frame, agentRepository, queue::submit, refineFollowUp)
+        } else null
         var latestMessages: List<UIMessage> = emptyList()
         // 同一条模型消息的首次出现时间（保持列表顺序稳定，避免每次覆盖写都把它顶到最后）
         val messageFirstSeen = mutableMapOf<String, Instant>()
@@ -1272,6 +1396,7 @@ class GenerationAgentBackend(
             .map { it.id }
             .toSet()
 
+        val runKey = followUpRunKey(thread.id, turnNumber)
         // v1032：子代理 token 记账 —— 把本次尝试的用量写成一条**界面看不见**的内部事件。
         //
         // 为什么不是「已经有数据了我只是没显示」：子代理走 GenerationLoop，而 UsageRecorder 的
@@ -1292,12 +1417,15 @@ class GenerationAgentBackend(
         //
         // @param force 收尾/取消/异常用 true，强制写下去
         suspend fun publishUsage(force: Boolean = false) {
-            val snapshot = agentUsageSnapshotOf(
+            val baseUsage = agentUsageSnapshotOf(
                 model.id.toString(),
                 latestMessages.filter {
                     it.role == MessageRole.ASSISTANT && it.id !in inputAssistantIds
                 },
-            ) ?: return
+            )
+            // Cache updates use the separate marker; changes in coverage cannot consume the
+            // existing throttle window or change when a real paid-usage snapshot is written.
+            val snapshot = baseUsage ?: return
             val detail = AgentUsageSnapshot.encode(snapshot)
             // 一次尝试可能上报几十次，值没变就不写库（与续跑检查点同一取舍）
             if (detail == lastUsageEventJson) return
@@ -1308,7 +1436,7 @@ class GenerationAgentBackend(
             val result = runCatching {
                 onEvent(
                     AgentEvent(
-                        id = agentTokenUsageEventId(thread.id, thread.resumeCount, usageOrdinal),
+                        id = attemptUsageId(),
                         threadId = thread.id,
                         type = AGENT_EVENT_TYPE_TOKEN_USAGE,
                         detail = detail,
@@ -1326,6 +1454,7 @@ class GenerationAgentBackend(
             }
         }
 
+        val stepEnd = AgentProviderStepEnd()
         try {
             generationLoop.generateText(
                 settings = settings,
@@ -1339,7 +1468,7 @@ class GenerationAgentBackend(
                 conversationLorebookIds = emptySet(),
                 workspaceCwd = null,
                 memories = null,
-                inputTransformers = emptyList(),
+                inputTransformers = listOfNotNull(followUpFrame),
                 outputTransformers = emptyList(),
                 processingStatus = MutableStateFlow(null),
                 // v248：子代理的工具返回上限单独调大（用户可设）。
@@ -1347,6 +1476,8 @@ class GenerationAgentBackend(
                 // cat 回来，而且主对话的上下文纯净度是要保护的重点；子代理没有终端，
                 // 拿不回被截掉的部分，而它的结果只回一份摘要，读多少都不污染主对话。
                 toolOutputCharLimit = settings.toolOutputCharLimit,
+                agentCodexCache = cacheMeter,
+                onAgentStepEnd = stepEnd::record,
             ).collect { chunk ->
                 when (chunk) {
                     is GenerationChunk.Messages -> {
@@ -1370,7 +1501,7 @@ class GenerationAgentBackend(
                             ).joinToString("\n")
                             onEvent(
                                 AgentEvent(
-                                    id = resumeCheckpointEventId(thread.id),
+                                    id = resumeCheckpointEventId(runKey),
                                     threadId = thread.id,
                                     type = AGENT_EVENT_TYPE_RESUME_CHECKPOINT,
                                     detail = checkpointText,
@@ -1379,11 +1510,11 @@ class GenerationAgentBackend(
                             )
                         }
                         chunk.messages
-                            .filter { it.role == MessageRole.ASSISTANT }
+                            .filter { it.role == MessageRole.ASSISTANT && (turnNumber == 0 || it.id !in inputAssistantIds) }
                             .forEach { message ->
                                 val content = renderAgentMessageContent(message)
                                 if (content.isBlank()) return@forEach
-                                val stableId = agentMessageId(thread.id, message)
+                                val stableId = agentMessageId(runKey, message)
                                 val createdAt = messageFirstSeen.getOrPut(stableId) { Instant.now() }
                                 // v238：告诉外层「这次尝试已经吐出内容了」，超时后不可再重试
                                 progress.producedOutput = true
@@ -1417,7 +1548,7 @@ class GenerationAgentBackend(
                             }
                             onEvent(
                                 AgentEvent(
-                                    id = agentEventId(thread.id, key),
+                                    id = agentEventId(runKey, key),
                                     threadId = thread.id,
                                     type = if (tool.isExecuted) "TOOL_RESULT" else "TOOL_CALL",
                                     detail = describeTool(tool),
@@ -1434,7 +1565,7 @@ class GenerationAgentBackend(
             withContext(NonCancellable) { runCatching { publishUsage(force = true) } }
             throw AgentAttemptFailure(
                 failure = e,
-                producedOutput = messageFirstSeen.isNotEmpty() || emittedToolEvents.isNotEmpty(),
+                producedOutput = e is me.rerere.ai.provider.CodexChildInterrupted || messageFirstSeen.isNotEmpty() || emittedToolEvents.isNotEmpty(),
             )
         }
 
@@ -1442,8 +1573,9 @@ class GenerationAgentBackend(
         // 这一处不该被 1 秒节流挡掉，否则最后一笔花费就丢了）。
         publishUsage(force = true)
 
-        val lastAssistant = latestMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
-        val finishReason = lastAssistant?.finishReason
+        val lastAssistant = latestMessages.lastOrNull { it.role == MessageRole.ASSISTANT && (turnNumber == 0 || it.id !in inputAssistantIds) }
+        val finishReason = if (stepEnd.observed) stepEnd.raw else lastAssistant?.finishReason
+        val assessmentReason = if (stepEnd.observed) stepEnd.assessmentReason else finishReason
         // v241：一次运行里可能产生多条 assistant 消息（多轮工具调用 + 最后动笔），
         // 而续跑更是把内容分散到好几次运行里。只取「最后一条」会把前面写的全丢掉 ——
         // 真机上表现为报告只剩一截 JSON 尾巴。这里改成：中断前的内容 + 本次全部内容。
@@ -1468,7 +1600,7 @@ class GenerationAgentBackend(
         //   2. normalizeAgentReportText：压掉 toText() 拼接留下的大片空行
         //   3. parseAgentReport：能当 JSON 解析就填满四段，解析失败就整段当 conclusion
         //      （结构化之后主线可只吃带文件行号的 evidence，不吃主观的 suggestions）
-        val payload = normalizeAgentReportText(extractAgentReportPayload(rawFinalText))
+        val payload = normalizeAgentReportText(extractAgentReportPayload(agentReportTextForReadout(carriedText, freshText, rawFinalText)))
         val parsed = parseAgentReport(payload)
 
         // v234：本地长度裁剪也必须算「截断」。
@@ -1496,7 +1628,7 @@ class GenerationAgentBackend(
         var assessment = assessAgentReport(
             carriedText = carriedText,
             freshText = freshText,
-            finishReason = finishReason,
+            finishReason = assessmentReason,
             isResume = resume,
             localTruncated = localTruncated,
             // v254：把本次续跑模式交给评估器 —— 接尾模式下「有实质内容但没按格式包」
@@ -1528,7 +1660,7 @@ class GenerationAgentBackend(
         // 置位 truncated 之后，整条链自动打通：落库 truncated=true →
         // canResume=true → 界面出现「继续输出」、主模型能 resume_agent、
         // v239 的截断自动续跑也会把它接着写完。
-        val unfinished = AgentFinishReason.isUnfinished(finishReason)
+        val unfinished = AgentFinishReason.isUnfinished(finishReason) || stepEnd.wantsTools
         val reportEmpty = report.conclusion.isBlank() &&
             report.evidence.isEmpty() &&
             report.suggestions.isEmpty()
@@ -1604,14 +1736,23 @@ class GenerationAgentBackend(
         settings: me.rerere.rikkahub.data.datastore.Settings,
         webSearchEnabled: Boolean,
         mcpTools: List<Tool>,
+        followUpMcp: FollowUpMcpPermission?,
     ): List<Tool> = withSmallAgentOutputLimit(buildList {
-        addAll(createAgentReadOnlyTools(
+        val fileTools = buildList {
+            addAll(createAgentReadOnlyTools(
             thread.workspaceId,
             workspaceRepository,
             settings.toolOutputCharLimit,
         ))
         // 写权限只看 thread.writablePaths（白名单），绝不由角色决定 —— 门禁测试按原文断言这一行
         addAll(createAgentWritableTools(thread.workspaceId, workspaceRepository, thread.writablePaths))
+        }
+        if (thread.observedTurn == 0) addAll(fileTools)
+        else if (fileTools.isNotEmpty() && thread.workspaceId != null && thread.fileOrigin != null &&
+            followUpMcp != null && followUpMcp.allows()) {
+            val permit = BoundFileOperation(thread.workspaceId, thread.fileOrigin, followUpMcp::revoke, followUpMcp::allows)
+            addAll(fileTools.map { tool -> tool.copy(execute = { args -> withContext(permit) { tool.execute(args) } }) })
+        }
         // v244：只有「探测位」（EXPLORER）能联网搜索，而且要用户开着联网搜索。
         //
         // 用户原话：「只给探测位开」。
@@ -1771,6 +1912,7 @@ class GenerationAgentBackend(
         thread: AgentThread,
         settings: me.rerere.rikkahub.data.datastore.Settings,
         conversation: Conversation?,
+        followUpMcp: FollowUpMcpPermission?,
     ): AgentMcpCapability {
         val assistant = agentMcpAssistantFor(settings, conversation) ?: return AgentMcpCapability()
         // v1027 复审后：谁能挂、叫什么、什么被跳过，全部由纯函数 decideAgentMcpTools 决定；
@@ -1811,6 +1953,9 @@ class GenerationAgentBackend(
         val mcpAssistantId = assistant.id
         val tools = decision.kept.map { kept ->
             buildAgentMcpTool(kept) { id, toolName, args ->
+                if (followUpMcp != null) return@buildAgentMcpTool runCheckedFollowUpMcp(mcpAssistantId, id, toolName,
+                    withScope = { inspect -> followUpMcp.allowsWhen { matchDispatchScope(thread, thread.workspaceId, thread.fileOrigin, inspect) } },
+                ) { mcpManager.callTool(id, toolName, args) }
                 val live = settingsStore.settingsFlow.value
                 val liveSelected = if (selectedFromAssistant) {
                     live.getAssistantById(mcpAssistantId)?.mcpServers ?: emptySet()
@@ -2645,10 +2790,22 @@ internal fun buildIsolatedAssistant(
     webSearchToolNames: List<String> = emptyList(),
     mcp: AgentMcpCapability = AgentMcpCapability(),
     reasoningLevelOverride: ReasoningLevel? = null,
+): me.rerere.rikkahub.data.model.Assistant = buildIsolatedAssistant(
+    base, thread, memoryEnabled, webSearchToolNames, mcp, reasoningLevelOverride, rulesOnly = false,
+)
+
+internal fun buildIsolatedAssistant(
+    base: me.rerere.rikkahub.data.model.Assistant,
+    thread: AgentThread,
+    memoryEnabled: Boolean = false,
+    webSearchToolNames: List<String> = emptyList(),
+    mcp: AgentMcpCapability = AgentMcpCapability(),
+    reasoningLevelOverride: ReasoningLevel? = null,
+    rulesOnly: Boolean,
 ): me.rerere.rikkahub.data.model.Assistant = base.copy(
     // v1040：只改子代理专用副本；同一次 run 的首跑、重试和备用模型共享设置。
     reasoningLevel = reasoningLevelOverride ?: base.reasoningLevel,
-    systemPrompt = buildAgentSystemPrompt(thread, memoryEnabled, webSearchToolNames, mcp),
+    systemPrompt = buildAgentSystemPrompt(thread, memoryEnabled, webSearchToolNames, mcp, rulesOnly),
     enableMemory = false,
     useGlobalMemory = false,
     mcpServers = emptySet(),
@@ -2668,6 +2825,14 @@ internal fun buildAgentSystemPrompt(
     memoryEnabled: Boolean = false,
     webSearchToolNames: List<String> = emptyList(),
     mcp: AgentMcpCapability = AgentMcpCapability(),
+): String = buildAgentSystemPrompt(thread, memoryEnabled, webSearchToolNames, mcp, rulesOnly = false)
+
+internal fun buildAgentSystemPrompt(
+    thread: AgentThread,
+    memoryEnabled: Boolean = false,
+    webSearchToolNames: List<String> = emptyList(),
+    mcp: AgentMcpCapability = AgentMcpCapability(),
+    rulesOnly: Boolean,
 ): String = buildString {
     appendLine(when (thread.role) {
         AgentRole.DEFAULT -> "你是一个子代理，负责完成分配给你的明确任务。"
@@ -2683,6 +2848,8 @@ internal fun buildAgentSystemPrompt(
         appendLine("白名单之外的任何文件都改不了（工具会直接拒绝），不要浪费步数去试。")
         appendLine("你没有终端、不能执行命令、不能编译、不能删除或改名文件。")
         appendLine("编译与测试由主代理统一执行 —— 你只负责把改动做对，然后如实汇报改了哪几处。")
+    } else if (thread.observedTurn > 0 && thread.workspaceId == null) {
+        appendLine("本次追问没有工作区文件权限。可参考已保存的原任务和答复；不要声称已打开或修改文件。")
     } else {
         appendLine("你只能读取工作区文件进行查证，不能修改任何文件、不能执行命令。")
     }
@@ -2932,6 +3099,7 @@ internal fun buildAgentSystemPrompt(
         appendLine("漏写会触发一次补问，白花一次调用；补问后还不写就直接按不通过处理。")
     }
     appendLine()
+    if (rulesOnly) return@buildString // v1058: structured Codex frame supplies background and task separately.
     appendLine("任务：")
     appendLine(thread.task)
     thread.contextSummary?.takeIf { it.isNotBlank() }?.let {

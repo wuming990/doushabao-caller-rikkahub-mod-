@@ -45,6 +45,7 @@ val viewModelModule = module {
             // v297：本对话 token 累计
             messageNodeDAO = get(),
             conversationRepo = get(),
+            draftEditors = get(),
         )
     }
     viewModelOf(::ChatDrawerVM)

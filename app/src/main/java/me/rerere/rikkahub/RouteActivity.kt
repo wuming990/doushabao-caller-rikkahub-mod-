@@ -1,5 +1,11 @@
 package me.rerere.rikkahub
 
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import me.rerere.rikkahub.data.files.ChatDraftStore
+import me.rerere.rikkahub.data.files.selectStartupConversation
+import me.rerere.rikkahub.data.repository.ConversationRepository
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
@@ -365,17 +371,25 @@ class RouteActivity : ComponentActivity() {
         }
         val migrationState by DatabaseMigrationTracker.state.collectAsStateWithLifecycle()
 
-        val startScreen = Screen.Chat(
-            id = if (readBooleanPreference("create_new_conversation_on_start", true)) {
-                Uuid.random().toString()
-            } else {
-                readStringPreference(
-                    "lastConversationId",
-                    Uuid.random().toString()
-                ) ?: Uuid.random().toString()
+        val privateDrafts: ChatDraftStore = koinInject()
+        val conversations: ConversationRepository = koinInject()
+        var startup by remember { mutableStateOf<Screen.Chat?>(null) }
+        LaunchedEffect(Unit) {
+            val id = selectStartupConversation(
+                createNew = readBooleanPreference("create_new_conversation_on_start", true),
+                last = readStringPreference("lastConversationId"),
+            ) { previous ->
+                try { privateDrafts.hasSavedDraft(previous) && !conversations.existsConversationById(previous) }
+                catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                catch (_: Exception) { false } // Continue normal startup if the optional draft lookup is unavailable.
             }
-        )
-
+            startup = Screen.Chat(id.toString())
+        }
+        val startScreen = startup
+        if (startScreen == null) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            return
+        }
         val backStack = rememberNavBackStack(startScreen)
         SideEffect {
             navStack = backStack
@@ -434,6 +448,7 @@ class RouteActivity : ComponentActivity() {
                                     text = key.text,
                                     files = key.files.map { it.toUri() },
                                     nodeId = key.nodeId?.let { Uuid.parse(it) },
+                                    submittedAfter = key.submittedAfter?.let(Uuid::parseOrNull),
                                 )
                             }
 
@@ -757,6 +772,7 @@ sealed interface Screen : NavKey {
         val nodeId: String? = null,
         // v224：圆桌「查看过程」跳进来的过程对话，顶栏显示返回箭头以便回到主对话
         val showBack: Boolean = false,
+        val submittedAfter: String? = null,
     ) : Screen
 
     @Serializable

@@ -128,7 +128,11 @@ class InteractionsApiTest {
         assertNull(thinkingLevel("gemini-3.8-flash", ReasoningLevel.AUTO))
         assertEquals("minimal", thinkingLevel("gemini-3-flash-preview", ReasoningLevel.OFF))
         assertEquals("low", thinkingLevel("gemini-2.5-flash", ReasoningLevel.OFF))
-        assertEquals("high", thinkingLevel("gemini-2.5-pro", ReasoningLevel.XHIGH))
+        assertEquals("low", thinkingLevel("gemini-4-neon", ReasoningLevel.LOW))
+        assertEquals("medium", thinkingLevel("gemini-4-neon", ReasoningLevel.MEDIUM))
+        assertEquals("high", thinkingLevel("gemini-4-neon", ReasoningLevel.HIGH))
+        assertEquals("xhigh", thinkingLevel("gemini-4-neon", ReasoningLevel.XHIGH))
+        assertEquals("xhigh", thinkingLevel("gemini-4-neon", ReasoningLevel.MAX))
     }
 
     @Test
@@ -419,6 +423,27 @@ class InteractionsApiTest {
         assertTrue(decoder.onClosed().isEmpty())
     }
 
+    @Test fun eofAfterPartialTextHasAgentOnlyEvidenceButNoSharedHistoryFlag() {
+        val (chunks, message) = decode(
+            """{"event_type":"interaction.created","interaction":{"id":"r","status":"in_progress"}}""",
+            """{"index":0,"step":{"type":"model_output","content":[{"type":"text","text":"partial"}]},"event_type":"step.start"}""",
+            """{"index":0,"event_type":"step.stop"}""",
+            """{"event_type":"unrelated","status":"completed"}""",
+        )
+        val end=chunks.filterIsInstance<StreamChunk.Finish>().single()
+        assertEquals("incomplete:interaction_eof", end.agentInteractionIssue)
+        assertEquals("completed", end.finishReason) // original decoder still exposes this raw field
+        assertFalse(end.terminatedWithoutSentinel); assertFalse(message.truncatedWithoutSentinel)
+        assertEquals("partial",message.toText()); assertFalse(json.encodeToString(StreamChunk.serializer(),end).contains("agentInteractionIssue"))
+    }
+    @Test fun explicitSseEndAndTrustedCompletionDoNotTriggerAgentContinuation() {
+        val completed=decode("""{"event_type":"interaction.status_update","status":"completed"}""").first.last() as StreamChunk.Finish
+        assertNull(completed.agentInteractionIssue)
+        val terminal=decode("""{"event_type":"interaction.completed","interaction":{}}""").first.last() as StreamChunk.Finish
+        assertNull(terminal.agentInteractionIssue)
+        val d=InteractionsStreamDecoder();val done=d.accept(SseEvent(data="[DONE]"));assertNull((done.chunks.last() as StreamChunk.Finish).agentInteractionIssue)
+        assertTrue(d.onClosed().isEmpty());assertEquals("incomplete:interaction_eof",(InteractionsStreamDecoder().onClosed().last() as StreamChunk.Finish).agentInteractionIssue)
+    }
     @Test
     fun `stream error event is surfaced`() {
         val decoder = InteractionsStreamDecoder()

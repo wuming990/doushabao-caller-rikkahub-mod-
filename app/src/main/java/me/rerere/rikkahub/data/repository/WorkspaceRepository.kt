@@ -230,8 +230,9 @@ class WorkspaceRepository(
         area: WorkspaceStorageArea,
         path: String,
     ): List<WorkspaceFileEntry> {
-        val workspace = dao.getById(id) ?: return emptyList()
-        return runInterruptible(Dispatchers.IO) { backendOf(workspace).listFiles(area, path) }
+        val workspace = dao.getById(id).checkedAgentFileRow() ?: return emptyList()
+        val checkAttempt = workspace.sshAttemptGuard()
+        return runInterruptible(Dispatchers.IO) { backendOf(workspace, checkAttempt).listFiles(area, path) }
     }
 
     suspend fun readText(
@@ -373,8 +374,18 @@ class WorkspaceRepository(
         path: String = "",
         report: WorkspaceScanReport? = null,
         budgeted: Boolean = false,
+        agentRemoteSearch: Boolean = false,
     ): List<WorkspaceFileEntry> = withContext(Dispatchers.IO) {
-        val workspace = dao.getById(id) ?: return@withContext emptyList()
+        val workspace = dao.getById(id).checkedAgentFileRow() ?: run {
+            if (agentRemoteSearch) error("工作区不存在，未执行搜索。")
+            return@withContext emptyList()
+        }
+        if (agentRemoteSearch && workspace.isSsh()) {
+            val before = workspace.sshAttemptGuard()
+            return@withContext runInterruptible(Dispatchers.IO) {
+                (backendOf(workspace, before) as SshWorkspaceBackend).agentFind(pattern, path, report ?: WorkspaceScanReport())
+            }
+        }
         manager.ensureWorkspace(workspace.root)
         manager.glob(workspace.root, pattern, path, report, budgeted)
     }
@@ -389,8 +400,24 @@ class WorkspaceRepository(
         includeGlob: String? = null,
         report: WorkspaceScanReport? = null,
         budgeted: Boolean = false,
+        agentRemoteSearch: Boolean = false,
     ): List<WorkspaceSearchMatch> = withContext(Dispatchers.IO) {
-        val workspace = dao.getById(id) ?: return@withContext emptyList()
+        val workspace = dao.getById(id).checkedAgentFileRow() ?: run {
+            if (agentRemoteSearch) error("工作区不存在，未执行搜索。")
+            return@withContext emptyList()
+        }
+        if (agentRemoteSearch && workspace.isSsh()) {
+            val before = workspace.sshAttemptGuard()
+            val parent = currentCoroutineContext()[kotlinx.coroutines.Job]
+            return@withContext runInterruptible(Dispatchers.IO) {
+                (backendOf(workspace, before) as SshWorkspaceBackend).agentGrep(query, path, regex, ignoreCase, includeGlob,
+                    report ?: WorkspaceScanReport(), regexEvaluator = { pattern, foldCase, text, max, millis, hit ->
+                        kotlinx.coroutines.runBlocking(parent ?: kotlin.coroutines.EmptyCoroutineContext) {
+                            matchRemoteRegex(pattern, foldCase, text, max, millis, hit)
+                        }
+                    })
+            }
+        }
         manager.ensureWorkspace(workspace.root)
         manager.grep(workspace.root, query, path, regex, ignoreCase, includeGlob, report, budgeted)
     }
@@ -502,10 +529,10 @@ class WorkspaceRepository(
         return backend.openShell(columns, rows)
     }
 
-    private fun backendOf(workspace: WorkspaceEntity): WorkspaceBackend =
+    private fun backendOf(workspace: WorkspaceEntity, beforeFileAttempt: (() -> Unit)? = null): WorkspaceBackend =
         if (workspace.isSsh()) {
             val settings = workspace.sshSettings() ?: error("SSH workspace config is missing: ${workspace.id}")
-            SshWorkspaceBackend(sshPool, workspace.id, settings.toConnectionConfig())
+            SshWorkspaceBackend(sshPool, workspace.id, settings.toConnectionConfig(), beforeFileAttempt = beforeFileAttempt)
         } else {
             manager.backend(workspace.root, workspace.shellCompatibilityMode)
         }
@@ -638,9 +665,10 @@ class WorkspaceRepository(
      * 中途放弃没有副作用; 写操作被打断会留下写了一半的文件, 走 [withBackend] 照常执行完。
      */
     private suspend fun <T> readFromBackend(id: String, block: (WorkspaceBackend) -> T): T {
-        val workspace = dao.getById(id) ?: error("Workspace not found: $id")
+        val workspace = dao.getById(id).checkedAgentFileRow() ?: error("Workspace not found: $id")
+        val checkAttempt = workspace.sshAttemptGuard()
         return try {
-            runInterruptible(Dispatchers.IO) { block(backendOf(workspace)) }
+            runInterruptible(Dispatchers.IO) { block(backendOf(workspace, checkAttempt)) }
         } catch (e: Exception) {
             // 被中断的读取会抛出 JSch 包装过的 IO 异常, 已取消时统一按取消处理, 免得被当成连接失败
             currentCoroutineContext().ensureActive()
@@ -650,8 +678,8 @@ class WorkspaceRepository(
 
     private suspend fun <T> withBackend(id: String, block: (WorkspaceBackend) -> T): T =
         withContext(Dispatchers.IO) {
-            val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-            block(backendOf(workspace))
+            val workspace = dao.getById(id).checkedAgentFileRow() ?: error("Workspace not found: $id")
+            block(backendOf(workspace, workspace.sshAttemptGuard()))
         }
 
     private suspend fun restoreShellState(workspace: WorkspaceEntity) {

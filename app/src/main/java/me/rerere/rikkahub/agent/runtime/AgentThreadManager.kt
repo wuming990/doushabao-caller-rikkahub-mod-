@@ -22,6 +22,9 @@ import me.rerere.rikkahub.agent.model.AGENT_EVENT_TYPE_MODEL_ACTIVE
 import me.rerere.rikkahub.agent.model.AGENT_EVENT_TYPE_RESUME_CHECKPOINT
 import me.rerere.rikkahub.agent.model.AGENT_EVENT_TYPE_TOKEN_USAGE
 import me.rerere.rikkahub.agent.model.AgentEvent
+import me.rerere.rikkahub.agent.model.AgentFollowUpTurn
+import me.rerere.rikkahub.agent.model.canFollowUp
+import me.rerere.rikkahub.agent.model.savedCompletionUnknown
 import me.rerere.rikkahub.agent.model.AgentErrorKind
 import me.rerere.rikkahub.agent.model.AgentMessage
 import me.rerere.rikkahub.agent.model.AgentPipelineOutcome
@@ -531,6 +534,7 @@ class AgentThreadManager(
                 role = request.role,
                 modelId = request.modelId,
                 workspaceId = request.workspaceId,
+                fileOrigin = request.workspaceId?.let { (backend as? me.rerere.rikkahub.agent.model.FollowUpWorkspaceBinding)?.fileTarget(it) ?: "unknown" },
                 contextSummary = request.contextSummary,
                 // v236：写白名单必须跟着线程走。漏了这一行，编程位会永远拿不到写工具
                 // （白名单为空 → createAgentWritableTools 返回空列表 → 退回纯只读）。
@@ -623,16 +627,92 @@ class AgentThreadManager(
      * 给线程补充指令（第一版语义）：落一条 user 消息到 AgentDatabase 作为记录，
      * 若线程已结束则返回错误（不自动重跑，避免意外重复调用）。
      */
-    suspend fun sendMessage(threadId: String, content: String): AgentMessage? {
-        val thread = repository.thread(threadId) ?: return null
-        if (thread.status.isTerminal) return null
-        val message = AgentMessage(
-            threadId = threadId,
-            role = "user",
-            content = content,
-        )
+    suspend fun sendMessage(threadId: String, content: String, expectedTurn: Int? = null): AgentMessage? = mutex.withLock {
+        if (expectedTurn != null && followUpTurnNumber(threadId) != expectedTurn) return@withLock null
+        val thread = repository.thread(threadId) ?: return@withLock null
+        if (thread.status.isTerminal) return@withLock null
+        val message = newTurnInstruction(threadId, content)
         repository.insertMessage(message)
-        return message
+        message
+    }
+
+    suspend fun followUpTurnNumber(threadId: String): Int =
+        repository.followUpTurnCount(threadId)
+
+    suspend fun stopAtTurn(threadId: String, number: Int): Boolean = mutex.withLock {
+        if (followUpTurnNumber(threadId) != number) return@withLock false
+        val current = repository.thread(threadId) ?: return@withLock false
+        if (current.status.isTerminal && !willAutoResume(threadId)) return@withLock false
+        stop(threadId); true
+    }
+
+    /** Capture ownership and all requested turn numbers before waiting for even one thread. */
+    suspend fun ownedTurns(conversationId: String, ids: List<String>): Map<String,Int> = mutex.withLock {
+        buildMap { for (id in ids.distinct()) if (repository.thread(id)?.conversationId == conversationId) put(id,followUpTurnNumber(id)) }
+    }
+
+    /** Report eligibility and the version offered to callers must belong to exactly the same row. */
+    suspend fun matchingTurns(conversationId: String, rows: List<AgentThread>): Map<String, Int> = mutex.withLock {
+        buildMap {
+            for (row in rows) if (row.conversationId == conversationId && repository.thread(row.id) == row) {
+                put(row.id, followUpTurnNumber(row.id))
+            }
+        }
+    }
+
+    private suspend fun newTurnInstruction(threadId: String, content: String): AgentMessage {
+        val turn = followUpTurnNumber(threadId)
+        val msg = AgentMessage(threadId = threadId, role = "user", content = content)
+        return if (turn == 0) msg else msg.copy(id = "${followUpRunKey(threadId, turn)}:${msg.id}")
+    }
+
+    /** Explicit new work only. Read/open/close do not schedule it; a stale double-submit cannot run twice. */
+    suspend fun followUp(conversationId: String, threadId: String, instruction: String, expectedTurn: Int): AgentThread? {
+        val ask = instruction.trim()
+        if (ask.isEmpty() || expectedTurn < 0 || expectedTurn == Int.MAX_VALUE) return null
+        val stop = stopEpoch(threadId)
+        val caller = currentCoroutineContext()[Job]
+        val initial = repository.thread(threadId) ?: return null
+        if (initial.conversationId != conversationId || !initial.canFollowUp) return null
+        // The completed report may become visible just before the previous job's final cleanup.
+        jobs[threadId]?.let { previous -> withTimeoutOrNull(2000) { previous.join() } ?: return null }
+        return mutex.withLock {
+            val old = repository.thread(threadId) ?: return@withLock null
+            if (old != initial || old.conversationId != conversationId || !old.canFollowUp ||
+                stopEpoch(threadId) != stop || jobs.containsKey(threadId) || willAutoResume(threadId) ||
+                followUpTurnNumber(threadId) != expectedTurn) return@withLock null
+            if (!agentHasCapacity(repository.activeCount(), maxConcurrent)) throw AgentLimitReachedException(maxConcurrent)
+            val first = if (expectedTurn == 0) null else repository.followUpTurnsFlow(threadId).first().firstOrNull { it.number == 1 }
+            val grantId = if (expectedTurn == 0) old.workspaceId else first?.previousWorkspaceId
+            val grantPaths = if (expectedTurn == 0) old.writablePaths else first?.previousWritablePaths.orEmpty()
+            val binding = backend as? me.rerere.rikkahub.agent.model.FollowUpWorkspaceBinding
+            // Old releases had immutable local roots equal to their ID but no original SSH target receipt.
+            val expectedTarget = old.fileOrigin ?: grantId?.let { me.rerere.rikkahub.data.repository.canonicalLocalFileTarget(it) }
+            val allowedWorkspace = grantId?.takeIf { it.isNotBlank() && binding != null &&
+                expectedTarget != null && binding.workspaceMatches(old, it, expectedTarget) }
+            val turn = AgentFollowUpTurn(expectedTurn + 1, old.task, old.reportJson ?: return@withLock null, ask,
+                old.resumeCount, old.finishReason, old.activeModelId, old.startedAt?.toEpochMilli(), old.finishedAt?.toEpochMilli(),
+                previousCompletionUnknown = old.savedCompletionUnknown, previousWorkspaceId = old.workspaceId, previousWritablePaths = old.writablePaths,
+                mcpWorkspaceMatched = allowedWorkspace != null || ((expectedTurn == 0 || first != null) &&
+                    grantId == null && binding?.workspaceMatches(old, null, null) == true))
+            val next = old.copy(fileOrigin = expectedTarget, workspaceId = allowedWorkspace, writablePaths = if (allowedWorkspace == null) emptyList() else grantPaths,
+                observedTurn = turn.number, collectedFrom = null, task = ask, status = AgentThreadStatus.QUEUED, reportJson = null, resumeCount = 0,
+                truncated = false, error = null, finishReason = null, startedAt = null, finishedAt = null, activeModelId = null)
+            val started = statusMutex.withLock status@{
+                if (stopEpoch(threadId) != stop || caller?.isActive == false) return@status false
+                withContext(NonCancellable) {
+                    if (!repository.stageFollowUp(old, next, turn)) return@withContext false
+                    var launched = false
+                    try {
+                        autoRetryCount.remove(threadId); repairAttemptCount.remove(threadId)
+                        resetResumeModelRound(threadId)
+                        launched = registerAndStartResumeJob(threadId, stop, caller, null, automatic = false, freshTurn = true)
+                        launched
+                    } finally { if (!launched) repository.rollbackFollowUp(old, next, turn) }
+                }
+            }
+            if (started) next else null
+        }
     }
 
     /**
@@ -656,13 +736,29 @@ class AgentThreadManager(
         // v304：true = 自动续跑（保留「当前轮到第几个候选模型」的轮次）；
         // false（默认）= 用户手动点「继续输出」/换模型继续 —— 轮次清零，重新从候选链第一棒开始。
         keepModelRotation: Boolean = false,
+        expectedTurn: Int? = null,
     ): AgentThread? {
         val expectedRun = runEpoch[threadId]
         val expectedStop = stopEpoch(threadId)
-        if (!keepModelRotation) resetResumeModelRound(threadId)
+        // v1058: STOPPED is visible just before the old job leaves its finally block. Join only
+        // its already-issued stop cleanup, outside both locks. Never wake an automatically stopped
+        // worker. resumeInternal rechecks epoch/turn/cancellation so later stop or switch still wins.
+        if (!keepModelRotation && threadId in stopLatched) {
+            val ended = repository.thread(threadId)
+            if (ended?.status == AgentThreadStatus.STOPPED ||
+                (ended?.status == AgentThreadStatus.CLOSED && ended.collectedFrom == AgentThreadStatus.STOPPED)) {
+                stopFinalizeJobs[threadId]?.takeIf { it.run == expectedRun }?.job?.join()
+                // Cleanup can time out while the *already stopped* worker is writing its last event.
+                // A forcibly detached worker is deliberately not joined. A later epoch is never awaited.
+                val departing = synchronized(launchOrder) {
+                    if (runEpoch[threadId] == expectedRun && stopEpoch(threadId) == expectedStop) jobs[threadId] else null
+                }
+                departing?.join()
+            }
+        }
         return resumeInternal(
             threadId, extraInstruction, expectedEpoch = expectedRun,
-            expectedStopEpoch = expectedStop, automatic = keepModelRotation,
+            expectedStopEpoch = expectedStop, automatic = keepModelRotation, expectedTurn = expectedTurn,
         )
     }
 
@@ -673,13 +769,15 @@ class AgentThreadManager(
         expectedEpoch: Long?,
         expectedStopEpoch: Long,
         automatic: Boolean = false,
+        expectedTurn: Int? = null,
     ): AgentThread? {
         val caller = currentCoroutineContext()[Job]
         mutex.withLock {
             if (runEpoch[threadId] != expectedEpoch || stopEpoch(threadId) != expectedStopEpoch) return null
+            if (expectedTurn != null && followUpTurnNumber(threadId) != expectedTurn) return null
             if (automatic && threadId in stopLatched) return null
             val thread = repository.thread(threadId) ?: return null
-            if (!thread.canResume) return null
+            if (!thread.canResume || (automatic && thread.status == AgentThreadStatus.CLOSED)) return null
             // v235：防呆上限。坏掉的上游 + 自动重试可能把线程拖进无限循环。
             // v241：用户可以把自动续跑次数调到 10，总上限不能比它还小，
             // 否则设了也白设（会在第 8 次被这里挡下来）。
@@ -691,9 +789,10 @@ class AgentThreadManager(
             if (!agentHasCapacity(repository.activeCount(), maxConcurrent)) {
                 throw AgentLimitReachedException(maxConcurrent)
             }
-            if (switchModelId != null) resetResumeModelRound(threadId)
+            if (switchModelId != null || !automatic) resetResumeModelRound(threadId)
             val instruction = extraInstruction?.takeIf { it.isNotBlank() }
             val revived = thread.copy(
+                collectedFrom = null,
                 modelId = switchModelId ?: thread.modelId,
                 status = AgentThreadStatus.QUEUED,
                 error = null,
@@ -734,11 +833,13 @@ class AgentThreadManager(
         caller: Job?,
         instruction: String?,
         automatic: Boolean,
+        freshTurn: Boolean = false,
     ): Boolean = synchronized(launchOrder) {
         if (scope.coroutineContext[Job]?.isActive == false || caller?.isActive == false ||
             stopEpoch(threadId) != expectedStopEpoch || (automatic && threadId in stopLatched)
         ) return false
         if (!automatic) {
+            autoRetryJobs.remove(threadId)?.cancel() // invalidate the previous scheduled continuation before starting a new attempt
             // v236：明确要求继续，解除长效停止标记
             // 自动续跑不能清掉用户停止。
             stopLatched.remove(threadId)
@@ -750,7 +851,7 @@ class AgentThreadManager(
         // v242：新一代运行 —— 旧那一代醒过来时不许再写状态（详见 runEpoch 注释）
         val epoch = nextRunEpoch(threadId)
         val job = scope.launch(start = CoroutineStart.LAZY) {
-            runThread(threadId, resume = true, epoch = epoch, resumeInstruction = instruction)
+            runThread(threadId, resume = !freshTurn, epoch = epoch, resumeInstruction = instruction)
         }
         jobs[threadId] = job
         // Stop can observe either no committed launch, or the already started job to cancel.
@@ -858,17 +959,23 @@ class AgentThreadManager(
         threadId: String,
         modelId: String,
         extraInstruction: String? = null,
+        expectedTurn: Int? = null,
     ): AgentThread? {
         if (modelId.isBlank()) return null
         // Keep the run this action started against, even across validation and stop cleanup.
         val (expectedRun, initialStopEpoch) = synchronized(launchOrder) { runEpoch[threadId] to stopEpoch(threadId) }
+        val pinnedTurn = expectedTurn ?: followUpTurnNumber(threadId)
+        if (followUpTurnNumber(threadId) != pinnedTurn) return null
+        suspend fun note(id: String, type: String, detail: String) = mutex.withLock {
+            if (runEpoch[id] == expectedRun && followUpTurnNumber(id) == pinnedTurn) emitEvent(id, type, detail)
+        }
         var expectedStopEpoch = initialStopEpoch
         val current = repository.thread(threadId) ?: return null
         // v242：模型不存在就**什么都不要动**。
         // 这道校验必须在 stop 之前：否则先把正在跑的那次生成停掉，才发现模型是假的，
         // 用户白丢一次生成进度（[resumeWithModel] 里那道校验此时已经太晚了）。
         if (!isModelAvailable(modelId)) {
-            emitEvent(
+            note(
                 threadId,
                 "MODEL_SWITCH_FAILED",
                 "指定的模型不存在（可能已被删除或改过 id），没有换模型，也没有打断正在跑的这一次；" +
@@ -877,7 +984,7 @@ class AgentThreadManager(
             return null
         }
         if (!current.status.isTerminal) {
-            emitEvent(
+            note(
                 threadId,
                 "MODEL_SWITCH_PENDING",
                 "正在停下当前这次生成，准备换模型接着跑（已产出内容全部保留）",
@@ -898,7 +1005,7 @@ class AgentThreadManager(
                 true
             }
             if (settled != true) {
-                emitEvent(
+                note(
                     threadId,
                     "MODEL_SWITCH_FAILED",
                     "等了 ${AGENT_MODEL_SWITCH_WAIT_MILLIS / 1000} 秒还没停下来，这次没换成；" +
@@ -912,7 +1019,8 @@ class AgentThreadManager(
     }
 
     /** 关闭已完成线程（仅终态可关闭；CLOSED 只表示关闭，不删除记录） */
-    suspend fun close(threadId: String): Boolean = mutex.withLock {
+    suspend fun close(threadId: String, expectedTurn: Int? = null): Boolean = mutex.withLock {
+        if (expectedTurn != null && followUpTurnNumber(threadId) != expectedTurn) return@withLock false
         statusMutex.withLock {
             val thread = repository.thread(threadId) ?: return false
             if (!thread.status.isTerminal) return false
@@ -921,7 +1029,10 @@ class AgentThreadManager(
             // v245：关闭后不再需要活动记录
             clearActivity(threadId)
             clearStage(threadId)
-            repository.updateThread(thread.copy(status = AgentThreadStatus.CLOSED))
+            autoRetryJobs.remove(threadId)?.cancel()
+            if (thread.status != AgentThreadStatus.CLOSED) {
+                repository.collectThread(thread)
+            }
             true
         }
     }
@@ -947,6 +1058,44 @@ class AgentThreadManager(
             delay(500)
         }
         return threadIds.mapNotNull { repository.thread(it) }
+    }
+
+    internal data class TurnView(val thread: AgentThread, val historical: Boolean, val idle: Long?, val auto: Boolean)
+
+    /** Pin wait to the requested turn: a fast subsequent question must not substitute its report. */
+    suspend fun awaitTurn(conversationId: String, threadId: String, number: Int, timeoutMillis: Long): AgentThread? =
+        awaitTurnView(conversationId, threadId, number, timeoutMillis)?.thread
+
+    internal suspend fun awaitTurnView(conversationId: String, threadId: String, number: Int, timeoutMillis: Long): TurnView? {
+        return awaitPinnedTurns(conversationId,mapOf(threadId to number),timeoutMillis).singleOrNull()
+    }
+
+    internal suspend fun awaitPinnedTurns(conversationId: String, wanted: Map<String,Int>, timeoutMillis: Long): List<TurnView> {
+        val start = kotlin.time.TimeSource.Monotonic.markNow()
+        while (true) {
+            // A may fail, then resume in the SAME turn while waiting for B. Refresh all A/B together.
+            val views = mutex.withLock {
+                wanted.mapNotNull { (id,number) ->
+                    val current = repository.thread(id) ?: return@mapNotNull null
+                    if (number < 0 || current.conversationId != conversationId) return@mapNotNull null
+                    val latest = followUpTurnNumber(id)
+                    when {
+                        number > latest -> null
+                        number == latest -> TurnView(current,false,idleSecondsOrNull(id),willAutoResume(id))
+                        else -> repository.followUpTurnsFlow(id).first().firstOrNull { it.number.toLong()==number.toLong()+1 }?.let { prev ->
+                            TurnView(current.copy(observedTurn=number,collectedFrom=null,workspaceId=prev.previousWorkspaceId,writablePaths=prev.previousWritablePaths,task=prev.previousTask,reportJson=prev.previousReport,
+                                status=if (prev.previousCompletionUnknown) AgentThreadStatus.CLOSED else AgentThreadStatus.SUCCEEDED,
+                                error=null,truncated=false,finishReason=prev.previousFinishReason,activeModelId=prev.previousModel,
+                                resumeCount=prev.previousResumeCount,startedAt=prev.previousStarted?.let(Instant::ofEpochMilli),
+                                finishedAt=prev.previousFinished?.let(Instant::ofEpochMilli)),true,null,false)
+                        }
+                    }
+                }
+            }
+            val remaining=timeoutMillis-start.elapsedNow().inWholeMilliseconds
+            if (remaining<=0L || views.all { it.historical || (it.thread.status.isTerminal && !it.auto) }) return views
+            delay(minOf(remaining,500L))
+        }
     }
 
     /** v222：普通状态写入（串行化） */
@@ -1083,12 +1232,21 @@ class AgentThreadManager(
         }
     }
 
+    private class TimerOrigin(val id: String,val turn: Int,val epoch: Long?) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+        companion object Key : kotlin.coroutines.CoroutineContext.Key<TimerOrigin>
+    }
+
     /** v222：落一条可观察事件（收尾场景同样需要 NonCancellable） */
-    private suspend fun emitEvent(threadId: String, type: String, detail: String) {
+    private suspend fun emitEvent(threadId: String, type: String, detail: String, originatingTurn: Int? = null) {
         withContext(NonCancellable) {
             runCatching {
+                val origin = currentCoroutineContext()[TimerOrigin]?.takeIf { it.id == threadId }
+                if (origin != null && origin.epoch != runEpoch[threadId]) return@runCatching
+                val turn = originatingTurn ?: origin?.turn ?: followUpTurnNumber(threadId)
+                val key = Uuid.random().toString()
                 repository.insertEvent(
                     AgentEvent(
+                        id = if (turn == 0) key else "${followUpRunKey(threadId,turn)}:$key",
                         threadId = threadId,
                         type = type,
                         detail = detail,
@@ -1212,7 +1370,7 @@ class AgentThreadManager(
      * - **安全性由 [resume] 自己兜底**：这几秒里用户若手动停止、关闭或已在重跑，
      *   [resume] 会因 `canResume` / `jobs` / 上限检查而返回 null，不会重复启动。
      */
-    private fun scheduleAutoResume(threadId: String, kind: AgentErrorKind) {
+    private fun scheduleAutoResume(threadId: String, kind: AgentErrorKind, originTurn: Int) {
         // v239：从「只有 RECOVERABLE 才自动续」放宽成「只要不是确定没救就试一次」。
         // v292（用户拍板「全拆黑名单」）：FATAL 也不再拦截——任何错误都排自动续跑，
         // 烧到用户设置的次数用尽为止。kind 仍传入，用于 AUTO_RETRY 事件里如实标注分类。
@@ -1223,7 +1381,7 @@ class AgentThreadManager(
         // v236：先登记句柄再启动，这样用户在退避窗口里点停止一定能掐到它
         val scheduledRun = runEpoch[threadId]
         val scheduledStop = stopEpoch(threadId)
-        val job = scope.launch(start = CoroutineStart.LAZY) {
+        val job = scope.launch(TimerOrigin(threadId,originTurn,scheduledRun), start = CoroutineStart.LAZY) {
           try {
             // v241：次数上限改由用户在设置里定。0 = 完全不自动续跑。
             val max = runCatching { autoResumeMax() }.getOrDefault(AGENT_AUTO_RETRY_MAX)
@@ -1261,6 +1419,7 @@ class AgentThreadManager(
             // v236：退避期间显式落「等待自动重试」，界面和主模型都看得见它在等而不是死了
             markWaitingAutoRetry(threadId)
             delay(waitMillis)
+            if (runEpoch[threadId] != scheduledRun || stopEpoch(threadId) != scheduledStop) return@launch
             // v236：退避这几秒里用户完全可能已经点了停止。v235 会照样复活，
             // 用户看到的就是「明明停了怎么又在跑」。这里必须让路并落终态。
             if (threadId in stopRequested || threadId in stopLatched) {
@@ -1295,7 +1454,10 @@ class AgentThreadManager(
           } finally {
             // v242：不论从哪条路径退出，都要把「马上会自己接着跑」的旗落下，
             // 否则 awaitTerminal 会一直以为它还要复活，白等到超时。
-            autoResumePlanned.remove(threadId)
+            val owner = currentCoroutineContext()[Job]
+            synchronized(launchOrder) {
+                if (owner != null && autoRetryJobs.remove(threadId,owner) && runEpoch[threadId] == scheduledRun) autoResumePlanned.remove(threadId)
+            }
           }
         }
         autoRetryJobs[threadId] = job
@@ -1310,7 +1472,7 @@ class AgentThreadManager(
      * 两者共用同一份 [AGENT_AUTO_RETRY_MAX] 预算，所以最多自动接两次就停下等人，
      * 不会无限续写把钱烧完。硬上限还有 [AGENT_RESUME_TOTAL_MAX] 兜着。
      */
-    private fun scheduleTruncationResume(threadId: String) {
+    private fun scheduleTruncationResume(threadId: String, originTurn: Int) {
         // 用户已经喊过停就不要自己又跑起来（和自动重试同一道闸）
         if (threadId in stopLatched || threadId in stopRequested) {
             // v242：不接了就把「马上会自己接着写」的旗落下（runThread 里已经立过）
@@ -1321,7 +1483,7 @@ class AgentThreadManager(
         autoResumePlanned.add(threadId)
         val scheduledRun = runEpoch[threadId]
         val scheduledStop = stopEpoch(threadId)
-        val job = scope.launch(start = CoroutineStart.LAZY) {
+        val job = scope.launch(TimerOrigin(threadId,originTurn,scheduledRun), start = CoroutineStart.LAZY) {
           try {
             // v241：与自动重试共用「自动续跑次数」这一个设置项，0 = 完全不自动接
             val max = runCatching { autoResumeMax() }.getOrDefault(AGENT_AUTO_RETRY_MAX)
@@ -1356,6 +1518,7 @@ class AgentThreadManager(
                     "（第 $attempt/$max 次，已产出内容全部保留）",
             )
             delay(AGENT_AUTO_RETRY_BACKOFF_MILLIS)
+            if (runEpoch[threadId] != scheduledRun || stopEpoch(threadId) != scheduledStop) return@launch
             if (threadId in stopRequested || threadId in stopLatched) {
                 emitEvent(threadId, "AUTO_CONTINUE_SKIPPED", "等待期间已被用户停止，放弃自动接着写")
                 return@launch
@@ -1394,7 +1557,10 @@ class AgentThreadManager(
             }
           } finally {
             // v242：同自动续跑，退出前必须落旗（否则 awaitTerminal 白等到超时）
-            autoResumePlanned.remove(threadId)
+            val owner = currentCoroutineContext()[Job]
+            synchronized(launchOrder) {
+                if (owner != null && autoRetryJobs.remove(threadId,owner) && runEpoch[threadId] == scheduledRun) autoResumePlanned.remove(threadId)
+            }
           }
         }
         autoRetryJobs[threadId] = job
@@ -1462,7 +1628,7 @@ class AgentThreadManager(
                 )
             }
 
-            val settled = awaitTerminal(listOf(spawned.id), stageWaitMillis).firstOrNull()
+            val settled = awaitTurn(spawned.conversationId, spawned.id, 0, stageWaitMillis)
                 ?: return AgentPipelineOutcome(
                     threads = finishedThreads,
                     stoppedAtIndex = index,
@@ -1473,12 +1639,13 @@ class AgentThreadManager(
 
             if (!settled.status.isTerminal) {
                 // 等待到点仍没结束：主动停掉，不让它在背后继续烧钱
-                stop(settled.id)
+                val requestedStop = stopAtTurn(settled.id, 0)
                 return AgentPipelineOutcome(
                     threads = finishedThreads,
                     stoppedAtIndex = index,
                     reason = "STAGE_FAILED",
-                    detail = "第 ${index + 1} 棒等了 ${stageWaitMillis / 1000} 秒还没结束，已停止" +
+                    detail = "第 ${index + 1} 棒等了 ${stageWaitMillis / 1000} 秒还没结束，" +
+                        (if (requestedStop) "已请求停止这一轮" else "轮次或状态已变化，没有停止其他任务") +
                         "（已产出的内容都留着，可以用 resume_agent 接着跑；" +
                         "要给它更多时间就调大设置里的「子代理单次超时」）",
                 )
@@ -1517,7 +1684,7 @@ class AgentThreadManager(
                     emitEvent(
                         settled.id,
                         "VERDICT_MISSING",
-                        "审查位没有输出 verdict 字段，补问一次「pass 还是 fail」再决定是否继续",
+                        "审查位没有输出 verdict 字段，补问一次「pass 还是 fail」再决定是否继续", originatingTurn = 0,
                     )
                     val followUp = runCatching {
                         spawn(
@@ -1535,10 +1702,10 @@ class AgentThreadManager(
                     }.getOrNull()
                     if (followUp != null) {
                         val reAsked =
-                            awaitTerminal(listOf(followUp.id), stageWaitMillis).firstOrNull()
+                            awaitTurn(followUp.conversationId, followUp.id, 0, stageWaitMillis)
                         if (reAsked != null) {
                             finishedThreads += reAsked
-                            if (!reAsked.status.isTerminal) stop(reAsked.id)
+                            if (!reAsked.status.isTerminal) stopAtTurn(reAsked.id, 0)
                             verdict = AgentVerdict.parse(
                                 AgentReport.decode(reAsked.reportJson)?.verdict
                             )
@@ -1559,7 +1726,7 @@ class AgentThreadManager(
                                         "VERDICT_INFERRED",
                                         "审查位两次都没写 verdict 字段，从它的结论原文里识别成" +
                                             "「${inferred.name}」并采纳；原文：" +
-                                            spoken.orEmpty().take(120),
+                                            spoken.orEmpty().take(120), originatingTurn = 0,
                                     )
                                     verdict = inferred
                                 }
@@ -1664,6 +1831,7 @@ class AgentThreadManager(
     }.let { if (it.length > AGENT_PIPELINE_CARRY_MAX_CHARS) it.take(AGENT_PIPELINE_CARRY_MAX_CHARS) else it }
 
     private suspend fun runThread(threadId: String, resume: Boolean = false, epoch: Long, resumeInstruction: String? = null) {
+        var runningTurnForTimer = 0
         try {
             // v236：整个函数体都包进 try。
             //
@@ -1674,6 +1842,7 @@ class AgentThreadManager(
             // 且 activeCount 把 STOPPING 算作活动态，攒够几条之后新的子代理直接派不出去）。
             // 主模型那边则表现为 wait_agents 一直等到超时才返回 —— 就是用户说的「太慢了」。
             val initial = repository.thread(threadId) ?: return
+            runningTurnForTimer = followUpTurnNumber(threadId)
 
             // v236：开跑之前先看一眼有没有人已经喊停。有的话连第一次请求都不发，省钱。
             if (threadId in stopRequested) {
@@ -1685,7 +1854,7 @@ class AgentThreadManager(
             }
 
             if (resumeInstruction != null) {
-                repository.insertMessage(AgentMessage(threadId = threadId, role = "user", content = resumeInstruction))
+                repository.insertMessage(newTurnInstruction(threadId, resumeInstruction))
             }
             mutate(threadId) {
                 it.copy(
@@ -1705,17 +1874,24 @@ class AgentThreadManager(
             touchActivity(threadId)
             // v246：新一段运行，阶段信号归零
             resetStage(threadId)
+            val runningTurn = runningTurnForTimer
+            val scopeKey = followUpRunKey(threadId, runningTurn) + ":"
             val outcome = backend.run(
                 thread = running,
                 resume = resume,
-                onMessage = {
-                    repository.insertMessage(it)
+                onMessage = message@{
+                    if (isStaleRun(threadId, epoch)) return@message
+                    repository.insertMessage(if (runningTurn != 0 && !it.id.startsWith(scopeKey)) it.copy(id=scopeKey + it.id) else it)
                     // v245：真实活动时间只认「这一刻又来了新内容」，与消息 createdAt 无关
                     touchActivity(threadId)
                     noteStageMessage(threadId)
                 },
-                onEvent = {
-                    repository.insertEvent(it)
+                onEvent = event@{
+                    if (isStaleRun(threadId, epoch)) {
+                        if (it.type == AGENT_EVENT_TYPE_TOKEN_USAGE) repository.insertEvent(it)
+                        return@event // late billing is keyed to its old run, never touch the new stage
+                    }
+                    repository.insertEvent(if (runningTurn != 0 && it.type != AGENT_EVENT_TYPE_RESUME_CHECKPOINT && it.type != AGENT_EVENT_TYPE_TOKEN_USAGE && !it.id.startsWith(scopeKey)) it.copy(id=scopeKey + it.id) else it)
                     touchActivity(threadId)
                     // v251：续跑检查点不是可见的阶段事件（UI 看不到），但说明后端在持续产出，
                     // 仍算「有动静」；只有普通事件才更新阶段信号。
@@ -1822,7 +1998,7 @@ class AgentThreadManager(
                             "报告未通过校验（占位符/格式无效/被本地裁剪），将自动尝试一次完整替换修复",
                         )
                         // 与截断续写共用同一份 AGENT_AUTO_RETRY_MAX 预算，最多自动修一次
-                        scheduleTruncationResume(threadId)
+                        scheduleTruncationResume(threadId, runningTurnForTimer)
                     }
                 }
 
@@ -1849,7 +2025,7 @@ class AgentThreadManager(
                     )
                     // 预算刻意**不清零** —— 用同一份 AGENT_AUTO_RETRY_MAX 额度，
                     // 自动接两次还写不完就停下等人，不会无限续下去烧钱。
-                    scheduleTruncationResume(threadId)
+                    scheduleTruncationResume(threadId, runningTurnForTimer)
                 }
 
                 // v251：完整（COMPLETE / REPLACE_COMPLETE）→ 成功收尾
@@ -1914,7 +2090,7 @@ class AgentThreadManager(
                 )
             }
             emitEvent(threadId, "FAILED", "[${kind.name}] $message")
-            scheduleAutoResume(threadId, kind)
+            scheduleAutoResume(threadId, kind, runningTurnForTimer)
         } finally {
             // v242：过期的一代绝不能清「当前一代」的句柄。
             //
@@ -1926,7 +2102,7 @@ class AgentThreadManager(
                 jobs.remove(threadId)
                 stopRequested.remove(threadId)
                 // v236：本次运行的退避句柄不再有效（新的失败会重新登记一个）
-                autoRetryJobs.remove(threadId)
+                autoRetryJobs[threadId]?.takeIf { it.isCompleted }?.let { autoRetryJobs.remove(threadId,it) }
                 // v245：这一段运行已经结束，清掉活动记录（自动续跑会重新打点）
                 clearActivity(threadId)
                 clearStage(threadId)

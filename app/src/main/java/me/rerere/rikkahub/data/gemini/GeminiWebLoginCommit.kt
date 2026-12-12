@@ -43,5 +43,8 @@ internal fun rebaseGeminiWebLoginDraft(
         cookie = if (draft.cookie != previous.cookie) draft.cookie else latest.cookie,
         buildLabel = if (draft.buildLabel != previous.buildLabel) draft.buildLabel else latest.buildLabel,
         userAgent = if (draft.userAgent != previous.userAgent) draft.userAgent else latest.userAgent,
+        useNewWebRequest = if (draft.useNewWebRequest != previous.useNewWebRequest) {
+            draft.useNewWebRequest
+        } else latest.useNewWebRequest,
     )
 }

@@ -141,6 +141,8 @@ data class WorkspaceScanReport(
     /** 给模型看的一句话；扫完了就返回 null（不必啰嗦）。 */
     fun hintOrNull(): String? = when {
         !stoppedEarly -> null
+        stopReason == "size-limit" -> "部分远程文件超过当前单文件读取上限，没有搜索其正文；结果可能不完整。"
+        stopReason == "result-limit" -> "已达到返回结果上限，可能还有更多匹配。可以缩小目录范围继续搜索。"
         stopReason == "time-budget" ->
             "搜索超时，只扫了 $visitedEntries 个条目就停了，结果**可能不完整**。请用 path 参数把范围限定到具体目录再搜。"
         else ->

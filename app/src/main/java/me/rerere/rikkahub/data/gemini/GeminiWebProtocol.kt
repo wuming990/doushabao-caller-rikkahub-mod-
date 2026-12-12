@@ -64,6 +64,16 @@ internal fun geminiWebRows(envelope: JsonArray): List<JsonArray> =
 // v1047：仅使用下面由程序构造的固定提示和数字，不传服务端原文。
 internal class GeminiCatalogResponseProblem(message: String) : IOException(message)
 
+// v1060：这些是网页已经返回的结果，不是连接断开。仍属 IOException，保持原重试策略。
+// 只传本地整理的提示和数字；不直接显示任意 I/O 异常中的网址、原始网页或模型输入。
+private class GeminiWebProtocolProblem(message: String, val retryMessage: String = message) : IOException(message)
+
+internal fun geminiWebRetryMessage(error: IOException): String? = when (error) {
+    is GeminiCatalogResponseProblem -> error.message
+    is GeminiWebProtocolProblem -> error.retryMessage
+    else -> null
+}
+
 /** v1020：只解析 otAQ7b 自身的返回值；目录为空/失效如实报错，不伪造三个旧模型。 */
 internal fun parseGeminiWebCatalog(rows: List<JsonArray>, json: Json): List<GeminiWebModel> {
     for (row in rows) {
@@ -164,9 +174,15 @@ internal fun resolveGeminiWebModel(models: List<GeminiWebModel>, requested: Stri
     }
     if (matches.size == 1) return matches.single()
     if (matches.size > 1) {
-        throw IOException("Gemini 网页版有多个同名模型「$requested」，请重新拉取并选择对应模型 ID，不能自动猜选。")
+        throw GeminiWebProtocolProblem(
+            message = "Gemini 网页版有多个同名模型「$requested」，请重新拉取并选择对应模型 ID，不能自动猜选。",
+            retryMessage = "Gemini 网页版有多个同名模型，请重新拉取并选择对应的型号。",
+        )
     }
-    throw IOException("Gemini 网页版当前账号目录中找不到「$requested」。旧型号名称或标识可能已变化，请到供应商的模型页重新拉取并选择；没有偷偷切换其他模型。")
+    throw GeminiWebProtocolProblem(
+        message = "Gemini 网页版当前账号目录中找不到「$requested」。旧型号名称或标识可能已变化，请到供应商的模型页重新拉取并选择；没有偷偷切换其他模型。",
+        retryMessage = "Gemini 网页版当前账号中找不到所选模型，请重新拉取并选择。",
+    )
 }
 
 /**
@@ -189,36 +205,36 @@ private class GeminiWebFrameParser(private val json: Json) {
             val char = chars[i]
             if (brackets.isEmpty()) {
                 if (prefixPosition != 0) {
-                    if (char != prefix[prefixPosition]) throw IOException("Gemini 网页版响应前缀不完整。")
+                    if (char != prefix[prefixPosition]) throw GeminiWebProtocolProblem("Gemini 网页版响应前缀不完整。")
                     prefixPosition++
                     if (prefixPosition == prefix.length) prefixPosition = 0
                     continue
                 }
                 when {
                     char in '0'..'9' -> {
-                        if (declaredLength != null) throw IOException("Gemini 网页版长度行后缺少数据帧。")
+                        if (declaredLength != null) throw GeminiWebProtocolProblem("Gemini 网页版长度行后缺少数据帧。")
                         lengthDigits.append(char)
                         continue
                     }
                     char.isWhitespace() -> {
                         if (lengthDigits.isNotEmpty()) {
                             declaredLength = lengthDigits.toString().toLongOrNull()
-                                ?: throw IOException("Gemini 网页版数据帧长度无效。")
+                                ?: throw GeminiWebProtocolProblem("Gemini 网页版数据帧长度无效。")
                             lengthDigits.setLength(0)
                             if (declaredLength == 0L) declaredLength = null
                         }
                         continue
                     }
                     char == ')' -> {
-                        if (declaredLength != null || lengthDigits.isNotEmpty()) throw IOException("Gemini 网页版长度行后缺少数据帧。")
+                        if (declaredLength != null || lengthDigits.isNotEmpty()) throw GeminiWebProtocolProblem("Gemini 网页版长度行后缺少数据帧。")
                         prefixPosition = 1
                         continue
                     }
                     char == '[' -> {
-                        if (lengthDigits.isNotEmpty()) throw IOException("Gemini 网页版长度行没有正确结束。")
+                        if (lengthDigits.isNotEmpty()) throw GeminiWebProtocolProblem("Gemini 网页版长度行没有正确结束。")
                         brackets.addLast(char); buffer.append(char); continue
                     }
-                    else -> throw IOException("Gemini 网页版返回了无法识别的数据帧。")
+                    else -> throw GeminiWebProtocolProblem("Gemini 网页版返回了无法识别的数据帧。")
                 }
             }
             buffer.append(char)
@@ -233,16 +249,16 @@ private class GeminiWebFrameParser(private val json: Json) {
                 '[', '{' -> brackets.addLast(char)
                 ']', '}' -> {
                     val expected = if (char == ']') '[' else '{'
-                    if (brackets.removeLastOrNull() != expected) throw IOException("Gemini 网页版数据帧括号不匹配。")
+                    if (brackets.removeLastOrNull() != expected) throw GeminiWebProtocolProblem("Gemini 网页版数据帧括号不匹配。")
                     if (brackets.isEmpty()) {
                         declaredLength?.let { expected ->
                             if (expected - buffer.length.toLong() !in 0L..2L) {
-                                throw IOException("Gemini 网页版数据帧长度不符，回复未完整接收。")
+                                throw GeminiWebProtocolProblem("Gemini 网页版数据帧长度不符，回复未完整接收。")
                             }
                         }
                         declaredLength = null
                         val frame = json.parseToJsonElement(buffer.toString()) as? JsonArray
-                            ?: throw IOException("Gemini 网页版数据帧不是数组。")
+                            ?: throw GeminiWebProtocolProblem("Gemini 网页版数据帧不是数组。")
                         buffer.setLength(0)
                         // v1020：完整一帧立即交付，后面坏帧不能吞掉前面已经收到的正文。
                         onFrame(frame)
@@ -254,7 +270,7 @@ private class GeminiWebFrameParser(private val json: Json) {
 
     fun finish() {
         if (brackets.isNotEmpty() || buffer.isNotEmpty() || prefixPosition != 0 || lengthDigits.isNotEmpty() || declaredLength != null) {
-            throw IOException("Gemini 网页版响应在数据帧中途断开，回复未完成。")
+            throw GeminiWebProtocolProblem("Gemini 网页版响应在数据帧中途断开，回复未完成。")
         }
     }
 }
@@ -340,7 +356,7 @@ internal class GeminiWebStreamDecoder(private val json: Json) {
     }
 
     fun finish(modelId: String): StreamChunk.Finish {
-        if (lastText.isNullOrEmpty()) throw IOException("Gemini 网页版没有返回可见正文。")
+        if (lastText.isNullOrEmpty()) throw GeminiWebProtocolProblem("Gemini 网页版没有返回可见正文。")
         return StreamChunk.Finish(
             finishReason = if (completed) "stop" else null,
             model = modelId,
@@ -354,8 +370,9 @@ internal class GeminiWebStreamDecoder(private val json: Json) {
             1050 -> "模型与当前网页会话不一致"
             1052 -> "模型选择参数已失效或该模型当前不可用"
             1060 -> "Google 暂时限制了当前网络"
+            1211 -> "Google 未能生成本次回复，请稍后再试"
             else -> "Google 返回异常"
         }
-        throw IOException("Gemini 网页版错误码 $code：$detail")
+        throw GeminiWebProtocolProblem("Gemini 网页版错误码 $code：$detail")
     }
 }

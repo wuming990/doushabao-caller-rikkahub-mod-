@@ -104,6 +104,7 @@ fun ConversationTokenStatsDialog(
     // 默认值就是原来那两条文案，所以主对话的调用点一个字都不用改。
     title: String = stringResource(R.string.chat_conversation_token_detail_title),
     note: String = stringResource(R.string.chat_conversation_token_note),
+    cacheRateOverride: String? = null,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -131,13 +132,16 @@ fun ConversationTokenStatsDialog(
                         value = formatTokenTotal(stats.cachedTokens),
                     )
                     // v299：命中率 = 缓存输入 / 总输入。输入为 0 时不显示（不编 0% 骗人）
-                    if (stats.promptTokens > 0) {
+                    if (stats.promptTokens > 0 && cacheRateOverride == null) {
                         StatsRow(
                             label = stringResource(R.string.chat_conversation_token_cache_hit_rate),
                             value = formatCacheHitRate(stats.cachedTokens, stats.promptTokens),
                         )
                     }
                 }
+                if (cacheRateOverride != null) StatsRow(
+                    label = stringResource(R.string.chat_conversation_token_cache_hit_rate), value = cacheRateOverride,
+                )
                 StatsRow(
                     label = stringResource(R.string.chat_conversation_token_total),
                     value = formatTokenTotal(stats.promptTokens + stats.completionTokens),

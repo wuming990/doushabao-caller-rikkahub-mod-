@@ -369,6 +369,76 @@ class V1020GeminiWebProviderTest {
     }
 
     @Test
+    fun `v1060 Google 1211 is a generation failure and the web provider does not replay the post`() = runBlocking {
+        val f = fixture(streamRows = listOf(streamRow(streamPayload(emptyList()), errorCode = 1211)))
+        val failure = collectFailure(f)
+        assertTrue(failure is IOException)
+        assertEquals(1, f.requests.count { it.url.encodedPath == STREAM_PATH })
+        val text = failure?.message.orEmpty()
+        assertTrue(text, text.contains("1211") && text.contains("未能生成"))
+        assertFalse(text, listOf("断开", "登录失效", "额度", "fake-at", "fake-account").any { it in text })
+    }
+
+    @Test
+    fun `v1060 non streaming Google 1211 keeps the same error and fails only one request`() = runBlocking {
+        val f = fixture(streamRows = listOf(streamRow(streamPayload(emptyList()), errorCode = 1211)))
+        val failure = captureFailure {
+            f.provider.generateText(setting(), listOf(userMessage("hello")), params(model()))
+        }
+        assertEquals(1, f.requests.count { it.url.encodedPath == STREAM_PATH })
+        val text = failure?.message.orEmpty()
+        assertTrue(text, failure is IOException && text.contains("1211") && text.contains("未能生成"))
+    }
+
+    @Test
+    fun `v1060 connection refusal stays a connection error and does not reach generation`() = runBlocking {
+        val f = fixture(appFailure = java.net.ConnectException("refused"))
+        val failure = collectFailure(f)
+        assertTrue(failure is java.net.ConnectException)
+        assertEquals(listOf(APP_PATH), f.requests.map { it.url.encodedPath })
+    }
+
+    @Test
+    fun `v1060 after partial text 1211 preserves the received answer before the failure`() = runBlocking {
+        val f = fixture(streamRows = listOf(
+            streamRow(streamPayload(listOf(candidate("fixture", "already received", 1)))),
+            streamRow(streamPayload(emptyList()), errorCode = 1211),
+        ))
+        val chunks = mutableListOf<StreamChunk>()
+        val failure = collectFailure(f, chunks = chunks, slowCollectorMillis = 15)
+        assertEquals("already received", renderedText(chunks))
+        assertFalse(chunks.any { it is StreamChunk.Finish })
+        assertTrue(failure is IOException && failure.message.orEmpty().contains("1211"))
+        assertEquals(1, f.requests.count { it.url.encodedPath == STREAM_PATH })
+    }
+
+    @Test
+    fun `v1060 retry labels include actual Google codes but not transport exceptions`() = runBlocking {
+        for (code in listOf(1211, 1037, 1050, 1052, 1060, 1789)) {
+            val f = fixture(streamRows = listOf(streamRow(streamPayload(emptyList()), errorCode = code)))
+            val failure = collectFailure(f) as IOException
+            val detail = geminiWebRetryMessage(failure).orEmpty()
+            assertTrue(detail, detail.contains(code.toString()))
+            assertFalse(detail, detail.contains("网络连接已断开"))
+        }
+        assertNull(geminiWebRetryMessage(java.net.ConnectException("refused")))
+        assertNull(geminiWebRetryMessage(java.net.SocketTimeoutException("timeout")))
+        assertNull(geminiWebRetryMessage(IOException("Gemini 网页版错误码 1211：fixture-private-data")))
+    }
+
+    @Test
+    fun `v1060 retry labels separate missing models missing text and catalog failures without echoing IDs`() = runBlocking {
+        val missing = collectFailure(fixture(), model("fixture-private-id")) as IOException
+        val message = geminiWebRetryMessage(missing).orEmpty()
+        assertTrue(message, message.contains("找不到"))
+        assertFalse(message, message.contains("fixture-private-id"))
+        val empty = collectFailure(fixture(streamRows = emptyList())) as IOException
+        assertTrue(geminiWebRetryMessage(empty).orEmpty().contains("正文"))
+        val rejected = collectFailure(fixture(accountStatus = 1016)) as IOException
+        assertTrue(geminiWebRetryMessage(rejected).orEmpty().contains("1016"))
+    }
+
+    @Test
     fun `正文后错误码1037真实上抛且不以stop结束`() = runBlocking {
         val fixture = fixture(
             streamRows = listOf(
@@ -987,6 +1057,100 @@ class V1020GeminiWebProviderTest {
             afterMismatch != null && afterMismatch.isEmpty(),
         )
         tempDir.deleteRecursively()
+    }
+
+    // v1060：按旧备份/新版设置解码，测试真实生成请求，不依赖用户账号或 Google 网络。
+    private val trialJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    private fun trialSetting(enabled: Boolean? = true): ProviderSetting.GeminiWeb {
+        val flag = enabled?.let { ",\"useNewWebRequest\":$it" }.orEmpty()
+        return trialJson.decodeFromString(
+            ProviderSetting.GeminiWeb.serializer(),
+            """{"cookie":"__Secure-1PSID=fake-web-trial"$flag}""",
+        )
+    }
+
+    @Test
+    fun `v1060 old and off stay original and turning trial off restores the original request`() = runBlocking {
+        val f = fixture(models = listOf(modelItem("account-id", "MODEL", "4n", 3)))
+        for (enabled in listOf(null, false, true, false)) {
+            collect(f, model("account-id"), trialSetting(enabled))
+        }
+        val posts = f.requests.filter { it.url.encodedPath == STREAM_PATH }
+        assertEquals(4, posts.size)
+        val bodies = posts.map { requestInner(it) }
+        assertEquals(listOf(JsonNull, JsonNull, number(40), JsonNull), bodies.map { it[49] })
+        for (body in bodies) {
+            assertEquals(81, body.size)
+            // 4、59 是每次请求的随机编号，除此之外仅允许 49 不同。
+            for (i in body.indices) if (i != 4 && i != 49 && i != 59) assertEquals("slot $i", bodies.first()[i], body[i])
+        }
+        val lists = f.requests.filter { it.url.encodedPath == BATCH_PATH }
+        assertEquals(4, lists.size)
+        assertEquals(1, lists.map { formValues(it).getValue("f.req") }.distinct().size)
+    }
+
+    @Test
+    fun `v1060 use the final catalog number not display name and preserve actual thinking tiers`() = runBlocking {
+        for ((n, tier, wire) in listOf(
+            Triple(3, ReasoningLevel.AUTO, 1), Triple(3, ReasoningLevel.HIGH, 2),
+            Triple(8, ReasoningLevel.MEDIUM, 4), Triple(8, ReasoningLevel.MAX, 2),
+        )) {
+            val f = fixture(models = listOf(modelItem("actual-$n", "MODEL", "custom name", n, number9 = 1)))
+            collect(f, model("actual-$n", "local name"), trialSetting(), tier)
+            val post = f.requests.single { it.url.encodedPath == STREAM_PATH }
+            val body = requestInner(post)
+            val header = requestModelHeader(post)
+            assertEquals(number(40), body[49])
+            assertFalse(body[49].jsonPrimitive.isString)
+            assertEquals(text("actual-$n"), header[4])
+            assertEquals(number(n), body[79]); assertEquals(body[79], header[header.size - 3])
+            assertEquals(number(wire), body[80]); assertEquals(body[80], header[header.size - 2])
+        }
+    }
+
+    @Test
+    fun `v1060 unrelated models keep original format even if named Neon and fallback slot matches`() = runBlocking {
+        for (n in listOf(1, 6, 77)) {
+            val f = fixture(models = listOf(modelItem("not-target", "MODEL", "4 Neon", n, number9 = 3)))
+            collect(f, model("not-target", "4n"), trialSetting(), ReasoningLevel.HIGH)
+            val body = requestInner(f.requests.single { it.url.encodedPath == STREAM_PATH })
+            assertEquals(JsonNull, body[49]); assertEquals(number(n), body[79]); assertEquals(number(2), body[80])
+        }
+    }
+
+    @Test
+    fun `v1060 catalog fallback number and nonstream followup use one trial post without changing history`() = runBlocking {
+        val f = fixture(models = listOf(modelItem("account-id", "MODEL", "4n", null, number9 = 3)))
+        val messages = listOf(userMessage("first"), UIMessage(role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text("prior reply"))), userMessage("second"))
+        f.provider.generateText(trialSetting(), messages, params(model("account-id")))
+        val body = requestInner(f.requests.single { it.url.encodedPath == STREAM_PATH })
+        assertEquals(number(40), body[49]); assertEquals(number(3), body[79])
+        val prompt = body[0].jsonArray[0].jsonPrimitive.content
+        assertTrue(listOf("first", "prior reply", "second").all { it in prompt })
+    }
+
+    @Test
+    fun `v1060 trial keeps original uploaded image reference without a second upload`() = runBlocking {
+        val f = fixture(models = listOf(modelItem("account-id", "MODEL", "4n", 3)), uploadHttpCode = 200)
+        val message = userMessage("image").copy(parts = listOf(UIMessagePart.Text("image"), pngPart))
+        f.provider.streamText(trialSetting(), listOf(message), params(model("account-id"))).toList()
+        val upload = f.requests.single { it.url.host != HOST }
+        assertNull(upload.header("Cookie")); assertNull(upload.header("Authorization"))
+        val body = requestInner(f.requests.single { it.url.encodedPath == STREAM_PATH })
+        assertEquals(number(40), body[49])
+        assertEquals("/contrib_service/ttl_1d/fixture-1", body[0].jsonArray[3].jsonArray.single().jsonArray[0].jsonArray.single().jsonPrimitive.content)
+    }
+
+    @Test
+    fun `v1060 trial still delivers 1211 and does not silently submit again or switch model`() = runBlocking {
+        val f = fixture(models = listOf(modelItem("account-id", "MODEL", "4n", 3)),
+            streamRows = listOf(streamRow(streamPayload(emptyList()), errorCode = 1211)))
+        val failure = captureFailure { collect(f, model("account-id"), trialSetting()) }
+        assertTrue(failure is IOException && geminiWebRetryMessage(failure).orEmpty().contains("1211"))
+        val post = f.requests.single { it.url.encodedPath == STREAM_PATH }
+        assertEquals(text("account-id"), requestModelHeader(post)[4]); assertEquals(number(40), requestInner(post)[49])
     }
 
     private fun renderedText(chunks: List<StreamChunk>): String {

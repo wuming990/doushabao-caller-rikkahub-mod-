@@ -1,21 +1,32 @@
 package me.rerere.rikkahub.agent.repo
 
+import androidx.room.withTransaction
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import me.rerere.rikkahub.agent.db.AgentObservedRow
 import me.rerere.rikkahub.agent.db.AgentDatabase
-import me.rerere.rikkahub.agent.db.AgentMessageEntity
 import me.rerere.rikkahub.agent.db.AgentEventEntity
+import me.rerere.rikkahub.agent.db.AgentMessageEntity
 import me.rerere.rikkahub.agent.db.AgentThreadEntity
+import me.rerere.rikkahub.agent.model.AGENT_EVENT_TYPE_FOLLOW_UP_TURN
 import me.rerere.rikkahub.agent.model.AGENT_EVENT_TYPE_RESUME_CHECKPOINT
 import me.rerere.rikkahub.agent.model.AGENT_EVENT_TYPE_TOKEN_USAGE
-import kotlinx.coroutines.flow.combine
-import me.rerere.rikkahub.agent.model.AgentMessage
 import me.rerere.rikkahub.agent.model.AgentEvent
+import me.rerere.rikkahub.agent.model.AgentFollowUpTurn
+import me.rerere.rikkahub.agent.model.AgentMessage
 import me.rerere.rikkahub.agent.model.AgentRole
 import me.rerere.rikkahub.agent.model.AgentThread
 import me.rerere.rikkahub.agent.model.AgentThreadStatus
+import me.rerere.rikkahub.agent.model.followUpTurnEventId
 import java.time.Instant
 
 /**
@@ -49,6 +60,21 @@ interface AgentThreadRepository {
      * 没有检查点（旧线程 / 从未运行过）返回 null。
      */
     suspend fun resumeCheckpoint(threadId: String): String?
+
+    suspend fun codexBinding(threadId: String): String?
+    suspend fun followUpTurnCount(threadId: String): Int
+    suspend fun followUpMcpPaused(threadId: String, eventId: String): Boolean
+    suspend fun collectThread(thread: AgentThread)
+    fun followUpTurnsFlow(threadId: String): Flow<List<AgentFollowUpTurn>>
+
+    /** 同事务存档上一轮并更新线程；previous 是调用方读到的旧快照。 */
+    suspend fun stageFollowUp(previous: AgentThread, next: AgentThread, turn: AgentFollowUpTurn): Boolean
+
+    /** 仍是此次暂存的行和标记才撤回，不删除其他历史。 */
+    suspend fun rollbackFollowUp(previous: AgentThread, next: AgentThread, turn: AgentFollowUpTurn)
+
+    /** 只读该轮确切 id 的检查点，不回退到此前的检查点。 */
+    suspend fun followUpCheckpoint(threadId: String, checkpointId: String): String?
 }
 
 /** 生产实现：独立 AgentDatabase（Room） */
@@ -58,17 +84,19 @@ class RoomAgentThreadRepository(
 
     private val dao = database.agentThreadDao()
 
-    override suspend fun insertThread(thread: AgentThread) =
+    override suspend fun insertThread(thread: AgentThread): Unit = database.withTransaction {
         dao.insertThread(thread.toEntity())
+        if (thread.fileOrigin != null) saveCursor(thread)
+    }
 
     override suspend fun updateThread(thread: AgentThread) =
         dao.updateThread(thread.toEntity())
 
     override suspend fun thread(threadId: String): AgentThread? =
-        dao.thread(threadId)?.toModel()
+        dao.observedThread(threadId)?.model()
 
     override fun threadsFlow(conversationId: String): Flow<List<AgentThread>> =
-        dao.threadsFlow(conversationId).map { list -> list.map { it.toModel() } }
+        dao.threadsFlow(conversationId).map { dao.observedThreads(conversationId).map { row -> row.model() } }.distinctUntilChanged()
 
     override suspend fun activeCount(): Int = dao.activeCount()
 
@@ -111,15 +139,7 @@ class RoomAgentThreadRepository(
         dao.markInterruptedOnBoot(Instant.now().toEpochMilli())
 
     override suspend fun insertEvent(event: AgentEvent) =
-        dao.insertEvent(
-            AgentEventEntity(
-                id = event.id,
-                threadId = event.threadId,
-                type = event.type,
-                detail = event.detail,
-                createdAt = event.createdAt.toEpochMilli(),
-            )
-        )
+        dao.insertEvent(event.toEntity())
 
     override fun eventsFlow(threadId: String): Flow<List<AgentEvent>> =
         dao.eventsFlow(threadId).map { list ->
@@ -136,6 +156,56 @@ class RoomAgentThreadRepository(
 
     override suspend fun resumeCheckpoint(threadId: String): String? =
         dao.resumeCheckpoint(threadId)
+
+    private suspend fun saveCursor(thread: AgentThread) {
+        dao.insertEvent(AgentEvent(id = "v1055:cursor:${thread.id}", threadId = thread.id, type = "LOCAL_THREAD_CURSOR",
+            detail = "${thread.observedTurn}:${thread.collectedFrom?.name.orEmpty()}:${thread.fileOrigin.orEmpty()}").toEntity())
+    }
+
+    override suspend fun collectThread(thread: AgentThread): Unit = database.withTransaction {
+        val collected = thread.copy(status = AgentThreadStatus.CLOSED, collectedFrom = thread.status)
+        dao.updateThread(collected.toEntity()); saveCursor(collected)
+    }
+
+    override suspend fun codexBinding(threadId: String) = dao.codexBinding(threadId, "v1058:account:$threadId")
+
+    override suspend fun followUpMcpPaused(threadId: String,eventId: String) = dao.followUpMcpPaused(threadId,eventId)
+
+    override suspend fun followUpTurnCount(threadId: String): Int = dao.followUpTurnCount(threadId)
+
+    override fun followUpTurnsFlow(threadId: String): Flow<List<AgentFollowUpTurn>> =
+        dao.followUpTurnDetailsFlow(threadId).distinctUntilChanged().map(::decodeFollowUpTurns)
+
+    override suspend fun stageFollowUp(
+        previous: AgentThread,
+        next: AgentThread,
+        turn: AgentFollowUpTurn,
+    ): Boolean = database.withTransaction {
+        if (previous.id != next.id || turn.number <= 0) return@withTransaction false
+        // 按落库精度比较，同时保留旧行的可空白名单等字段的模型语义。
+        if (dao.thread(previous.id)?.toModel() != previous.toEntity().toModel()) return@withTransaction false
+        if (dao.followUpTurnCount(previous.id) != turn.number - 1) return@withTransaction false
+        if (dao.insertFollowUpTurn(turn.toEvent(previous.id).toEntity()) == -1L) return@withTransaction false
+        dao.updateThread(next.toEntity()); saveCursor(next.copy(observedTurn = turn.number, collectedFrom = null))
+        true
+    }
+
+    override suspend fun rollbackFollowUp(
+        previous: AgentThread,
+        next: AgentThread,
+        turn: AgentFollowUpTurn,
+    ): Unit = database.withTransaction {
+        // 比较实际写入的毫秒级实体，而不是可能带纳秒的 next 模型。
+        if (previous.id != next.id || dao.thread(next.id) != next.toEntity()) return@withTransaction
+        // 即使后续一轮的线程内容碰巧一样，也不能撤掉历史轮次。
+        if (dao.followUpTurnCount(next.id) != turn.number) return@withTransaction
+        val eventId = followUpTurnEventId(next.id, turn.number)
+        if (dao.deleteFollowUpTurn(next.id, eventId, followUpTurnJson.encodeToString(turn)) != 1) return@withTransaction
+        dao.updateThread(previous.toEntity()); saveCursor(previous)
+    }
+
+    override suspend fun followUpCheckpoint(threadId: String, checkpointId: String): String? =
+        dao.followUpCheckpoint(threadId, checkpointId)
 
     override fun tokenUsageEventsFlow(conversationId: String): Flow<List<AgentEvent>> =
         dao.tokenUsageEventsFlow(conversationId).map { list ->
@@ -154,26 +224,36 @@ class RoomAgentThreadRepository(
 /** 内存实现：单元测试与无数据库演示用 */
 class InMemoryAgentThreadRepository : AgentThreadRepository {
 
-    private val threads = MutableStateFlow<List<AgentThread>>(emptyList())
-    private val messages = MutableStateFlow<List<AgentMessage>>(emptyList())
-    private val events = MutableStateFlow<List<AgentEvent>>(emptyList())
+    private data class ThreadEvents(
+        val threads: List<AgentThread> = emptyList(),
+        val events: List<AgentEvent> = emptyList(),
+    )
 
-    override suspend fun insertThread(thread: AgentThread) {
-        threads.update { it + thread }
+    // 同一快照发布线程和轮次标记；所有线程/事件写入共用这把事务锁。
+    private val transactionMutex = Mutex()
+    private val state = MutableStateFlow(ThreadEvents())
+    private val threads = state.map { it.threads }.distinctUntilChanged()
+    private val events = state.map { it.events }.distinctUntilChanged()
+    private val messages = MutableStateFlow<List<AgentMessage>>(emptyList())
+
+    override suspend fun insertThread(thread: AgentThread) = transactionMutex.withLock {
+        val current = state.value
+        state.value = current.copy(threads = current.threads + thread)
     }
 
-    override suspend fun updateThread(thread: AgentThread) {
-        threads.update { list -> list.map { if (it.id == thread.id) thread else it } }
+    override suspend fun updateThread(thread: AgentThread) = transactionMutex.withLock {
+        val current = state.value
+        state.value = current.copy(threads = current.threads.map { if (it.id == thread.id) thread else it })
     }
 
     override suspend fun thread(threadId: String): AgentThread? =
-        threads.value.firstOrNull { it.id == threadId }
+        state.value.threads.firstOrNull { it.id == threadId }
 
     override fun threadsFlow(conversationId: String): Flow<List<AgentThread>> =
         threads.map { list -> list.filter { it.conversationId == conversationId } }
 
     override suspend fun activeCount(): Int =
-        threads.value.count { !it.status.isTerminal }
+        state.value.threads.count { !it.status.isTerminal }
 
     override suspend fun insertMessage(message: AgentMessage) {
         // v222：与生产实现（REPLACE 冲突策略）保持一致的 upsert 语义。
@@ -194,12 +274,13 @@ class InMemoryAgentThreadRepository : AgentThreadRepository {
         // 内存实现不跨进程，无需处理
     }
 
-    override suspend fun insertEvent(event: AgentEvent) {
+    override suspend fun insertEvent(event: AgentEvent) = transactionMutex.withLock {
         // v222：同 insertMessage，按 id upsert，与生产实现语义一致
-        events.update { list ->
-            val index = list.indexOfFirst { it.id == event.id }
-            if (index >= 0) list.toMutableList().also { it[index] = event } else list + event
-        }
+        val current = state.value
+        val list = current.events
+        val index = list.indexOfFirst { it.id == event.id }
+        val updated = if (index >= 0) list.toMutableList().also { it[index] = event } else list + event
+        state.value = current.copy(events = updated)
     }
 
     override fun eventsFlow(threadId: String): Flow<List<AgentEvent>> =
@@ -209,7 +290,8 @@ class InMemoryAgentThreadRepository : AgentThreadRepository {
             list.filter {
                 it.threadId == threadId &&
                     it.type != AGENT_EVENT_TYPE_RESUME_CHECKPOINT &&
-                    it.type != AGENT_EVENT_TYPE_TOKEN_USAGE
+                    it.type != AGENT_EVENT_TYPE_TOKEN_USAGE &&
+                    it.type != AGENT_EVENT_TYPE_FOLLOW_UP_TURN && it.type != "CODEX_AGENT_BINDING"
             }
         }
 
@@ -225,11 +307,98 @@ class InMemoryAgentThreadRepository : AgentThreadRepository {
         }
 
     override suspend fun resumeCheckpoint(threadId: String): String? =
-        events.value
+        state.value.events
             .filter { it.threadId == threadId && it.type == AGENT_EVENT_TYPE_RESUME_CHECKPOINT }
             .maxByOrNull { it.createdAt }
             ?.detail
+
+    override suspend fun collectThread(thread: AgentThread) = updateThread(thread.copy(status = AgentThreadStatus.CLOSED, collectedFrom = thread.status))
+
+    override suspend fun codexBinding(threadId: String) = state.value.events.firstOrNull {
+        it.threadId == threadId && it.id == "v1058:account:$threadId" && it.type == "CODEX_AGENT_BINDING"
+    }?.detail
+
+    override suspend fun followUpMcpPaused(threadId: String,eventId: String) = state.value.events.any {
+        it.id == eventId && it.threadId == threadId && it.type == "FOLLOW_UP_MCP_PAUSED"
+    }
+
+    override suspend fun followUpTurnCount(threadId: String): Int = state.value.events.count { it.isFollowUpTurnOf(threadId) }
+
+    override fun followUpTurnsFlow(threadId: String): Flow<List<AgentFollowUpTurn>> =
+        events.map { list -> list.filter { it.isFollowUpTurnOf(threadId) }.map { it.detail } }
+            .distinctUntilChanged()
+            .map(::decodeFollowUpTurns)
+
+    override suspend fun stageFollowUp(
+        previous: AgentThread,
+        next: AgentThread,
+        turn: AgentFollowUpTurn,
+    ): Boolean = transactionMutex.withLock {
+        val threadId = previous.id
+        if (threadId != next.id || turn.number <= 0) return@withLock false
+        val current = state.value
+        if (current.threads.singleOrNull { it.id == threadId } != previous) return@withLock false
+        if (current.events.count { it.isFollowUpTurnOf(threadId) } != turn.number - 1) return@withLock false
+        val event = turn.toEvent(threadId)
+        if (current.events.any { it.id == event.id }) return@withLock false
+        state.value = ThreadEvents(
+            threads = current.threads.map { if (it.id == threadId) next else it },
+            events = current.events + event,
+        )
+        true
+    }
+
+    override suspend fun rollbackFollowUp(
+        previous: AgentThread,
+        next: AgentThread,
+        turn: AgentFollowUpTurn,
+    ) = transactionMutex.withLock {
+        val threadId = next.id
+        if (previous.id != threadId) return@withLock
+        val current = state.value
+        if (current.threads.singleOrNull { it.id == threadId } != next) return@withLock
+        if (current.events.count { it.isFollowUpTurnOf(threadId) } != turn.number) return@withLock
+        val eventId = followUpTurnEventId(threadId, turn.number)
+        val detail = followUpTurnJson.encodeToString(turn)
+        val remaining = current.events.filterNot {
+            it.isFollowUpTurnOf(threadId) && it.id == eventId && it.detail == detail
+        }
+        if (remaining.size == current.events.size) return@withLock
+        state.value = ThreadEvents(
+            threads = current.threads.map { if (it.id == threadId) previous else it },
+            events = remaining,
+        )
+    }
+
+    override suspend fun followUpCheckpoint(threadId: String, checkpointId: String): String? =
+        state.value.events.firstOrNull {
+            it.threadId == threadId && it.type == AGENT_EVENT_TYPE_RESUME_CHECKPOINT && it.id == checkpointId
+        }?.detail
 }
+
+private val followUpTurnJson = Json { ignoreUnknownKeys = true }
+
+private fun AgentFollowUpTurn.toEvent(threadId: String) = AgentEvent(
+    id = followUpTurnEventId(threadId, number),
+    threadId = threadId,
+    type = AGENT_EVENT_TYPE_FOLLOW_UP_TURN,
+    detail = followUpTurnJson.encodeToString(this),
+)
+
+private fun AgentEvent.isFollowUpTurnOf(threadId: String): Boolean =
+    this.threadId == threadId && type == AGENT_EVENT_TYPE_FOLLOW_UP_TURN
+
+private fun decodeFollowUpTurns(details: List<String>): List<AgentFollowUpTurn> =
+    details.mapNotNull { runCatching { followUpTurnJson.decodeFromString<AgentFollowUpTurn>(it) }.getOrNull() }
+        .sortedBy { it.number }
+
+private fun AgentEvent.toEntity() = AgentEventEntity(
+    id = id,
+    threadId = threadId,
+    type = type,
+    detail = detail,
+    createdAt = createdAt.toEpochMilli(),
+)
 
 private fun AgentThread.toEntity() = AgentThreadEntity(
     id = id,
@@ -252,6 +421,14 @@ private fun AgentThread.toEntity() = AgentThreadEntity(
     startedAt = startedAt?.toEpochMilli(),
     finishedAt = finishedAt?.toEpochMilli(),
 )
+
+private fun AgentObservedRow.model(): AgentThread {
+    val parts = cursor.orEmpty().split(':', limit = 3)
+    val turn = parts.firstOrNull()?.toIntOrNull() ?: 0
+    val from = parts.getOrNull(1)?.let { name -> AgentThreadStatus.entries.firstOrNull { it.name == name } }
+    return entry.toModel().copy(observedTurn = turn, collectedFrom = from.takeIf { entry.status == "CLOSED" },
+        fileOrigin = parts.getOrNull(2)?.takeIf { it.isNotBlank() })
+}
 
 private fun AgentThreadEntity.toModel() = AgentThread(
     id = id,

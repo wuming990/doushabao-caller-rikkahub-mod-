@@ -349,7 +349,7 @@ class AgentTimeoutAndModelSwitchTest {
             // （内部先停当前那次生成、等它真停住、再换人从断点接着写）。
             // 原来接的是 resumeWithModel，只能等线程自己停下来才用得上。
             "按钮必须真的接到 switchModelAndResume 上",
-            page.contains("manager.switchModelAndResume(threadId, model.id.toString())"),
+            page.contains("manager.switchModelAndResume(threadId, model.id.toString(), expectedTurn = expected)"),
         )
         assertTrue(
             "终态时必须只在可续跑的情况下才亮出来",

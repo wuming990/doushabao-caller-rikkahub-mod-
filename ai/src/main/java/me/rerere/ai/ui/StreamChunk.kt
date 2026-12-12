@@ -192,5 +192,9 @@ sealed class StreamChunk {
          * 才不会把 Google 的正常收尾误判成截断。
          */
         val terminatedWithoutSentinel: Boolean = false,
-    ) : StreamChunk()
+    ) : StreamChunk() {
+        // Runtime evidence for the isolated agent consumer only. Not a message/history field.
+        @kotlinx.serialization.Transient var agentInteractionIssue: String? = null
+            internal set
+    }
 }

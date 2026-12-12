@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -80,10 +82,10 @@ fun AgentActivityPanel(
     // v1023：折叠状态由聊天页统一控制，收起后只在共用小条保留入口。
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
-    onStop: (String) -> Unit,
-    onMerge: (String) -> Unit = {},
-    onClose: (String) -> Unit = {},
-    onCloseFinished: () -> Unit = {},
+    onStop: (AgentThread) -> Unit,
+    onMerge: (AgentThread) -> Unit = {},
+    onClose: (AgentThread) -> Unit = {},
+    onCloseFinished: (List<AgentThread>) -> Unit = {},
     onOpenThreadChat: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -145,7 +147,7 @@ fun AgentActivityPanel(
         shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-            // 顶栏：代理活动状态 + 清空已结束 + 展开收起
+            // 顶栏：代理活动状态 + 批量收起已结束 + 展开收起
             BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
                 val minimumWidth = if (activeCount > 0 && finishedCount > 0) 365.dp else 295.dp
                 val stackTotal = maxWidth < minimumWidth * LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -190,10 +192,10 @@ fun AgentActivityPanel(
                         }
                         // v220：关闭渠道 —— 一键清空已结束的代理（运行中的不受影响）
                         if (finishedCount > 0) {
-                            IconButton(onClick = onCloseFinished) {
+                            IconButton(onClick = { onCloseFinished(visible.filter { it.status.isTerminal }) }) {
                                 Icon(
                                     imageVector = HugeIcons.Cancel01,
-                                    contentDescription = "清空已结束的代理",
+                                    contentDescription = "收起已结束的代理",
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
@@ -224,7 +226,7 @@ fun AgentActivityPanel(
                         val active = !thread.status.isTerminal
                         val signal = stage[thread.id]
                         // v1032：这次子代理已经花掉的 token（没取到用量时为 null，整块不显示）
-                        val tokenUsage = usageByThread[thread.id]?.takeIf { !it.isEmpty }
+                        val tokenUsage = usageByThread[thread.id]?.takeIf { !it.isEmpty || it.cacheCoverage != null }
                         val usageSummary = remember(tokenUsage, priceOf) {
                             tokenUsage?.let { usage ->
                                 agentUsageSummaryText(usage, priceOf?.let { computeAgentUsageCost(usage, it) })
@@ -251,7 +253,7 @@ fun AgentActivityPanel(
                                 ?.takeIf { thread.status.isTerminal }
                                 ?.let { raw -> runCatching { Uuid.parse(raw) }.getOrNull() }
                                 ?.let { settings.findModelById(it)?.displayLabel(settings.providers) },
-                            onStop = { onStop(thread.id) },
+                            onStop = { onStop(thread) },
                             onClick = { selectedThreadId = thread.id },
                         )
                     }
@@ -271,15 +273,15 @@ fun AgentActivityPanel(
             liveModelLabel = stage[thread.id]?.modelLabel,
             onDismiss = { selectedThreadId = null },
             onStop = {
-                onStop(thread.id)
+                onStop(thread)
                 selectedThreadId = null
             },
             onMerge = {
-                onMerge(thread.id)
+                onMerge(thread)
                 selectedThreadId = null
             },
             onClose = {
-                onClose(thread.id)
+                onClose(thread)
                 selectedThreadId = null
             },
             onEnterChat = {
@@ -294,10 +296,44 @@ fun AgentActivityPanel(
 internal fun visibleAgentThreads(threads: List<AgentThread>): List<AgentThread> =
     threads.filter { it.status != AgentThreadStatus.CLOSED }
 
+/** v1055：已收起的记录单独浏览，不混进活动面板。 */
+internal fun closedAgentThreads(threads: List<AgentThread>): List<AgentThread> =
+    threads.filter { it.status == AgentThreadStatus.CLOSED }
+
 /** v220：可被「清空已结束」关闭的线程 id（仅终态且尚未 CLOSED；运行中绝不动） */
 internal fun closableAgentThreadIds(threads: List<AgentThread>): List<String> =
     threads.filter { it.status.isTerminal && it.status != AgentThreadStatus.CLOSED }
         .map { it.id }
+
+@Composable
+internal fun FinishedAgentTasksDialog(
+    threads: List<AgentThread>,
+    onDismiss: () -> Unit,
+    onOpenThreadChat: (String) -> Unit,
+) {
+    val sortedThreads = remember(threads) { threads.sortedByDescending { it.finishedAt ?: it.createdAt } }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("已结束任务（${threads.size}）") },
+        text = {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items(sortedThreads, key = { it.id }) { thread ->
+                    AgentThreadRow(
+                        thread = thread,
+                        onStop = {},
+                        onClick = { onOpenThreadChat(thread.id) },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        },
+    )
+}
 
 @Composable
 private fun AgentThreadRow(
@@ -441,7 +477,7 @@ internal fun agentStatusText(thread: AgentThread?): String {
         AgentThreadStatus.FAILED -> "失败（点开查看原因）"
         AgentThreadStatus.STOPPED -> "已停止"
         AgentThreadStatus.INTERRUPTED -> "已中断"
-        AgentThreadStatus.CLOSED -> "已关闭"
+        AgentThreadStatus.CLOSED -> "已收起"
     }
 }
 
@@ -584,10 +620,14 @@ internal fun agentTotalsHeader(
  * 已存用量不能区分「未上报缓存」与「真实零命中」，两者都用破折号而不冒充 0%。
  */
 internal fun agentUsageSummaryText(usage: AgentThreadUsage, cost: ConversationCost? = null): String = buildString {
+    if (usage.isEmpty && usage.cacheCoverage != null) {
+        append("无计费用量记录 · 缓存命中率 ${agentCacheRateLabel(usage)}")
+        return@buildString
+    }
     append("已用 ↑${formatTokenTotal(usage.promptTokens)} ↓${formatTokenTotal(usage.completionTokens)}")
     append(" Σ${formatTokenTotal(usage.totalTokens)}")
     if (usage.attempts > 1) append(" · ${usage.attempts} 次尝试")
-    val hitRate = if (usage.promptTokens > 0 && usage.cachedTokens > 0) {
+    val hitRate = agentCacheRateLabel(usage) ?: if (usage.promptTokens > 0 && usage.cachedTokens > 0) {
         formatCacheHitRate(usage.cachedTokens, usage.promptTokens)
     } else {
         "—"
@@ -697,7 +737,7 @@ private fun AgentThreadDetailDialog(
             if (thread.status.isTerminal) {
                 // v220：终态线程可以单独关闭（从面板移除，记录仍保留）
                 TextButton(onClick = onClose) {
-                    Text("移除此代理")
+                    Text("收起此代理")
                 }
             } else if (thread.status != AgentThreadStatus.STOPPING) {
                 TextButton(onClick = onStop) {

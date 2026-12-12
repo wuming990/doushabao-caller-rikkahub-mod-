@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -18,6 +19,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -25,8 +28,10 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -37,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -45,12 +51,14 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
@@ -63,13 +71,17 @@ import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.Play
 import me.rerere.hugeicons.stroke.Stop
 import me.rerere.rikkahub.agent.model.AgentEvent
+import me.rerere.rikkahub.agent.model.AgentFollowUpTurn
 import me.rerere.rikkahub.agent.model.AgentMessage
 import me.rerere.rikkahub.agent.model.AgentReport
 import me.rerere.rikkahub.agent.model.AgentThread
 import me.rerere.rikkahub.agent.model.AgentThreadStatus
 import me.rerere.rikkahub.agent.model.AgentThreadUsage
 import me.rerere.rikkahub.agent.model.agentThreadUsageOf
+import me.rerere.rikkahub.agent.model.canFollowUp
+import me.rerere.rikkahub.agent.model.savedCompletionUnknown
 import me.rerere.rikkahub.agent.repo.AgentThreadRepository
+import me.rerere.rikkahub.agent.runtime.AgentLimitReachedException
 import me.rerere.rikkahub.agent.runtime.AgentThreadManager
 import me.rerere.rikkahub.data.datastore.displayLabel
 import me.rerere.rikkahub.data.datastore.findModelById
@@ -111,8 +123,24 @@ fun AgentThreadPage(
 
     val threads by manager.threadsFlow(conversationId).collectAsStateWithLifecycle(initialValue = emptyList())
     val thread = threads.firstOrNull { it.id == threadId }
-    val messages by repository.messagesFlow(threadId).collectAsStateWithLifecycle(initialValue = emptyList())
-    val events by repository.eventsFlow(threadId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val allMessages by repository.messagesFlow(threadId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val allEvents by repository.eventsFlow(threadId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val followUpTurns: List<AgentFollowUpTurn>? by key(conversationId, threadId) {
+        remember(repository, threadId) { repository.followUpTurnsFlow(threadId) }
+            .collectAsStateWithLifecycle(initialValue = null)
+    }
+    val reportHistory = followUpTurns.orEmpty()
+    // v1055：尚未读到历史不是第 0 轮，只有已加载且没有追加时才用 0。
+    val latestTurnNumber = thread?.observedTurn
+    val roundPrefix = latestTurnNumber?.takeIf { it > 0 }?.let { "${me.rerere.rikkahub.agent.runtime.followUpRunKey(threadId,it)}:" }
+    val messages by androidx.compose.runtime.rememberUpdatedState(if (latestTurnNumber == null) emptyList() else if (roundPrefix == null) allMessages else allMessages.filter { it.id.startsWith(roundPrefix) })
+    val events = if (latestTurnNumber == null) emptyList() else if (roundPrefix == null) allEvents else allEvents.filter { it.id.startsWith(roundPrefix) }
+    val canFollowUp = thread?.canFollowUp == true
+    var switchOpenedForTurn by remember(conversationId,threadId) { mutableStateOf<Int?>(null) }
+    var followUpExpectedTurn by remember(conversationId, threadId) { mutableStateOf<Int?>(null) }
+    var followUpDraft by remember(conversationId, threadId) { mutableStateOf("") }
+    var showReportHistory by remember(conversationId, threadId) { mutableStateOf(false) }
+    val report = remember(thread?.reportJson) { AgentReport.decode(thread?.reportJson) }
 
     // v1032：这次子代理花掉的 token。
     //
@@ -305,6 +333,30 @@ fun AgentThreadPage(
                             )
                         }
                     },
+                    actions = {
+                        if (thread != null && reportHistory.isNotEmpty()) {
+                            TextButton(
+                                onClick = { if (followUpExpectedTurn == null) showReportHistory = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp),
+                            ) {
+                                Text("历史报告（${reportHistory.size}）")
+                            }
+                        }
+                        if (canFollowUp) {
+                            TextButton(
+                                onClick = {
+                                    // 绑定用户打开弹窗时看到的轮次；提交时不把草稿悄悄移到新一轮。
+                                    if (followUpExpectedTurn == null && !showReportHistory) {
+                                        followUpExpectedTurn = latestTurnNumber
+                                    }
+                                },
+                                enabled = latestTurnNumber != null && followUpExpectedTurn == null,
+                                contentPadding = PaddingValues(horizontal = 8.dp),
+                            ) {
+                                Text("追加任务")
+                            }
+                        }
+                    },
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.surfaceContainer,
                     ),
@@ -487,7 +539,7 @@ fun AgentThreadPage(
                         // 运行中 / 排队中
                         !currentThread.status.isTerminal -> {
                             Button(
-                                onClick = { manager.stop(threadId) },
+                                onClick = { scope.launch { manager.stopAtTurn(threadId, currentThread.observedTurn) } },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = MaterialTheme.colorScheme.error,
                                 ),
@@ -502,7 +554,7 @@ fun AgentThreadPage(
                             // 以前必须先点停止、等它落终态、再点换模型（三步）；
                             // 现在一步：内部会自动停当前那次生成、保留已产出内容、换人接着写。
                             OutlinedButton(
-                                onClick = { switchModelPicker.open() },
+                                onClick = { latestTurnNumber?.let { switchOpenedForTurn = it; switchModelPicker.open() } },
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Text("换模型继续", maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -523,7 +575,7 @@ fun AgentThreadPage(
                                 Button(
                                     onClick = {
                                         scope.launch {
-                                            manager.resume(threadId)
+                                            manager.resume(threadId, expectedTurn = currentThread.observedTurn)
                                         }
                                     },
                                     colors = ButtonDefaults.buttonColors(
@@ -545,27 +597,27 @@ fun AgentThreadPage(
                             // 我想直接切换另一个子代理续跑」。已产出的内容全部保留。
                             if (currentThread.canResume) {
                                 OutlinedButton(
-                                    onClick = { switchModelPicker.open() },
+                                    onClick = { latestTurnNumber?.let { switchOpenedForTurn = it; switchModelPicker.open() } },
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Text("换模型继续", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
 
-                            val report = AgentReport.decode(currentThread.reportJson)
-                            if (report != null && report.conclusion.isNotBlank() && !currentThread.truncated) {
+                            if (currentThread.status != AgentThreadStatus.CLOSED &&
+                                report != null && report.conclusion.isNotBlank() && !currentThread.truncated
+                            ) {
                                 Button(
                                     onClick = {
                                         scope.launch {
-                                            manager.close(threadId)
-                                            navController.popBackStack()
+                                            if (manager.close(threadId, currentThread.observedTurn)) navController.popBackStack()
                                         }
                                     },
                                     modifier = Modifier.weight(1.2f),
                                 ) {
                                     Icon(HugeIcons.CheckmarkCircle02, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("完成并返回")
+                                    Text("收起并返回")
                                 }
                             }
                         }
@@ -695,10 +747,13 @@ fun AgentThreadPage(
                         // v1032：token 消耗。没取到用量时整行不出现（不写个 0 骗人）；
                         // 点开是与「本对话token明细」同一个弹窗，分项口径两边一致。
                         val usage = tokenUsage
+                        if (usage != null && usage.isEmpty && usage.cacheCoverage != null) {
+                            Text("无计费用量记录 · 缓存命中率 ${agentCacheRateLabel(usage)}", style = MaterialTheme.typography.bodySmall)
+                        }
                         if (usage != null && !usage.isEmpty) {
                             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                             Text(
-                                text = agentUsageDetailText(usage, tokenUsageCost),
+                                text = (if (reportHistory.isNotEmpty()) "本线程累计 · " else "") + agentUsageDetailText(usage, tokenUsageCost),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier
@@ -730,7 +785,11 @@ fun AgentThreadPage(
                             Spacer(Modifier.height(4.dp))
                             Text(
                                 text = "模型在输出第 ${messages.size} 条消息时被截断（原因：${thread.finishReason ?: "length"}）。" +
-                                    "前面的内容已完整保留，点击底部「继续输出」即可让模型接着写。",
+                                    if (thread.status == AgentThreadStatus.CLOSED && !thread.canResume) {
+                                        "已保留此前的内容；旧记录没有足够信息确定续写断点。"
+                                    } else {
+                                        "前面的内容已完整保留，点击底部「继续输出」即可让模型接着写。"
+                                    },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer,
                             )
@@ -816,7 +875,6 @@ fun AgentThreadPage(
             }
 
             // 最终报告
-            val report = AgentReport.decode(thread?.reportJson)
             if (report != null && report.conclusion.isNotBlank()) {
                 item(key = "final_report") {
                     Surface(
@@ -832,11 +890,7 @@ fun AgentThreadPage(
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                             )
                             Spacer(Modifier.height(8.dp))
-                            Text(
-                                text = report.conclusion,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            )
+                            AgentReportText(report, unknown = thread?.savedCompletionUnknown == true, color = MaterialTheme.colorScheme.onPrimaryContainer)
                         }
                     }
                 }
@@ -862,6 +916,83 @@ fun AgentThreadPage(
         }
     }
 
+    if (showReportHistory && thread != null && reportHistory.isNotEmpty()) {
+        AgentFollowUpHistoryDialog(turns = reportHistory, threadId = threadId, allMessages = allMessages, allEvents = allEvents, onDismiss = { showReportHistory = false })
+    }
+
+    followUpExpectedTurn?.let { expectedTurn ->
+        var submitting by remember(conversationId, threadId, expectedTurn) { mutableStateOf(false) }
+        var submitError by remember(conversationId, threadId, expectedTurn) { mutableStateOf<String?>(null) }
+        val stale = !canFollowUp || latestTurnNumber != expectedTurn
+        val dismiss: () -> Unit = { if (!submitting) followUpExpectedTurn = null }
+        AlertDialog(
+            onDismissRequest = dismiss,
+            title = { Text("追加任务") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(if (thread?.savedCompletionUnknown == true) "旧版只记下了答复，无法确认当时是否写完。确认后，刚才的子代理会参考这份记录回答你的新问题。" else "刚才的子代理会看着原任务和原答复，回答你的新问题。原答复仍可查看。")
+                    OutlinedTextField(
+                        value = followUpDraft,
+                        onValueChange = { followUpDraft = it },
+                        readOnly = submitting,
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("新的任务要求") },
+                        minLines = 3,
+                        maxLines = 6,
+                    )
+                    val message = if (stale && !submitting) {
+                        "任务状态或轮次已变化，请取消后重新打开「追加任务」。本页会保留输入。"
+                    } else submitError
+                    if (message != null) {
+                        Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !submitting && !stale && followUpDraft.isNotBlank(),
+                    onClick = confirm@{
+                        val instruction = followUpDraft.trim()
+                        if (submitting || stale || followUpExpectedTurn != expectedTurn || instruction.isEmpty()) {
+                            return@confirm
+                        }
+                        submitting = true
+                        submitError = null
+                        scope.launch {
+                            try {
+                                val started = manager.followUp(
+                                    conversationId = conversationId,
+                                    threadId = threadId,
+                                    instruction = instruction,
+                                    expectedTurn = expectedTurn,
+                                )
+                                if (started != null) {
+                                    followUpDraft = ""
+                                    followUpExpectedTurn = null
+                                } else {
+                                    submitError = "追加未启动：任务可能还在收尾，或状态、轮次已变化。请确认状态后重试。"
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: AgentLimitReachedException) {
+                                submitError = "子代理并发已达上限（${e.maxConcurrent}），请等其他任务结束后重试。"
+                            } catch (_: Exception) {
+                                submitError = "提交时发生错误，请先查看任务状态，再决定是否重试。"
+                            } finally {
+                                submitting = false
+                            }
+                        }
+                    },
+                ) {
+                    Text(if (submitting) "正在提交…" else "确认追加")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = dismiss, enabled = !submitting) { Text("取消") }
+            },
+        )
+    }
+
     // v238：换模型继续 —— 选完直接把模型钉进这条线程再续跑（已产出内容保留）
     // v241：改用 switchModelAndResume，运行中的线程也能直接换 ——
     // 它会先停下当前那次生成、等它真的停住，再换人从断点接着写。
@@ -879,7 +1010,8 @@ fun AgentThreadPage(
                     requestCount = usage.requests,
                 ),
                 cost = tokenUsageCost,
-                title = "子代理 token 明细",
+                title = "子代理 token 明细（本线程所有轮次累计）",
+                cacheRateOverride = agentCacheRateLabel(usage),
                 note = "这里只算这个子代理自己发出的模型请求：每一次尝试、每一次续跑、" +
                     "换备用模型的每一次都各算一条；失败或超时那几次，只要服务商回了用量也计入。" +
                     "服务商整趟都没回报用量的那一次计不进来，所以这份数只会偏小不会偏大。" +
@@ -893,10 +1025,100 @@ fun AgentThreadPage(
         state = switchModelPicker,
         onSelect = { model ->
             scope.launch {
-                manager.switchModelAndResume(threadId, model.id.toString())
+                val expected = switchOpenedForTurn ?: return@launch
+                manager.switchModelAndResume(threadId, model.id.toString(), expectedTurn = expected)
             }
         },
     )
+}
+
+/** v1055：读的是已保存的各轮报告，不依赖本轮是否已有报告。 */
+@Composable
+private fun AgentFollowUpHistoryDialog(
+    turns: List<AgentFollowUpTurn>,
+    threadId: String,
+    allMessages: List<AgentMessage>,
+    allEvents: List<AgentEvent>,
+    onDismiss: () -> Unit,
+) {
+    var expandedTurn by remember { mutableStateOf<Int?>(null) }
+    var detailsTurn by remember { mutableStateOf<Int?>(null) }
+    val sortedTurns = remember(turns) { turns.sortedByDescending { it.number } }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("历史报告") },
+        text = {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(sortedTurns, key = { it.number }) { turn ->
+                    val expanded = expandedTurn == turn.number
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(
+                            onClick = { expandedTurn = if (expanded) null else turn.number },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(if (expanded) "收起第 ${turn.number} 轮报告" else "查看第 ${turn.number} 轮报告")
+                        }
+                        if (expanded) {
+                            if (turn.previousCompletionUnknown) Text("旧版记录 · 是否答完未知")
+                            Text("任务：${turn.previousTask}", fontWeight = FontWeight.Bold)
+                            val previousReport = remember(turn.previousReport) { AgentReport.decode(turn.previousReport) }
+                            AgentReportText(previousReport, fallback = turn.previousReport, unknown = turn.previousCompletionUnknown)
+                            HorizontalDivider()
+                            Text("下一轮追加要求：${turn.instruction}", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+                // Read-only access to the same per-turn messages/visible events. Keep large
+                // histories lazy; the contents are not added to the model request.
+                expandedTurn?.let { number ->
+                    item(key = "detail-toggle") { TextButton(onClick = { detailsTurn = if (detailsTurn == number) null else number }) {
+                        Text(if (detailsTurn == number) "收起第 ${number} 轮原始记录" else "查看第 ${number} 轮原始消息和工具记录")
+                    } }
+                    if (detailsTurn == number) {
+                        fun belongs(id: String): Boolean = if (number == 1) !id.startsWith("$threadId:followup:")
+                            else id.startsWith("$threadId:followup:${number - 1}:")
+                        items(allMessages.filter { belongs(it.id) }, key = { "message:${it.id}" }) { m -> Text("${m.role}：${m.content}") }
+                        items(allEvents.filter { belongs(it.id) }, key = { "event:${it.id}" }) { e -> Text("${e.type}：${e.detail}") }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        },
+    )
+}
+
+@Composable
+private fun AgentReportText(
+    report: AgentReport?,
+    fallback: String = "",
+    unknown: Boolean = false,
+    color: Color = LocalContentColor.current,
+) {
+    val text = remember(report, fallback, unknown) {
+        if (report == null) fallback else buildString {
+            if (unknown) append("旧版记录 · 是否答完未知\n\n")
+            append("结论：\n${report.conclusion}")
+            listOf(
+                "证据" to report.evidence,
+                "不确定项" to report.uncertainties,
+                "建议" to report.suggestions,
+            ).forEach { (label, lines) ->
+                if (lines.isNotEmpty()) {
+                    append("\n\n$label：")
+                    lines.forEach { append("\n• $it") }
+                }
+            }
+            if (report.verdict.isNotBlank()) append(if (unknown) "\n\n旧记录原文（非已核实判定）：${report.verdict}" else "\n\n审查判定：${report.verdict}")
+        }
+    }
+    SelectionContainer {
+        Text(text = text, style = MaterialTheme.typography.bodyMedium, color = color)
+    }
 }
 
 /**
@@ -944,7 +1166,9 @@ internal fun agentUsageDetailText(usage: AgentThreadUsage, cost: ConversationCos
     buildString {
         append("token 消耗：Σ ${formatTokenTotal(usage.totalTokens)}")
         append("（↑${formatTokenTotal(usage.promptTokens)} ↓${formatTokenTotal(usage.completionTokens)}）")
-        if (usage.cachedTokens > 0 && usage.promptTokens > 0) {
+        val trackedRate = agentCacheRateLabel(usage)
+        if (trackedRate != null) append(" · 缓存命中率 $trackedRate")
+        else if (usage.cachedTokens > 0 && usage.promptTokens > 0) {
             append(" · 缓存命中率 ${formatCacheHitRate(usage.cachedTokens, usage.promptTokens)}")
         }
         if (usage.reasoningTokens > 0) {

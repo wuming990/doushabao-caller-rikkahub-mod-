@@ -320,6 +320,7 @@ private fun SettingProviderConfigPage(
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showTestDialog by remember { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(true) }
+    val scrollState = rememberScrollState()
 
     Box(
         modifier = Modifier
@@ -334,7 +335,7 @@ private fun SettingProviderConfigPage(
                     onExpand = { expanded = true },
                     onCollapse = { expanded = false },
                 )
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 // 底部留出悬浮工具栏的位置
                 .padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 128.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -342,6 +343,7 @@ private fun SettingProviderConfigPage(
             ProviderConfigure(
                 provider = internalProvider,
                 onVerifiedGeminiLogin = onVerifiedGeminiLogin,
+                accountPageScrollState = scrollState,
                 onEdit = {
                     internalProvider = it
                 }
@@ -1726,6 +1728,7 @@ private fun ProviderOverrideSettings(
                 containerColor = CustomColors.topBarColors.containerColor,
             ) {
                 var internalProvider by remember(editingProvider) { mutableStateOf(editingProvider!!) }
+                val scrollState = rememberScrollState()
 
                 Column(
                     modifier = Modifier
@@ -1742,12 +1745,13 @@ private fun ProviderOverrideSettings(
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .verticalScroll(rememberScrollState()),
+                            .verticalScroll(scrollState),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         ProviderConfigure(
                             provider = internalProvider,
                             allowTypeSwitch = true,
+                            accountPageScrollState = scrollState,
                             onEdit = { internalProvider = it }
                         )
                     }

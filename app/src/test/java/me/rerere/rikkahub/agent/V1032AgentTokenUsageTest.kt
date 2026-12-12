@@ -388,7 +388,8 @@ class V1032AgentTokenUsageTest {
         // 「旧 assistant 不算本次花费」这条判据必须切出 publishUsage 函数体再断言：
         // 同一个字面量在本文件另有两处（续跑检查点累计、freshText 累计），整文件 contains 抓不到退化。
         val publishStart = backend.indexOf("suspend fun publishUsage(force: Boolean = false) {")
-        val publishEnd = backend.indexOf("\n        }\n\n        try {", publishStart)
+        // Match the end of this local function, not the unrelated statement which follows it.
+        val publishEnd = backend.indexOf("\n        }\n", publishStart)
         assertTrue("publishUsage 函数起点缺失（改名或挪动会让这条判据失去意义）", publishStart >= 0)
         assertTrue("publishUsage 函数终点缺失", publishEnd > publishStart)
         val publishBody = backend.substring(publishStart, publishEnd)

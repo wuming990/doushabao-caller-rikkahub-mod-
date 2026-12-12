@@ -53,6 +53,7 @@ import me.rerere.hugeicons.stroke.Zap
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.displayedGenerationSteps
 import me.rerere.rikkahub.data.datastore.findModelById
+import me.rerere.rikkahub.ui.components.ai.modelPriceLookup
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.utils.formatNumber
 import me.rerere.rikkahub.utils.toFixed
@@ -156,6 +157,16 @@ private fun UsageDetails(stats: NerdStats, contextLength: Int?, message: UIMessa
         UsageDetailRow(stringResource(R.string.chat_message_usage_total_input), total.promptTokens.exact())
         if (total.cachedTokens > 0) UsageDetailRow(stringResource(R.string.chat_message_usage_total_cached), total.cachedTokens.exact())
         UsageDetailRow(stringResource(R.string.chat_message_usage_total_output), total.completionTokens.exact())
+        val settings = LocalSettings.current
+        val priceOf = remember(settings.providers) { modelPriceLookup(settings) }
+        val billing = remember(message.modelId, message.cumulativeRequestCount, message.stepCount, total, priceOf) {
+            replyUsageReadout(message, total, priceOf)
+        }
+        UsageDetailRow(stringResource(R.string.chat_conversation_token_cache_hit_rate), billing.cacheRate)
+        UsageDetailRow(
+            stringResource(R.string.chat_message_usage_reply_cost),
+            billing.cost ?: if (billing.noPrice) stringResource(R.string.chat_message_usage_price_missing) else "—",
+        )
         val readout = SpeedReadout.of(message, total)
         // 三审 P2：「速度」这一行只放纯吐字口径。上一版这里挂的是 headlineTps，
         // 而它会兜到响应速度 —— 于是行标签写着「速度」、印出来的却是含首字等待的数，

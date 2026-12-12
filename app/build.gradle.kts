@@ -26,8 +26,8 @@ android {
         applicationId = "me.rerere.rikkahub.mod"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1053
-        versionName = "3.3.1-mod49"
+        versionCode = 1060
+        versionName = "3.3.4-mod56"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -123,7 +123,7 @@ android {
     androidResources {
         generateLocaleConfig = true
         // v1017: official locale pruning; our seven translations remain listed.
-        localeFilters += listOf("en", "ar", "de", "ja", "ko", "ko-rKR", "ru", "zh", "zh-rTW")
+        localeFilters += listOf("en", "ar", "de", "ja", "ko", "ko-rKR", "ru", "th", "zh", "zh-rTW")
     }
     packaging {
         jniLibs {

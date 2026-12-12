@@ -8,6 +8,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -22,11 +24,13 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.accumulate
+import me.rerere.ai.provider.CodexChildInterrupted
 import me.rerere.ai.provider.CustomBody
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.withCodexAgentCache
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -40,6 +44,7 @@ import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.MessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.OutputMessageTransformer
 import me.rerere.rikkahub.data.files.FileFolders
+import me.rerere.rikkahub.data.gemini.geminiWebRetryMessage
 import me.rerere.rikkahub.data.ai.transformers.onGenerationFinish
 import me.rerere.rikkahub.data.ai.transformers.transforms
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
@@ -308,6 +313,13 @@ internal fun UIMessage.textSincePartCount(basePartCount: Int): String =
         .filterIsInstance<UIMessagePart.Text>()
         .joinToString("") { it.text }
 
+internal fun agentStreamStepBody(messages: List<UIMessage>, startParts: Int): Boolean {
+    val last = messages.lastOrNull() ?: return false
+    return (startParts.coerceIn(0,last.parts.size) until last.parts.size).any { index ->
+        val part = last.parts[index]; part is UIMessagePart.Text && part.text.isNotBlank()
+    }
+}
+
 /** v289：续跑时只移除本次请求新增、尚未执行的工具调用；已执行工具及结果全部保留。 */
 internal fun UIMessage.removeNewUnexecutedToolsAfter(basePartCount: Int): UIMessage {
     if (role != MessageRole.ASSISTANT || basePartCount >= parts.size) return this
@@ -567,6 +579,8 @@ class GenerationLoop(
          * 行为与改前逐字节一致。
          */
         reportEmptyReplyAsError: Boolean = false,
+        agentCodexCache: me.rerere.ai.provider.CodexAgentCache? = null,
+        onAgentStepEnd: ((String?, Boolean, Boolean, Boolean?, String?) -> Unit)? = null,
         /**
          * v1034：官方 3.2.0「一轮回复中途压缩上下文」的挂载点。
          *
@@ -603,7 +617,14 @@ class GenerationLoop(
 
             // Skip generation if we have approved/denied tool calls to handle
             if (pendingTools.isEmpty()) {
+                var stepRawFinish: String? = null
+                var missingSentinel = false
+                var nonStreamBody: Boolean? = null
+                var agentProtocolIssue: String? = null
                 generateInternal(
+                    onRawFinish = if (onAgentStepEnd == null) null else { reason, missing, body, issue ->
+                        stepRawFinish = reason; missingSentinel = missing; nonStreamBody = body; agentProtocolIssue = issue
+                    },
                     assistant = assistant,
                     settings = settings,
                     messages = messages,
@@ -637,6 +658,7 @@ class GenerationLoop(
                     processingStatus = processingStatus,
                     conversationSystemPrompt = conversationSystemPrompt,
                     conversationId = conversationId,
+                    agentCodexCache = agentCodexCache.takeIf { provider is ProviderSetting.Codex },
                     conversationModeInjectionIds = conversationModeInjectionIds,
                     conversationLorebookIds = conversationLorebookIds,
                     workspaceCwd = workspaceCwd,
@@ -670,6 +692,9 @@ class GenerationLoop(
                 emit(GenerationChunk.Messages(messages))
 
                 val toolCalls = messages.last().getTools().filter { !it.isExecuted }
+                onAgentStepEnd?.invoke(stepRawFinish, toolCalls.isNotEmpty(), missingSentinel, nonStreamBody, agentProtocolIssue)
+                // Only an observing agent can receive this signal. Do not execute a tool reconstructed from a broken step.
+                if (agentProtocolIssue != null) break
                 if (toolCalls.isEmpty()) {
                     // no tool calls, break
                     break
@@ -842,9 +867,18 @@ class GenerationLoop(
             if (messages.lastOrNull()?.let { pauseAfterTools(it) } == true) break
         }
 
-    }.flowOn(Dispatchers.IO)
+    }.let { upstream ->
+        if (agentCodexCache == null) upstream.flowOn(Dispatchers.IO) else flow {
+            // An upstream failure must not cancel buffered messages before the agent can persist its
+            // checkpoint. Drain successful messages normally, then deliver the same interruption.
+            var interrupted: CodexChildInterrupted? = null
+            emitAll(upstream.catch { if (it is CodexChildInterrupted) interrupted=it else throw it }.flowOn(Dispatchers.IO))
+            interrupted?.let { throw it }
+        }
+    }
 
     private suspend fun generateInternal(
+        onRawFinish: ((String?, Boolean, Boolean?, String?) -> Unit)? = null,
         assistant: Assistant,
         settings: Settings,
         messages: List<UIMessage>,
@@ -863,6 +897,7 @@ class GenerationLoop(
         conversationLorebookIds: Set<Uuid> = emptySet(),
         workspaceCwd: String? = null,
         requestProviderIds: Set<Uuid>,
+        agentCodexCache: me.rerere.ai.provider.CodexAgentCache?,
         truncationAutoResumeMax: Int = 0,
         // v288：续跑方式（CONTINUE=发「继续」/ REGENERATE=重发同一请求重来最后一段）。
         // 默认 CONTINUE = 原有行为，主对话显式传参，其余路径不受影响。
@@ -971,7 +1006,7 @@ class GenerationLoop(
             // v306 合并上游 2.5.3：官方把无对话 id 的场合（后台生成、压缩等）也补一个随机
             // session id。主对话仍用真实 conversationId，行为不变。
             sessionId = (conversationId ?: Uuid.random()).toString(),
-        )
+        ).withCodexAgentCache(agentCodexCache)
         // v297：「真实消耗」累计。工具循环每调用一次工具就重进一次本函数，所以基线取
         // 助手消息上已有的 cumulativeUsage（已含之前几步）；本次调用内的每一轮请求都往
         // roundsUsage 上加 —— 成功收尾的轮走 foldRoundUsage，异常中断的轮走 catch 里的
@@ -1097,6 +1132,9 @@ class GenerationLoop(
                     ?.takeIf { it.role == MessageRole.ASSISTANT }?.parts?.size ?: 0
 
                 while (true) {
+                    onRawFinish?.invoke(null, false, null, null)
+                    var lastAgentFinish: me.rerere.ai.ui.StreamChunk.Finish? = null
+                    val attemptStartParts = responseBaseMessages.lastOrNull()?.parts?.size ?: 0
                     val streamChunkHandler = StreamChunkHandler(model)
                     var attemptMessages = responseBaseMessages
                     try {
@@ -1110,6 +1148,7 @@ class GenerationLoop(
                                 if (retryCount > 0 || truncatedResumeCount > 0) {
                                     processingStatus.value = null
                                 }
+                                if (onRawFinish != null && chunk is me.rerere.ai.ui.StreamChunk.Finish) lastAgentFinish = chunk
                                 attemptMessages = streamChunkHandler.handle(attemptMessages, chunk)
                                 // v1017：与官方一致，生成中就显示当前步骤；分片和同一步重试不累加。
                                 val previewIndex = attemptMessages.lastIndex
@@ -1126,6 +1165,8 @@ class GenerationLoop(
                                 throw StreamChunkHandlingException(error)
                             }
                         }
+                        onRawFinish?.invoke(lastAgentFinish?.finishReason, lastAgentFinish?.terminatedWithoutSentinel ?: true,
+                            agentStreamStepBody(attemptMessages, attemptStartParts), lastAgentFinish?.agentInteractionIssue)
                         messages = attemptMessages
                         // v297：本轮服务商报的用量计入「真实消耗」（本轮没报用量则不动这本账）
                         foldRoundUsage(streamChunkHandler.reportedUsage, streamChunkHandler.roundTiming)
@@ -1447,7 +1488,7 @@ class GenerationLoop(
                 // v303：非流式整段一次性返回，量不到「首字时刻」，只能量「从发出到收完」，
                 // 因此这一趟只有响应速度、没有生成速度 —— 界面照实只显示前者。
                 val requestStartNanos = System.nanoTime()
-                val result = executeProviderRequestWithRetry(
+                val result = try { executeProviderRequestWithRetry(
                     processingStatus = processingStatus,
                     allowUpstreamErrors = truncationAutoResumeMax > 0,
                     enabled = settings.networkSetting.enableAutoRetry,
@@ -1460,8 +1501,19 @@ class GenerationLoop(
                         params = params,
                     )
                 }
+                } catch (e: CodexChildInterrupted) {
+                    // Whole-response display mode still consumes SSE. Deliver the actual partial to
+                    // the private agent checkpoint once before handing the error to its resumer.
+                    e.partial?.let { partial ->
+                        messages = messages.withCodexPhysicalResult(partial, model)
+                        onUpdateMessages(messages)
+                    }
+                    throw e
+                }
                 val responseMs = ((System.nanoTime() - requestStartNanos) / 1_000_000L).coerceAtLeast(0L)
-                messages = messages.handleTextGenerationResult(result = result, model = model)
+                onRawFinish?.invoke(result.finishReason, false, result.message.parts.any { it is UIMessagePart.Text && it.text.isNotBlank() }, null)
+                messages = if (agentCodexCache == null) messages.handleTextGenerationResult(result = result, model = model)
+                    else messages.withCodexPhysicalResult(result, model)
                 // v297：非流式路径同样计入真实消耗（一次请求就是一轮）
                 foldRoundUsage(
                     round = result.usage,
@@ -1553,6 +1605,7 @@ class GenerationLoop(
         // v305（用户拍板）：整趟重试的次数上限不再固定 3 次，改为跟随「回复异常中断时自动
         // 续写」滑条（见 providerNetworkRetryLimit）；单次等待改为封顶 30 秒
         // （见 providerNetworkRetryDelayMs），否则次数放开后翻倍退避会等到以「年」计。
+        if (error is CodexChildInterrupted) throw error
         val recoverable = error is IOException || allowUpstreamErrors
         if (!enabled || !recoverable || retryCount >= maxRetries) {
             throw error
@@ -1590,6 +1643,8 @@ class GenerationLoop(
     // 错误分类。错误分类本身（AgentModels.kt 的 AgentErrorKind）仍被子代理等其他路径使用。
 
     private fun getNetworkErrorMessage(error: IOException): String {
+        // v1060：只识别 Gemini 网页版自己构造的已知提示，不改变重试触发、次数或等待时间。
+        geminiWebRetryMessage(error)?.let { return it }
         val messageRes = when (error) {
             is UnknownHostException -> R.string.chat_generation_network_unknown_host
             is SocketTimeoutException -> R.string.chat_generation_network_timeout
@@ -1671,4 +1726,12 @@ class GenerationLoop(
         ) + nonTextParts
     }
 
+}
+
+/** The normal non-stream merger joins adjacent text across steps. For Codex child history retain
+ * its original stamped parts so a previously serialized item can never grow retrospectively. */
+private fun List<UIMessage>.withCodexPhysicalResult(result: me.rerere.ai.provider.TextGenerationResult, model: Model): List<UIMessage> {
+    val merged = handleTextGenerationResult(result,model)
+    val prior = lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT } ?: return merged
+    return merged.dropLast(1) + merged.last().copy(parts=prior.parts+result.message.parts)
 }

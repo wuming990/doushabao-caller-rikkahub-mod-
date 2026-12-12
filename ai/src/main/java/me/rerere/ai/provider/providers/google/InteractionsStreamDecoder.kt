@@ -28,6 +28,8 @@ internal class InteractionsStreamDecoder(
     private var interactionId: String? = null
     private var model: String? = null
     private var status: String? = null
+    private var confirmedStatus: String? = null
+    private var closedFunctionCall = false
     private var finished = false
 
     override fun accept(event: SseEvent): DecodeResult {
@@ -67,19 +69,23 @@ internal class InteractionsStreamDecoder(
 
             else -> {
                 // interaction.status_update 等状态事件；未知事件按文档要求直接跳过
+                if (eventType == "interaction.status_update") {
+                    (payload["interaction"]?.jsonObjectOrNull?.stringOrNull("status") ?: payload.stringOrNull("status"))
+                        ?.let { confirmedStatus = it }
+                }
                 payload.stringOrNull("status")?.let { status = it }
                 DecodeResult()
             }
         }
     }
 
-    override fun onClosed(): List<StreamChunk> = finish()
+    override fun onClosed(): List<StreamChunk> = finish(eof = true)
 
     private fun captureInteraction(interaction: JsonObject?) {
         if (interaction == null) return
         interaction.stringOrNull("id")?.let { interactionId = it }
         interaction.stringOrNull("model")?.let { model = it }
-        interaction.stringOrNull("status")?.let { status = it }
+        interaction.stringOrNull("status")?.let { status = it; confirmedStatus = it }
     }
 
     private fun startStep(payload: JsonObject): List<StreamChunk> {
@@ -206,6 +212,7 @@ internal class InteractionsStreamDecoder(
     private fun stopStep(payload: JsonObject): List<StreamChunk> {
         val index = payload["index"]?.jsonPrimitiveOrNull?.intOrNull ?: return emptyList()
         val state = steps.remove(index) ?: return emptyList()
+        if (state.type == "function_call") closedFunctionCall = true
         return closeStep(state)
     }
 
@@ -249,14 +256,21 @@ internal class InteractionsStreamDecoder(
         else -> emptyList()
     }
 
-    private fun finish(): List<StreamChunk> {
+    private fun finish(eof: Boolean = false): List<StreamChunk> {
         if (finished) return emptyList()
         finished = true
+        val unclosedFunction = steps.values.any { it.type == "function_call" }
+        val agentIssue = if (!eof) null else when (confirmedStatus?.lowercase()) {
+            "completed" -> if (unclosedFunction) "incomplete:interaction_tool_eof" else null
+            "requires_action" -> if (closedFunctionCall && !unclosedFunction) null else "incomplete:interaction_tool_eof"
+            "failed", "cancelled", "canceled", "incomplete" -> "incomplete:interaction_${confirmedStatus?.lowercase()}"
+            else -> "incomplete:interaction_eof"
+        }
         return buildList {
             // 连接提前断开时，未完成的服务端工具结果没有可回传的内容，不物化
             steps.values.filterNot { isInteractionsServerToolResult(it.type) }.forEach { addAll(closeStep(it)) }
             steps.clear()
-            add(StreamChunk.Finish(status, interactionId, model ?: fallbackModel))
+            add(StreamChunk.Finish(status, interactionId, model ?: fallbackModel).also { it.agentInteractionIssue = agentIssue })
         }
     }
 

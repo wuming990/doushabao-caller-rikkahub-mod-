@@ -13,6 +13,11 @@ android {
         buildConfig = true
     }
 
+    // v1059: align :ai JVM unit tests with app/build.gradle.kts so android.util.Log returns default values instead of throwing not-mocked.
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     defaultConfig {
 //        externalNativeBuild {
 //            cmake {

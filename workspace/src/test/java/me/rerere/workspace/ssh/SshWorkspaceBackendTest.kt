@@ -53,6 +53,9 @@ class SshWorkspaceBackendTest {
     private val slowReplyRequests = AtomicInteger()
 
     // 读取 SLOW_READ_FILE 时服务器一直不回应, 直到测试放行, 用来复现 SFTP 读取卡在网络上
+    private val guardedStatEntered = CountDownLatch(1)
+    private val releaseGuardedStat = CountDownLatch(1)
+    @Volatile private var blockNextStat = false
     private val slowReadEntered = CountDownLatch(1)
     private val slowReadRelease = CountDownLatch(1)
 
@@ -98,6 +101,11 @@ class SshWorkspaceBackendTest {
                     }
                 }.apply {
                     addSftpEventListener(object : SftpEventListener {
+                        override fun received(session:ServerSession, type:Int, id:Int) {
+                            if (blockNextStat && type == org.apache.sshd.sftp.common.SftpConstants.SSH_FXP_STAT) {
+                                blockNextStat=false;guardedStatEntered.countDown();releaseGuardedStat.await(10,TimeUnit.SECONDS)
+                            }
+                        }
                         override fun reading(
                             session: ServerSession,
                             remoteHandle: String,
@@ -161,6 +169,166 @@ class SshWorkspaceBackendTest {
 
     private fun backend(config: SshConnectionConfig = trustedConfig(), pool: SshConnectionPool = this.pool) =
         SshWorkspaceBackend(pool, WORKSPACE_ID, config)
+
+    @Test
+    fun followUpRevokedDuringChannelPreparationDoesNotCreateRemoteDirectoryOrWriteFile() {
+        val testDir = File(remoteDir,"follow-up-new-directory")
+        val config = trustedConfig().copy(remoteDir=testDir.path)
+        val enabled = java.util.concurrent.atomic.AtomicBoolean(true)
+        val guarded = SshWorkspaceBackend(pool, WORKSPACE_ID, config, beforeFileAttempt={check(enabled.get()) { "revoked" }})
+        stallSftpOpen=true
+        val err=AtomicReference<Throwable>()
+        val writer=thread {err.set(runCatching {guarded.writeText("draft.txt","synthetic",true)}.exceptionOrNull())}
+        try {
+            assertTrue(stalledSftpOpenEntered.await(5,TimeUnit.SECONDS));enabled.set(false)
+        } finally {stallSftpOpen=false;stalledSftpOpenRelease.countDown();writer.join(5_000)}
+        assertFalse(writer.isAlive);assertNotNull(err.get());assertFalse(testDir.exists())
+    }
+
+    @Test fun followUpRevokedWhileFileStatIsPendingDoesNotSendPut() {
+        val enabled=java.util.concurrent.atomic.AtomicBoolean(true)
+        val guarded=SshWorkspaceBackend(pool,WORKSPACE_ID,trustedConfig(),beforeFileAttempt={check(enabled.get()) { "revoked" }})
+        guarded.writeText("warm.txt","old",true) // cached directory + established channel
+        val dest=File(remoteDir,"late.txt");val err=AtomicReference<Throwable>()
+        blockNextStat=true;val writer=thread { err.set(runCatching { guarded.writeText("late.txt","late",true) }.exceptionOrNull()) }
+        try {assertTrue(guardedStatEntered.await(5,TimeUnit.SECONDS));enabled.set(false)}finally {releaseGuardedStat.countDown();writer.join(5_000)}
+        assertFalse(writer.isAlive);assertNotNull(err.get());assertFalse(dest.exists())
+    }
+    @Test fun agentSearchFindsRealRemoteFileAndMatchingLine() {
+        val dir = File(remoteDir, "only-remote").apply { mkdirs() }
+        File(dir, "facts.kt").writeText("first\nNeedle From Remote\nthird")
+        File(dir, "ignore.txt").writeText("Needle From Remote")
+        val client = backend()
+        val report = me.rerere.workspace.WorkspaceScanReport()
+        assertEquals(listOf("only-remote/facts.kt"), client.agentFind("**/facts.kt", "", report).map { it.path })
+        val found = client.agentGrep("needle", "only-remote", false, true, "**/*.kt", report).single()
+        assertEquals("only-remote/facts.kt", found.path); assertEquals(2, found.line); assertEquals("Needle From Remote", found.text)
+        assertTrue(client.agentGrep("NEEDLE", "only-remote/facts.kt", false, false, null, report).isEmpty())
+        assertEquals(1, client.agentGrep("^Needle.*Remote$", "only-remote/facts.kt", true, false, null, report, regexEvaluator = { q, fold, text, max, _, hit ->
+            text.lineSequence().mapIndexedNotNull { i,line -> if (Regex(q,if(fold) setOf(RegexOption.IGNORE_CASE) else emptySet()).containsMatchIn(line)) i+1 else null }.take(max).forEach(hit);true
+        }).size)
+    }
+
+    @Test fun agentSearchGrepFailsWhenGrantIsRevokedDuringRead() {
+        File(remoteDir, SLOW_READ_FILE).writeText("marker")
+        val enabled = java.util.concurrent.atomic.AtomicBoolean(true)
+        val backend = SshWorkspaceBackend(pool, WORKSPACE_ID, trustedConfig(), beforeFileAttempt = { check(enabled.get()) })
+        val outcome = AtomicReference<Result<List<me.rerere.workspace.WorkspaceSearchMatch>>>()
+        val worker = thread {
+            outcome.set(runCatching {
+                backend.agentGrep("marker", SLOW_READ_FILE, false, false, null, me.rerere.workspace.WorkspaceScanReport())
+            })
+        }
+        try {
+            assertTrue(slowReadEntered.await(5, TimeUnit.SECONDS))
+            enabled.set(false)
+        } finally {
+            slowReadRelease.countDown()
+            worker.join(5_000)
+        }
+        assertFalse(worker.isAlive)
+        val result = outcome.get()
+        assertTrue(result?.exceptionOrNull() is IllegalStateException)
+        assertEquals(null, result?.getOrNull())
+    }
+
+    @Test fun agentSearchFindLimitsResultsAndAllowsExplicitBuildPath() {
+        val src = File(remoteDir, "src").apply { mkdirs() }
+        File(src, "first.kt").writeText("first")
+        File(src, "second.kt").writeText("second")
+        val build = File(remoteDir, "build").apply { mkdirs() }
+        File(build, "generated.kt").writeText("generated")
+
+        val config = trustedConfig()
+        val limited = SshWorkspaceBackend(
+            pool, WORKSPACE_ID, config,
+            me.rerere.workspace.WorkspaceConfig(maxListEntries = 1, maxWalkEntries = 10_000),
+        )
+        val report = me.rerere.workspace.WorkspaceScanReport()
+        val match = limited.agentFind("**/*.kt", "", report).single()
+        assertTrue(match.path in setOf("src/first.kt", "src/second.kt"))
+        assertTrue(report.stoppedEarly)
+        assertEquals(1, report.skippedDirectories)
+
+        val explicit = backend(config).agentFind("**/*.kt", "build", me.rerere.workspace.WorkspaceScanReport())
+        assertEquals(listOf("build/generated.kt"), explicit.map { it.path })
+    }
+
+    @Test fun agentSearchReportsUnsearchedOversizedTextInsteadOfClaimingNoMatch() {
+        File(remoteDir,"large.kt").writeText("here is the matching word")
+        val report=me.rerere.workspace.WorkspaceScanReport()
+        val client=SshWorkspaceBackend(pool,WORKSPACE_ID,trustedConfig(),me.rerere.workspace.WorkspaceConfig(maxReadBytes=5))
+        assertTrue(client.agentGrep("matching", "", false, false, null, report).isEmpty())
+        assertTrue(report.stoppedEarly); assertEquals("size-limit",report.stopReason)
+        assertTrue(report.hintOrNull().orEmpty().contains("文件"))
+    }
+
+    @Test fun agentSearchDeadlineReturnsWhileServerReadIsStillBlocked() {
+        File(remoteDir, "fast.txt").writeText("needle first")
+        File(File(remoteDir, "nested").apply { mkdirs() }, SLOW_READ_FILE).writeText("needle")
+        val c=trustedConfig(); backend(c).listFiles(WorkspaceStorageArea.FILES, "")
+        val client=SshWorkspaceBackend(pool,WORKSPACE_ID,c,me.rerere.workspace.WorkspaceConfig(walkTimeBudgetMillis=1200))
+        val report=me.rerere.workspace.WorkspaceScanReport(); val done=CountDownLatch(1)
+        val error=AtomicReference<Throwable>(); val hits=AtomicReference<List<me.rerere.workspace.WorkspaceSearchMatch>>()
+        val worker=thread { try { hits.set(client.agentGrep("needle","",false,false,null,report)) } catch(e:Throwable){error.set(e)} finally {done.countDown()} }
+        try { assertTrue(slowReadEntered.await(4,TimeUnit.SECONDS));assertTrue("deadline must not need the server to reply",done.await(3,TimeUnit.SECONDS)) }
+        finally {slowReadRelease.countDown();worker.join(5_000)}
+        assertEquals(null,error.get());assertEquals(listOf("fast.txt"),hits.get().map {it.path});assertTrue(report.stoppedEarly);assertEquals("time-budget",report.stopReason)
+        assertEquals("needle",backend(c).readText("nested/$SLOW_READ_FILE"))
+    }
+    @Test fun agentSearchGrowthDuringReadSkipsTheFileAndReturnsAPartialReport() {
+        val file=File(remoteDir,SLOW_READ_FILE).apply {writeText("tiny")};val c=trustedConfig()
+        val client=SshWorkspaceBackend(pool,WORKSPACE_ID,c,me.rerere.workspace.WorkspaceConfig(maxReadBytes=8))
+        val report=me.rerere.workspace.WorkspaceScanReport();val failure=AtomicReference<Throwable>()
+        val worker=thread {runCatching {client.agentGrep("tiny",SLOW_READ_FILE,false,false,null,report)}.onFailure(failure::set)}
+        try {assertTrue(slowReadEntered.await(5,TimeUnit.SECONDS));file.appendText("too large for this fixture")} finally {slowReadRelease.countDown();worker.join(5_000)}
+        assertFalse(worker.isAlive);assertEquals(null,failure.get());assertEquals("size-limit",report.stopReason)
+    }
+    @Test fun agentSearchCannotWaitIndefinitelyForFinalAuthorizationOrReturnOldHits() {
+        File(remoteDir, SLOW_READ_FILE).writeText("needle"); val c=trustedConfig(); backend(c).listFiles(WorkspaceStorageArea.FILES, "")
+        val report=me.rerere.workspace.WorkspaceScanReport();val release=CountDownLatch(1);val done=CountDownLatch(1)
+        val client=SshWorkspaceBackend(pool,WORKSPACE_ID,c,me.rerere.workspace.WorkspaceConfig(walkTimeBudgetMillis=1200),beforeFileAttempt={
+            if(report.stoppedEarly) release.await(8,TimeUnit.SECONDS)
+        });val outcome=AtomicReference<Result<List<me.rerere.workspace.WorkspaceSearchMatch>>>()
+        val worker=thread {try {outcome.set(runCatching {client.agentGrep("needle", SLOW_READ_FILE,false,false,null,report)})} finally {done.countDown()} }
+        try {assertTrue(slowReadEntered.await(5,TimeUnit.SECONDS));assertTrue("final permission timeout",done.await(3,TimeUnit.SECONDS))}
+        finally {release.countDown();slowReadRelease.countDown();worker.join(5_000)}
+        assertTrue(outcome.get().isFailure)
+    }
+    @Test fun agentSearchCanUseAliasesInsideTheSelectedWorkspaceWithoutLooping() {
+        val real=File(remoteDir,"real").apply {mkdirs()};File(real,"evidence.txt").writeText("real answer")
+        java.nio.file.Files.createSymbolicLink(File(remoteDir,"alias").toPath(),real.toPath())
+        java.nio.file.Files.createSymbolicLink(File(real,"cycle").toPath(),remoteDir.toPath())
+        val client=backend();val report=me.rerere.workspace.WorkspaceScanReport()
+        val hit=client.agentGrep("real answer","alias",false,false,null,report).single()
+        assertEquals("alias/evidence.txt",hit.path)
+        assertFalse(report.stoppedEarly)
+        assertTrue(client.agentFind("**/evidence.txt","",report).size in 1..2)
+    }
+    @Test fun agentSearchResolvesLinkComponentsBeforeParentReferences() {
+        File(remoteDir,"secret.txt").writeText("benign")
+        File(remoteDir.parentFile,"secret.txt").writeText("OUTSIDE_ONLY")
+        java.nio.file.Files.createSymbolicLink(File(remoteDir,"hop").toPath(),java.nio.file.Path.of("."))
+        java.nio.file.Files.createSymbolicLink(File(remoteDir,"leak").toPath(),java.nio.file.Path.of("hop/../secret.txt"))
+        val client=backend();val scan=me.rerere.workspace.WorkspaceScanReport()
+        assertTrue("cannot validate R/secret but read parent/secret",runCatching {client.agentGrep("OUTSIDE_ONLY","leak",false,false,null,scan)}.isFailure)
+        val sub=File(remoteDir,"sub").apply {mkdirs()};File(sub,"inner").mkdirs();File(sub,"valid.txt").writeText("INSIDE_ONLY")
+        java.nio.file.Files.createSymbolicLink(File(remoteDir,"inner-hop").toPath(),java.nio.file.Path.of("sub/inner"))
+        java.nio.file.Files.createSymbolicLink(File(remoteDir,"inside-alias").toPath(),java.nio.file.Path.of("inner-hop/../valid.txt"))
+        assertEquals("INSIDE_ONLY",client.agentGrep("INSIDE_ONLY","inside-alias",false,false,null,scan).single().text)
+        java.nio.file.Files.createSymbolicLink(File(remoteDir,"twice").toPath(),java.nio.file.Path.of("inner-hop/../../inner-hop/../valid.txt"))
+        assertEquals("INSIDE_ONLY",client.agentGrep("INSIDE_ONLY","twice",false,false,null,scan).single().text)
+    }
+    @Test fun agentSearchDoesNotFollowLinksOrCreateAnAbsentRemoteRoot() {
+        val outside = tempFolder.newFolder("outside-search"); File(outside, "private.txt").writeText("outside-only")
+        java.nio.file.Files.createSymbolicLink(File(remoteDir,"linked").toPath(),outside.toPath())
+        java.nio.file.Files.createSymbolicLink(File(remoteDir,"alias.txt").toPath(),File(outside,"private.txt").toPath())
+        val client=backend(); val report=me.rerere.workspace.WorkspaceScanReport()
+        assertTrue(client.agentGrep("outside-only", "", false, false, null, report).isEmpty())
+        assertTrue(runCatching {client.agentGrep("outside-only", "linked/private.txt", false, false, null, report)}.isFailure)
+        val absent=File(remoteDir,"absent"); val missing=backend(trustedConfig().copy(remoteDir=absent.path))
+        assertTrue(runCatching {missing.agentFind("*", "", report)}.isFailure); assertFalse(absent.exists())
+    }
 
     @Test
     fun unknownHostKeyIsRejectedUntilTrusted() {

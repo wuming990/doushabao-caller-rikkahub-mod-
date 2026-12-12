@@ -103,7 +103,7 @@ private fun createFindFilesTool(
         val path = params.workspaceRelativePath("path")
         val scan = WorkspaceScanReport()
         // v248：子代理这条路明确开启剪枝与预算（主对话那条路不开，保持上游行为）
-        val entries = repo.globFiles(workspaceId, pattern, path, scan, budgeted = true)
+        val entries = repo.globFiles(workspaceId, pattern, path, scan, budgeted = true, agentRemoteSearch = true)
         listOf(
             UIMessagePart.Text(
                 buildJsonObject {
@@ -128,7 +128,7 @@ private fun createSearchTextTool(
     repo: WorkspaceRepository,
 ) = Tool(
     name = "workspace_search_text",
-    description = "Search text inside workspace files, plain text or regular expression. Returns matching file paths with line numbers. IMPORTANT: always narrow the search with the path parameter when you have any idea where to look — searching from the workspace root walks the whole tree and will be cut off by a time budget. Build and cache folders are skipped automatically. If the reply carries an \"incomplete\" field, the scan was cut off and the result may be partial. Read-only.",
+    description = "Search text inside workspace files, plain text or regular expression (remote workspaces use JavaScript regex syntax). Returns matching file paths with line numbers. IMPORTANT: always narrow the search with the path parameter when you have any idea where to look — searching from the workspace root walks the whole tree and will be cut off by a time budget. Build and cache folders are skipped automatically. If the reply carries an \"incomplete\" field, the scan was cut off and the result may be partial. Read-only.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -169,6 +169,7 @@ private fun createSearchTextTool(
             report = scan,
             // v248：同 find_files —— 只有子代理开启刹车
             budgeted = true,
+            agentRemoteSearch = true,
         )
         listOf(
             UIMessagePart.Text(

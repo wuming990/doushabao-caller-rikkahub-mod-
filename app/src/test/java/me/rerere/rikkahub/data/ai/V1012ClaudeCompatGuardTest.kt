@@ -498,8 +498,8 @@ class V1012ClaudeCompatGuardTest {
         // v1038：新增RT/JSON导入，继续递增覆盖安装版本。
         // v1039：Codex 模型目录与子代理外层用量，递增覆盖安装版本。
         // v1040：子代理共享思考等级，递增覆盖安装版本。
-        assertTrue("版本号必须前进，否则用户装不上", gradle.contains("versionCode = 1053"))
-        assertTrue(gradle.contains("versionName = \"3.3.1-mod49\""))
+        assertTrue("版本号必须前进，否则用户装不上", gradle.lineSequence().any { it.trim() == "versionCode = 1060" })
+        assertTrue(gradle.lineSequence().any { it.trim() == "versionName = \"3.3.4-mod56\"" })
         // 三依赖保持官方版本，不许锁回旧版
         val libs = source("gradle/libs.versions.toml")
         assertTrue(libs.contains("haze"))

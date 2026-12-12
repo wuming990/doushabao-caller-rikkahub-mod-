@@ -299,6 +299,10 @@ data class AgentThread(
     val createdAt: Instant,
     val startedAt: Instant? = null,
     val finishedAt: Instant? = null,
+    // Read with the thread row in one database snapshot; not provider-supplied fields.
+    val observedTurn: Int = 0,
+    val collectedFrom: AgentThreadStatus? = null,
+    val fileOrigin: String? = null, // local receipt, never from a provider or tool argument
 ) {
     /** v236：是否已被授予写权限（白名单非空） */
     val canWrite: Boolean get() = writablePaths.any { it.isNotBlank() }
@@ -310,13 +314,13 @@ data class AgentThread(
      * - 成功且完整、已关闭、仍在活动中（含等待自动重试）：不允许（避免无意义的重复收费）。
      */
     val canResume: Boolean
-        get() = when (status) {
+        get() = when (if (status == AgentThreadStatus.CLOSED) collectedFrom else status) {
             AgentThreadStatus.STOPPED,
             AgentThreadStatus.INTERRUPTED,
             AgentThreadStatus.FAILED,
                 -> true
 
-            AgentThreadStatus.SUCCEEDED -> truncated
+            AgentThreadStatus.SUCCEEDED -> truncated || AgentFinishReason.isTruncated(finishReason) || AgentFinishReason.isUnfinished(finishReason)
             else -> false
         }
 }
@@ -421,6 +425,8 @@ data class AgentUsageSnapshot(
     val cachedTokens: Long = 0,
     val reasoningTokens: Long = 0,
     val requests: Int = 0,
+    val cacheCoverage: me.rerere.ai.provider.AgentCacheCoverage? = null,
+    val cacheOnly: Boolean = false,
 ) {
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
@@ -504,6 +510,8 @@ data class AgentThreadUsage(
     val attempts: Int = 0,
     /** 按模型分开的用量，modelId 为 Model.id 的字符串形式（定价要用它查单价）。 */
     val byModel: List<AgentModelUsage> = emptyList(),
+    val cacheCoverage: me.rerere.ai.provider.AgentCacheCoverage? = null,
+    val hasUntrackedCache: Boolean = false,
 ) {
     val totalTokens: Long get() = promptTokens + completionTokens
     /** 一次有用的用量都没记到 —— 界面这时整块不出现。 */
@@ -525,7 +533,8 @@ fun agentThreadUsageOf(events: List<AgentEvent>): Map<String, AgentThreadUsage> 
     val threadOfEvent = LinkedHashMap<String, String>()
     for (event in events) {
         if (event.type != AGENT_EVENT_TYPE_TOKEN_USAGE) continue
-        val snapshot = AgentUsageSnapshot.decode(event.detail) ?: continue
+        val detail = if (event.id.endsWith(":cache-start")) event.detail?.removePrefix("cache-v1:") else event.detail
+        val snapshot = AgentUsageSnapshot.decode(detail) ?: continue
         distinct[event.id] = snapshot
         threadOfEvent[event.id] = event.threadId
     }
@@ -534,7 +543,20 @@ fun agentThreadUsageOf(events: List<AgentEvent>): Map<String, AgentThreadUsage> 
         .entries
         .groupBy { threadOfEvent.getValue(it.key) }
         .mapValues { (_, rows) ->
-            val snapshots = rows.map { it.value }
+            // Start and terminal refer to the SAME cumulative attempt, not two billable calls.
+            // A later start may know more than the last delivered usage message (cancel/no first chunk).
+            val starts = rows.filter { it.key.endsWith(":cache-start") && it.value.cacheOnly }
+                .associate { it.key.removeSuffix(":cache-start") to it.value }
+            val regular = rows.filterNot { it.key.endsWith(":cache-start") && it.value.cacheOnly }.associate { it.key to it.value }
+            val allAttempts = (regular.keys + starts.keys).map { id ->
+                val record = regular[id] ?: return@map starts.getValue(id)
+                val start = starts[id]?.cacheCoverage ?: return@map record
+                val receipt = record.cacheCoverage ?: return@map record.copy(cacheCoverage = start)
+                val latest = if (start.reported > receipt.reported) start else receipt
+                record.copy(cacheCoverage = latest.copy(sent = maxOf(start.sent, receipt.sent)))
+            }
+            val snapshots = allAttempts.filterNot { it.cacheOnly }
+            val coverage = allAttempts.mapNotNull { it.cacheCoverage }.reduceOrNull { a, b -> a + b }
             val byModel = snapshots
                 .groupBy { it.modelId }
                 .map { (modelId, list) ->
@@ -557,6 +579,8 @@ fun agentThreadUsageOf(events: List<AgentEvent>): Map<String, AgentThreadUsage> 
                 requests = snapshots.sumOf { it.requests },
                 attempts = snapshots.size,
                 byModel = byModel,
+                cacheCoverage = coverage,
+                hasUntrackedCache = snapshots.any { it.cacheCoverage == null },
             )
         }
 }

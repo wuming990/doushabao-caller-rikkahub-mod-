@@ -1,0 +1,7 @@
+<resources>
+    <string name="generation_request_memory_shortage">準備這次回覆時手機記憶體不足。可以減少圖片數量、縮小圖片，或開新對話再試。</string>
+    <string name="chat_private_draft_loading">正在恢復本對話的草稿…</string>
+    <string name="chat_private_draft_not_saved">這份草稿暫未儲存到本機。</string>
+    <string name="chat_private_crop_copy_failed">這張裁剪後的圖片未能加入，請重新選擇並裁剪。</string>
+    <string name="chat_private_draft_retry">重新載入</string>
+</resources>

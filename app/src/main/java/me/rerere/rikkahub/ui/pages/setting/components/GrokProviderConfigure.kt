@@ -267,7 +267,7 @@ fun GrokProviderConfigure(
                 style = MaterialTheme.typography.titleMedium,
             )
             OutlinedButton(
-                onClick = { scope.launch { repository.refreshAll() } },
+                onClick = { scope.launch { refreshDisplayedAccounts({ repository.accounts.value.map { it.id } }, repository::refreshAll) { repository.refreshAccount(it) } } },
                 enabled = accounts.isNotEmpty(),
             ) {
                 Text(stringResource(R.string.grok_check_status))
@@ -288,14 +288,24 @@ fun GrokProviderConfigure(
                 )
             }
         } else {
-            accounts.forEach { account ->
+            AccountDisplayList(
+                pool = DisplayPool.Grok,
+                accounts = accounts,
+                id = { it.id },
+                currentAccounts = { repository.accounts.value },
+            ) { account, uniquelyIdentified ->
                 GrokAccountCard(
+                    uniquelyIdentified = uniquelyIdentified,
                     account = account,
                     onEnabledChange = { enabled ->
-                        scope.launch { repository.setEnabled(account.id, enabled) }
+                        scope.launch {
+                            if (repository.accounts.value.count { it.id == account.id } != 1) return@launch
+                            repository.setEnabled(account.id, enabled)
+                        }
                     },
                     onRefresh = {
                         scope.launch {
+                            if (repository.accounts.value.count { it.id == account.id } != 1) return@launch
                             runCatching { repository.refreshAccount(account.id) }
                                 .onFailure {
                                     toaster.show(
@@ -308,6 +318,7 @@ fun GrokProviderConfigure(
                     onReauthenticate = oauthManager::startLogin,
                     onDelete = {
                         scope.launch {
+                            if (repository.accounts.value.count { it.id == account.id } != 1) return@launch
                             repository.delete(account.id)
                             if (repository.accounts.value.isEmpty() && provider.enabled) {
                                 onEdit(provider.copy(enabled = false))
@@ -338,6 +349,7 @@ internal fun mergeGrokModels(existing: List<Model>, refreshed: List<Model>): Lis
 @Composable
 private fun GrokAccountCard(
     account: GrokAccount,
+    uniquelyIdentified: Boolean,
     onEnabledChange: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onReauthenticate: () -> Unit,
@@ -345,7 +357,7 @@ private fun GrokAccountCard(
 ) {
     var showDeleteConfirmation by remember { mutableStateOf(false) }
 
-    if (showDeleteConfirmation) {
+    if (showDeleteConfirmation && uniquelyIdentified) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirmation = false },
             title = { Text(stringResource(R.string.grok_remove_account_title)) },
@@ -397,6 +409,8 @@ private fun GrokAccountCard(
                     }
                 }
                 Switch(
+                    modifier = Modifier.accountDragAction(),
+                    enabled = uniquelyIdentified,
                     checked = account.enabled,
                     onCheckedChange = onEnabledChange,
                 )
@@ -490,13 +504,13 @@ private fun GrokAccountCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
             ) {
-                TextButton(onClick = onRefresh) {
+                TextButton(modifier = Modifier.accountDragAction(), enabled = uniquelyIdentified, onClick = onRefresh) {
                     Text(stringResource(R.string.grok_refresh))
                 }
-                TextButton(onClick = onReauthenticate) {
+                TextButton(modifier = Modifier.accountDragAction(), onClick = onReauthenticate) {
                     Text(stringResource(R.string.grok_reauthenticate))
                 }
-                TextButton(onClick = { showDeleteConfirmation = true }) {
+                TextButton(modifier = Modifier.accountDragAction(), enabled = uniquelyIdentified, onClick = { showDeleteConfirmation = true }) {
                     Text(
                         stringResource(R.string.delete),
                         color = MaterialTheme.colorScheme.error,

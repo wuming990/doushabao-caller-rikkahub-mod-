@@ -33,9 +33,11 @@ internal fun CompactActivityBar(
     group: CompactActivitySummary?,
     onExpandAgents: () -> Unit,
     onExpandGroup: () -> Unit,
+    closedAgentCount: Int,
+    onShowClosedAgentTasks: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (agents == null && group == null) return
+    if (agents == null && group == null && closedAgentCount == 0) return
 
     Row(
         modifier = modifier
@@ -48,6 +50,16 @@ internal fun CompactActivityBar(
             CompactActivityChip(
                 summary = it,
                 onClick = onExpandAgents,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+        }
+        if (closedAgentCount > 0) {
+            CompactActivityChip(
+                summary = CompactActivitySummary(
+                    label = "已结束任务 $closedAgentCount",
+                    contentDescription = "子代理已结束任务：$closedAgentCount 个已收起。点按查看记录",
+                ),
+                onClick = onShowClosedAgentTasks,
                 modifier = Modifier.weight(1f, fill = false),
             )
         }

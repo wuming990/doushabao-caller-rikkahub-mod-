@@ -16,6 +16,7 @@ export interface DisplaySetting {
   showLineNumbers: boolean;
   sendOnEnter: boolean;
   enableAutoScroll: boolean;
+  chatScrollMode: "pin_message" | "follow_reply";
   fontSizeRatio: number;
   pasteLongTextAsFile: boolean;
   pasteLongTextThreshold: number;

@@ -9,6 +9,7 @@
     <include .../>
     <exclude .../>
     -->
+    <exclude domain="sharedpref" path="account_card_display_order.xml" />
   </cloud-backup>
   <!--
   <device-transfer>
@@ -16,4 +17,7 @@
       <exclude .../>
   </device-transfer>
   -->
+  <device-transfer>
+    <exclude domain="sharedpref" path="account_card_display_order.xml" />
+  </device-transfer>
 </data-extraction-rules>

@@ -167,7 +167,7 @@ class AgentReportTruncationTest {
         val backend = source(backendPath)
         assertTrue(
             "必须先剥标记再压空行",
-            backend.contains("val payload = normalizeAgentReportText(extractAgentReportPayload(rawFinalText))"),
+            backend.contains("val payload = normalizeAgentReportText(extractAgentReportPayload(agentReportTextForReadout(carriedText, freshText, rawFinalText)))"),
         )
         assertTrue(
             "必须尝试结构化解析",

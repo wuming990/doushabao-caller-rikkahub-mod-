@@ -108,9 +108,27 @@ class AgentModelFallbackTest {
             "已经产出内容就不许换模型（否则报告会被拼错）",
             backend.contains("if (e.producedOutput) throw e.failure"),
         )
-        assertTrue(
-            "producedOutput 必须由真实产出决定",
-            backend.contains("producedOutput = messageFirstSeen.isNotEmpty() || emittedToolEvents.isNotEmpty()"),
+        // v1058: compare the complete set of evidence in the failure actually thrown, not
+        // its textual operand order. A literal true or a missing old signal must still fail.
+        val throwSites = Regex("""(?m)^[ \t]*throw[ \t]+AgentAttemptFailure\s*\(""").findAll(backend).toList()
+        assertEquals("必须找到唯一的真实失败抛出点", 1, throwSites.size)
+        val tail = backend.substring(throwSites.single().range.last + 1)
+        var depth = 1
+        val end = tail.indexOfFirst { c ->
+            if (c == '(') depth++ else if (c == ')') depth--
+            depth == 0
+        }
+        assertTrue("不能截断失败对象的实际参数", end >= 0)
+        val arguments = tail.substring(0, end)
+        val prefix = Regex("""^\s*failure\s*=\s*e\s*,\s*producedOutput\s*=\s*""").find(arguments)
+        assertTrue("必须检查传给失败对象的 producedOutput", prefix != null)
+        val evidence = arguments.substring(requireNotNull(prefix).range.last + 1).trim().removeSuffix(",")
+            .split("||").map { it.trim().replace(Regex("""\s+"""), " ") }
+        assertEquals(
+            "producedOutput 只能由真实消息、工具事件或已产出后被中断决定",
+            listOf("messageFirstSeen.isNotEmpty()", "emittedToolEvents.isNotEmpty()",
+                "e is me.rerere.ai.provider.CodexChildInterrupted").sorted(),
+            evidence.sorted(),
         )
     }
 

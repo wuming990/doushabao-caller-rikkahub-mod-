@@ -1,0 +1,7 @@
+<resources>
+    <string name="generation_request_memory_shortage">Not enough memory to prepare this reply. Try fewer or smaller images, or start a new conversation.</string>
+    <string name="chat_private_draft_loading">Restoring this conversation’s draft…</string>
+    <string name="chat_private_draft_not_saved">This draft could not be saved locally.</string>
+    <string name="chat_private_crop_copy_failed">Could not add this cropped image. Please select and crop it again.</string>
+    <string name="chat_private_draft_retry">Try again</string>
+</resources>

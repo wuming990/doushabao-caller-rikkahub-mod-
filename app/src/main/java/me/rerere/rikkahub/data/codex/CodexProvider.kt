@@ -58,7 +58,10 @@ class CodexProvider(
     private val credentials = CodexAccountCredentials(repository)
 
     private val chatGpt: ChatGPTProvider by lazy {
-        ChatGPTProvider(usageAwareClient(), credentials)
+        ChatGPTProvider(usageAwareClient(), credentials).apply {
+            // v1058: login already supplied the correct bearer; the API-key roulette must not erase it.
+            agentCredentialsFor = { cache -> CodexAgentRequestCredentials(repository, cache.accountPin, scope) }
+        }
     }
 
     // v1044/v1045 曾增加的实验通道已按用户要求于 v1046 撤下。
@@ -111,9 +114,13 @@ class CodexProvider(
      * 外加补一个缺失的 Content-Type，避免个别响应被 OkHttp 当成普通文本而不是 SSE。
      */
     private fun usageAwareClient(): OkHttpClient = client.newBuilder()
+        .addNetworkInterceptor(repository::stampCodexHeaderArrival)
         .addInterceptor { chain ->
             // v1052: outer interceptor sees the final authenticated response and its ACTUAL credential.
-            val response = chain.proceed(chain.request())
+            val original=chain.request()
+            val arrival=if (original.tag(me.rerere.ai.provider.CodexRequestCredentialSource::class.java) != null) CodexAccountRepository.HeaderArrival() else null
+            val physical=if (arrival == null) original else original.newBuilder().tag(CodexAccountRepository.HeaderArrival::class.java,arrival).build()
+            val response = chain.proceed(physical)
             val request = response.request
             // v1009：按 `ChatGPT-Account-ID` 找账号，比按 token 找稳 —— token 刷新后
             // 请求头里已经是新票，用旧票反查会找不到账号、额度条就不动了（自查发现的退化）。
@@ -127,7 +134,12 @@ class CodexProvider(
                     it.accessToken == credential && (accountId == null || it.chatgptAccountId == accountId)
                 }.singleOrNull()
             }
-            if (account != null) {
+            val child = request.tag(me.rerere.ai.provider.CodexRequestCredentialSource::class.java) as? CodexAgentRequestCredentials
+            if (child != null) {
+                // Only capture the physical request's return here. Do not wait for Room, the
+                // credential pool or another HTTP request while a networking slot is occupied.
+                child.observe(token, accountId, response.code, parseCodexUsage(response.headers), arrival?.sequence)
+            } else if (account != null) {
                 parseCodexUsage(response.headers)?.let { usage ->
                     scope.launch { repository.updateUsage(account.id, usage) }
                 }
@@ -139,7 +151,15 @@ class CodexProvider(
                 val retriedUnauthorized = response.priorResponse != null &&
                     generateSequence(response.priorResponse) { it.priorResponse }.any { it.code == 401 }
                 if (response.code == 401 && retriedUnauthorized) {
-                    scope.launch { repository.markInvalid(account.id, token) }
+                    // This client serves both catalog GETs and model generation POST /responses.
+                    // The original AND final operation must be generation; never infer it from
+                    // error prose, a hostname, or a redirect from another operation.
+                    val generation = original.method == "POST" && request.method == "POST" &&
+                        original.url.pathSegments.lastOrNull() == "responses" && original.url.encodedPath == request.url.encodedPath
+                    scope.launch {
+                        if (generation && token != null) repository.markGenerationInvalid(account.id, token)
+                        else repository.markInvalid(account.id, token)
+                    }
                 }
             }
             if (response.isSuccessful && response.header("Content-Type") == null) {

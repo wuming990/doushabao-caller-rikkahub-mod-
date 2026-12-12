@@ -135,7 +135,37 @@ class ChatGPTProviderTest {
         val models = provider.listModels(ProviderSetting.ChatGPT())
 
         assertEquals(listOf("gpt-6.2-astra"), models.map { it.modelId })
-        assertEquals("0.170.0", requestedVersion)
+        assertEquals("0.177.3", requestedVersion)
+    }
+
+    @Test
+    fun `catalog requests a 6_3 capable version and keeps the returned account list`() = runBlocking {
+        val requests = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests += request.url.encodedPath
+            val version = request.url.queryParameter("client_version").orEmpty()
+            // v1060：本地模拟版本分流，不代表账号一定获发 6.3。第二次同版本只返回旧型号。
+            val eligible = version == "0.177.3" && requests.size == 1
+            val body = if (eligible) {
+                """{"models":[{"slug":"gpt-6.3-astra","visibility":"list","display_name":"GPT-6.3 Astra","supported_reasoning_levels":[{"effort":"max"}]},{"slug":"hidden","visibility":"hide"}]}"""
+            } else {
+                """{"models":[{"slug":"gpt-6.2-astra","visibility":"list"}]}"""
+            }
+            Response.Builder().request(request).protocol(Protocol.HTTP_2).code(200)
+                .message("OK").body(body.toResponseBody()).build()
+        }.build()
+        val provider = ChatGPTProvider(client) { _, _ ->
+            OAuthCredential(accessToken = "local-test-only", refreshToken = "unused")
+        }
+        val setting = ProviderSetting.ChatGPT()
+        val first = provider.listModels(setting)
+        val second = provider.listModels(setting)
+        assertEquals(listOf("gpt-6.3-astra"), first.map { it.modelId })
+        assertEquals("GPT-6.3 Astra", first.single().displayName)
+        assertTrue(ModelAbility.REASONING in first.single().abilities)
+        assertEquals(listOf("gpt-6.2-astra"), second.map { it.modelId })
+        assertEquals(listOf("/backend-api/codex/models", "/backend-api/codex/models"), requests)
     }
 
     @Test

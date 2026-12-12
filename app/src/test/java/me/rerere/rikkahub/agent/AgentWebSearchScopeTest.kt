@@ -220,7 +220,7 @@ class AgentWebSearchScopeTest {
     fun `必须先装配再从装配结果取工具名喂说明书`() {
         val backend = source(backendPath)
         val assembleAt = backend.indexOf(
-            "val tools: List<Tool> = buildAgentTools(thread, settings, webSearchEnabled, mcpCapability.tools)",
+            "val tools: List<Tool> = buildAgentTools(thread, settings, webSearchEnabled, mcpCapability.tools, followUpMcp)",
         )
         val namesAt = backend.indexOf("val webSearchToolNames = tools.map { it.name }")
         val messagesAt = backend.indexOf("val messages = buildAgentInputMessages(")

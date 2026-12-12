@@ -35,6 +35,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import me.rerere.rikkahub.agent.runtime.runWorkspaceCheckedPlugin
 import org.junit.Test
 import java.io.File
 import java.time.Instant
@@ -1662,11 +1663,12 @@ class AgentMcpAccessTest {
         serverId: Uuid = serverA,
         toolName: String = "lookup",
         allowed: Boolean = true,
+        scopeCheck: (suspend () -> Boolean)? = null,
     ): GuardProbe = runBlocking {
         var calls = 0
         var seen = ""
         var seenArgs = ""
-        val out = runAgentMcpToolGuarded(
+        val out = runWorkspaceCheckedPlugin(scopeCheck) { runAgentMcpToolGuarded(
             servers = servers,
             serverId = serverId,
             toolName = toolName,
@@ -1679,13 +1681,57 @@ class AgentMcpAccessTest {
                 seenArgs = passedArgs.toString()
                 listOf(UIMessagePart.Text("EXECUTED"))
             },
-        )
+        ) }
         GuardProbe(
             text = out.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text },
             calls = calls,
             seen = seen,
             seenArgs = seenArgs,
         )
+    }
+
+    @Test fun aPreparedFollowUpUsesCurrentConversationSelectionAndPolicyWhenSending() = runBlocking {
+        for (change in listOf("unchanged", "unselect", "off", "approval", "removed assistant", "different assistant", "cancel")) {
+            var live = settingsWith(allowAgentMcp=true).copy(mcpServers=listOf(serverWith(serverB,"orders", tools=listOf(toolOf("lookup")))))
+            var conv = conversationWith(ConversationConfig(mcpServers=setOf(serverB))) // assistant alone selected A
+            var calls = 0
+            val outcome = runCatching {
+                me.rerere.rikkahub.agent.runtime.runCheckedFollowUpMcp(assistant.id, serverB, "lookup", { inspect -> inspect(live, conv); true }) {
+                    me.rerere.rikkahub.data.ai.mcp.dispatchPreparedMcp(prepare = {
+                        when (change) {
+                            "unselect" -> conv = conv.copy(config=ConversationConfig(mcpServers=emptySet()))
+                            "off" -> live = live.copy(allowAgentMcp=false)
+                            "approval" -> live = live.copy(mcpServers=listOf(serverWith(serverB,"orders",tools=listOf(toolOf("lookup", approval=true)))))
+                            "removed assistant" -> live = live.copy(assistants=emptyList())
+                            "different assistant" -> conv = conv.copy(assistantId=Uuid.random())
+                            "cancel" -> throw kotlinx.coroutines.CancellationException("fixture")
+                        }; Unit
+                    }) { calls++; listOf(UIMessagePart.Text("sent")) }
+                }
+            }
+            if (change == "cancel") assertTrue(outcome.exceptionOrNull() is kotlinx.coroutines.CancellationException) else outcome.getOrThrow()
+            assertEquals(change, if (change=="unchanged") 1 else 0, calls)
+        }
+    }
+
+    @Test fun aPreparedClientFromAnotherEndpointCannotReceiveTheFollowUp() = runBlocking {
+        val old=serverWith(serverB,"orders",url="https://a.invalid/mcp",tools=listOf(toolOf("lookup")))
+        val replacement=serverWith(serverB,"orders",url="https://b.invalid/mcp",tools=listOf(toolOf("lookup")))
+        val conv=conversationWith(ConversationConfig(mcpServers=setOf(serverB)))
+        var live=settingsWith(allowAgentMcp=true).copy(mcpServers=listOf(old));var sent=0
+        me.rerere.rikkahub.agent.runtime.runCheckedFollowUpMcp(assistant.id,serverB,"lookup",{inspect->inspect(live,conv);true}) {
+            me.rerere.rikkahub.data.ai.mcp.dispatchPreparedMcp(prepare={live=live.copy(mcpServers=listOf(replacement));old}, actualTarget={it}) { sent++; emptyList() }
+        };assertEquals(0,sent)
+        me.rerere.rikkahub.agent.runtime.runCheckedFollowUpMcp(assistant.id,serverB,"lookup",{inspect->inspect(live,conv);true}) {
+            me.rerere.rikkahub.data.ai.mcp.dispatchPreparedMcp(prepare={replacement}, actualTarget={it}) { sent++; emptyList() }
+        };assertEquals(1,sent)
+    }
+    @Test fun movedWorkspaceDoesNotSendTheFollowUpPluginRequest() {
+        val servers=listOf(serverWith(serverA,"orders",tools=listOf(toolOf("lookup"))))
+        val original="A"; var live="A"; val stillInOriginalWorkspace={live==original}
+        live="B";assertFalse(stillInOriginalWorkspace())
+        val probe=probeGuarded(servers,selected=setOf(serverA),allowed=true,scopeCheck={stillInOriginalWorkspace()})
+        assertEquals("rebound follow-up must not call the external service",0,probe.calls)
     }
 
     @Test

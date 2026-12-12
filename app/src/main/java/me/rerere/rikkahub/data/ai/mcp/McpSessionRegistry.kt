@@ -134,20 +134,29 @@ internal class McpSessionRegistry(
         }
     }
 
-    suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): CallToolResult {
+    suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): CallToolResult = dispatchPreparedMcp(prepare = {
         val session = sessions[serverId]
             ?: throw McpClientUnavailableException("No MCP session for server $serverId")
         val freshConfig = oauthCoordinator.ensureFreshToken(session.config)
         if (!hasSameConnectionParameters(session.connectedConfig, freshConfig)) {
             session.config = freshConfig
+            currentCoroutineContext()[McpDispatchPermit]?.verify()
             addClient(freshConfig)
         }
 
-        val sdkClient = session.client
-            ?: throw McpClientUnavailableException("MCP client $serverId is not connected")
-        val config = session.connectedConfig ?: session.config
+        if (currentCoroutineContext()[McpDispatchPermit] != null) {
+            // Capture one coherent client/target pair; never use desired config as proof of where the client connected.
+            session.lifecycleMutex.withLock {
+                val actual = session.connectedConfig ?: throw McpDispatchDenied()
+                (session.client ?: throw McpDispatchDenied()) to actual
+            }
+        } else {
+            val sdkClient = session.client ?: throw McpClientUnavailableException("MCP client $serverId is not connected")
+            sdkClient to (session.connectedConfig ?: session.config)
+        }
+    }, actualTarget = { it.second }) { (sdkClient, config) ->
         Log.i(TAG, "Calling tool $toolName on $serverId (${config.commonOptions.name})")
-        return try {
+        try {
             sdkClient.callTool(
                 request = CallToolRequest(
                     params = CallToolRequestParams(name = toolName, arguments = args),

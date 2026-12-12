@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.service
 
+import me.rerere.rikkahub.ui.hooks.ChatDraftEditors
 import android.app.Application
 import android.content.Context
 import android.os.SystemClock
@@ -415,6 +416,7 @@ class ChatService(
     private val geminiSearchClient: GeminiSearchClient,
     // 官方 3.1.2：后台命令的生命周期与完成通知
     private val backgroundShellManager: BackgroundShellManager,
+    private val draftEditors: ChatDraftEditors,
 ) {
     // workspace 系统提示注入 (依赖 workspaceRepository, 故在类内构造)
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository)
@@ -561,6 +563,28 @@ class ChatService(
     // 生成完成流
     private val _generationDoneFlow = MutableSharedFlow<Uuid>()
     val generationDoneFlow: SharedFlow<Uuid> = _generationDoneFlow.asSharedFlow()
+
+    // v1057: an explicit user deletion owns both the old row and the private draft record.
+    // Mark before the DB commit so cold startup cannot mistake an interrupted delete for a new scratchpad.
+    suspend fun deleteWithDraftBoundary(id: Uuid, deleteRow: suspend () -> Unit) = draftEditors.withinConfirmedDeletion {
+        withContext(NonCancellable) {
+            draftEditors.markDeleting(id)
+            try { deleteRow() }
+            catch (failure: Exception) {
+                // If it actually committed, keep the marker for recovery; never re-admit a deleted draft.
+                try { if (conversationRepo.existsConversationById(id)) draftEditors.unmarkDeleting(id) }
+                catch (probe: Exception) { failure.addSuppressed(probe) }
+                throw failure
+            }
+            clearDeletedDraft(id)
+        }
+    }
+
+    private suspend fun clearDeletedDraft(id: Uuid) {
+        try { draftEditors.discard(id) }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (failure: Exception) { Log.w(TAG, "Could not remove private draft: ${failure.javaClass.simpleName}") }
+    }
 
     fun cleanup() = runCatching { sessionManager.cleanup() }
 
@@ -4406,7 +4430,10 @@ class ChatService(
             sessionManager.get(conversationId)?.inbox?.pause()
 
             it.printStackTrace()
-            addError(it, conversationId, title = context.getString(R.string.error_title_generation))
+            val displayError = if (it is OutOfMemoryError) IllegalStateException(
+                context.getString(R.string.generation_request_memory_shortage), it,
+            ) else it
+            addError(displayError, conversationId, title = context.getString(R.string.error_title_generation))
             Logging.log(TAG, "handleMessageComplete: $it")
             Logging.log(TAG, it.stackTraceToString())
         }.onSuccess {
@@ -5539,7 +5566,9 @@ class ChatService(
     suspend fun deleteConversation(conversationId: Uuid) {
         // v1024：所有公开删除入口在删库前先取消并等待对应手动压缩 + 释放讨论群运行态。
         releaseGroupStateOnDelete(conversationId)
-        conversationRepo.getConversationById(conversationId)?.let { conversationRepo.deleteConversation(it) }
+        deleteWithDraftBoundary(conversationId) {
+            conversationRepo.getConversationById(conversationId)?.let { conversationRepo.deleteConversation(it) }
+        }
         // 官方 3.1.2：后台命令随会话一起终止；撤销删除不会恢复它们，终止等宽限期，不阻塞删除
         appScope.launch { backgroundShellManager.killConversation(conversationId) }
     }
@@ -5557,10 +5586,13 @@ class ChatService(
         conversationRepo.getConversationsOfAssistant(assistantId).first().forEach {
             // v1024：按各自对话取消，不能误停其他助手或未删除的对话。
             releaseGroupStateOnDelete(it.id)
-            conversationRepo.deleteConversation(it)
+            deleteWithDraftBoundary(it.id) { conversationRepo.deleteConversation(it) }
             killBackgroundTasks(it.id)
         }
     }
+
+    internal fun peekAgentConversationMetadata(id: Uuid): Conversation? = sessionManager.get(id)
+        ?.takeIf { it.isInitialized }?.state?.value?.copy(messageNodes = emptyList())
 
     /** v323：官方 Web 路由需要的只读取会话入口。 */
     suspend fun getConversation(conversationId: Uuid): Conversation? =

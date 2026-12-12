@@ -161,6 +161,7 @@ val appModule = module {
             agentThreadManager = get(),
             geminiSearchClient = get(),
             backgroundShellManager = get(),
+            draftEditors = get(),
         )
     }
 

@@ -93,9 +93,9 @@ internal class SshConnection private constructor(
     }
 
     /** 确保远程目录存在, 每条连接对同一目录只检查一次 */
-    fun ensureDir(dir: String) {
+    fun ensureDir(dir: String, beforeFileAttempt: (() -> Unit)? = null) {
         if (dir in ensuredDirs) return
-        sftp { it.mkdirs(dir) }
+        sftp { beforeFileAttempt?.invoke(); it.mkdirs(dir, beforeFileAttempt) }
         ensuredDirs += dir
     }
 
@@ -525,13 +525,15 @@ internal fun Throwable.isInterruption(): Boolean = generateSequence(this) { it.c
 }
 
 /** 逐级创建目录, 已存在的跳过 */
-internal fun ChannelSftp.mkdirs(dir: String) {
+internal fun ChannelSftp.mkdirs(dir: String, before: (() -> Unit)? = null) {
     var current = ""
     dir.split('/').filter { it.isNotEmpty() }.forEach { segment ->
         current += "/$segment"
+        before?.invoke()
         val attrs = statOrNull(current)
         if (attrs == null) {
             // mkdir 不做通配符展开, 传原始路径
+            before?.invoke()
             mkdir(current)
         } else if (!attrs.isDir) {
             throw IOException("Not a directory: $current")

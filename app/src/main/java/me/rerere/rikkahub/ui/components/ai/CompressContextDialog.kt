@@ -302,6 +302,8 @@ fun CompressContextDialog(
                     } else {
                         onConfirm(additionalPrompt, modelSource, customPrompt)
                     }
+                    // v1057: the service owns the job; confirm returns immediately to the chat.
+                    onDismiss()
                 }) {
                     Text(stringResource(R.string.confirm))
                 }

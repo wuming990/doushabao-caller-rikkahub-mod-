@@ -7,8 +7,20 @@ import androidx.room.Query
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
+// The local cursor is an internal event keyed by thread. Old installations have no cursor.
+// Joining by primary key avoids scanning historical messages/usage on an ordinary row read.
+data class AgentObservedRow(@androidx.room.Embedded val entry: AgentThreadEntity, val cursor: String?)
+private const val OBSERVED_ROW = "SELECT t.*, c.detail AS cursor FROM agent_threads t LEFT JOIN agent_events c " +
+    "ON c.id = 'v1055:cursor:' || t.id AND c.thread_id = t.id AND c.type = 'LOCAL_THREAD_CURSOR' "
+
 @Dao
 interface AgentThreadDao {
+
+    @Query(OBSERVED_ROW + "WHERE t.id = :threadId")
+    suspend fun observedThread(threadId: String): AgentObservedRow?
+
+    @Query(OBSERVED_ROW + "WHERE t.conversation_id = :conversationId ORDER BY t.created_at ASC")
+    suspend fun observedThreads(conversationId: String): List<AgentObservedRow>
 
     @Insert
     suspend fun insertThread(thread: AgentThreadEntity)
@@ -65,11 +77,41 @@ interface AgentThreadDao {
      * 不排除的话它会混进详情页的「工具调用轨迹（N 项动作）」把计数虚报，
      * 还会被 agentPhaseText 当成最近一次阶段读出来（界面写着写着变成「TOKEN_USAGE」）。
      */
+    // v1055：FOLLOW_UP_TURN 单独显示为历史报告，不进普通轨迹。
     @Query(
         "SELECT * FROM agent_events WHERE thread_id = :threadId " +
-            "AND type NOT IN ('RESUME_CHECKPOINT', 'TOKEN_USAGE') ORDER BY created_at ASC"
+            "AND type NOT IN ('RESUME_CHECKPOINT', 'TOKEN_USAGE') " +
+            "AND type != 'FOLLOW_UP_TURN' AND type != 'LOCAL_THREAD_CURSOR' AND type != 'CODEX_AGENT_BINDING' ORDER BY created_at ASC"
     )
     fun eventsFlow(threadId: String): Flow<List<AgentEventEntity>>
+
+    @Query("SELECT detail FROM agent_events WHERE id = :eventId AND thread_id = :threadId AND type = 'CODEX_AGENT_BINDING'")
+    suspend fun codexBinding(threadId: String, eventId: String): String?
+
+    @Query("SELECT detail FROM agent_events WHERE thread_id = :threadId AND type = 'FOLLOW_UP_TURN' ORDER BY id ASC")
+    fun followUpTurnDetailsFlow(threadId: String): Flow<List<String>>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM agent_events WHERE id = :eventId AND thread_id = :threadId AND type = 'FOLLOW_UP_MCP_PAUSED')")
+    suspend fun followUpMcpPaused(threadId: String, eventId: String): Boolean
+
+    @Query("SELECT COUNT(*) FROM agent_events WHERE thread_id = :threadId AND type = 'FOLLOW_UP_TURN'")
+    suspend fun followUpTurnCount(threadId: String): Int
+
+    /** 同一轮只能插入一次，不能走普通事件的 REPLACE。 */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertFollowUpTurn(event: AgentEventEntity): Long
+
+    @Query(
+        "DELETE FROM agent_events WHERE thread_id = :threadId AND type = 'FOLLOW_UP_TURN' " +
+            "AND id = :eventId AND detail = :detail"
+    )
+    suspend fun deleteFollowUpTurn(threadId: String, eventId: String, detail: String): Int
+
+    @Query(
+        "SELECT detail FROM agent_events WHERE thread_id = :threadId " +
+            "AND type = 'RESUME_CHECKPOINT' AND id = :checkpointId"
+    )
+    suspend fun followUpCheckpoint(threadId: String, checkpointId: String): String?
 
     /**
      * v1032：某段对话下所有子代理的 token 用量事件。

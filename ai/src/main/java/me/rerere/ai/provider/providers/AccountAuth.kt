@@ -37,6 +37,15 @@ internal suspend fun Request.Builder.configureAccountAuth(
     tag(AccountRequestTag::class.java, AccountRequestTag(setting, applyHeaders))
 }
 
+/** No generic authenticator tag for a scoped Codex child. Its one same-account refresh runs
+ * after the 401 stream releases its dispatcher slot; ordinary requests retain the old path. */
+internal fun Request.Builder.configureCodexAgentAuth(setting: ProviderSetting.Account, customHeaders: List<CustomHeader>,
+        source: me.rerere.ai.provider.CodexRequestCredentialSource, credential: OAuthCredential, applyHeaders: AccountHeaders) {
+    headers(setting.mergeCustomHeaders(customHeaders))
+    applyCredential(credential, applyHeaders)
+    tag(me.rerere.ai.provider.CodexRequestCredentialSource::class.java, source)
+}
+
 private fun Request.Builder.applyCredential(credential: OAuthCredential, applyHeaders: AccountHeaders) {
     header("Authorization", "Bearer ${credential.accessToken}")
     applyHeaders(credential)

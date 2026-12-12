@@ -2,6 +2,7 @@ package me.rerere.rikkahub.di
 
 import android.content.Context
 import androidx.room.Room
+import androidx.room.withTransaction
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
@@ -60,6 +61,7 @@ val agentModule = module {
 
     single {
         val settingsStore: me.rerere.rikkahub.data.datastore.SettingsStore = get()
+        val mainDatabase: me.rerere.rikkahub.data.db.AppDatabase = get()
         val manager = AgentThreadManager(
             repository = get(),
             backend = GenerationAgentBackend(
@@ -70,6 +72,10 @@ val agentModule = module {
                 conversationRepository = get(),
                 // v1027：只在「允许子代理调用 MCP」开关打开时才会被用到；关着时不碰。
                 mcpManager = get(),
+                cacheWriteScope = get(),
+                // Resolved lazily: ChatService itself depends on the agent manager.
+                bindingReadTransaction = { read -> mainDatabase.withTransaction { read() } },
+                liveConversationById = { id -> get<me.rerere.rikkahub.service.ChatService>().peekAgentConversationMetadata(id) },
             ),
             scope = get(),
             maxConcurrent = 4,

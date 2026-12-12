@@ -76,8 +76,10 @@ class SshConnectionPool(
         id: String,
         config: SshConnectionConfig,
         retry: Boolean,
+        beforeAttempt: (() -> Unit)? = null,
         block: (SshConnection) -> T,
     ): T {
+        beforeAttempt?.invoke()
         val pooled = acquire(id, config)
         return try {
             block(pooled.connection)
@@ -87,6 +89,7 @@ class SshConnectionPool(
             if (pooled.connection.isConnected && !channelFailed) throw e
             evict(id, pooled)
             if (!retry && !channelFailed) throw e
+            beforeAttempt?.invoke()
             val retried = acquire(id, config)
             try {
                 block(retried.connection)

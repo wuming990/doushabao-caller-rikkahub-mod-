@@ -304,8 +304,8 @@ class V1034UpstreamMergeGuardTest {
         // v1038：新增RT/JSON导入，继续递增覆盖安装版本。
         // v1039：Codex 模型目录与子代理外层用量，递增覆盖安装版本。
         // v1040：子代理共享思考等级，递增覆盖安装版本。
-        assertTrue("versionCode 必须升到 1053", gradle.contains("versionCode = 1053"))
-        assertTrue("versionName 必须是 3.3.1-mod49", gradle.contains("versionName = \"3.3.1-mod49\""))
+        assertTrue("versionCode 必须升到 1060", gradle.lineSequence().any { it.trim() == "versionCode = 1060" })
+        assertTrue("versionName 必须是 3.3.4-mod56", gradle.lineSequence().any { it.trim() == "versionName = \"3.3.4-mod56\"" })
         assertTrue("applicationId 不许变（与官方共存、可覆盖安装的前提）",
             gradle.contains("applicationId = \"me.rerere.rikkahub.mod\""))
     }
@@ -320,8 +320,8 @@ class V1034UpstreamMergeGuardTest {
 
     @Test
     fun `v1034 GPT思考卡片必须与上游3_3_1逐字节一致`() {
-        val upstream = File(repoRoot, "../rikkahub-3.3.1/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessageCot.kt")
-        assumeTrue("本机没有官方 3.3.1 基线，跳过（该检查要求基线目录在旁边）", upstream.exists())
+        val upstream = File(repoRoot, "../rikkahub-3.3.4/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessageCot.kt")
+        assumeTrue("本机没有官方 3.3.4 基线，跳过（该检查要求基线目录在旁边）", upstream.exists())
         val ours = File(repoRoot, "app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessageCot.kt")
         assertTrue("红线：思考卡片不许我们自己动", ours.readBytes().contentEquals(upstream.readBytes()))
     }

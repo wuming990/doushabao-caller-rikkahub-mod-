@@ -10,6 +10,44 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class V1051GeminiLoginCommitTest {
+    // v1060：旧配置没有试用字段也能打开；测试通过设置序列化边界进入，无真实登录信息。
+    private val trialJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    private fun trialDraft(value: Boolean? = null): ProviderSetting.GeminiWeb {
+        val flag = value?.let { ",\"useNewWebRequest\":$it" }.orEmpty()
+        return trialJson.decodeFromString(
+            ProviderSetting.GeminiWeb.serializer(), """{"name":"test","cookie":"fake-old"$flag}""",
+        )
+    }
+
+    private fun trialSaved(value: ProviderSetting.GeminiWeb): Boolean {
+        val format = trialJson
+        val encoded = format.encodeToString(ProviderSetting.serializer(), value)
+        val decoded = format.decodeFromString(ProviderSetting.serializer(), encoded) as ProviderSetting.GeminiWeb
+        val result = format.encodeToJsonElement(ProviderSetting.GeminiWeb.serializer(), decoded) as kotlinx.serialization.json.JsonObject
+        return (result["useNewWebRequest"] as? kotlinx.serialization.json.JsonPrimitive)?.content == "true"
+    }
+
+    @Test fun `v1060 old settings default off and model edits preserve an enabled trial`() {
+        assertFalse(trialSaved(trialDraft()))
+        assertFalse(trialSaved(trialDraft(false)))
+        val edited = trialDraft(true).copyProvider(name = "renamed") as ProviderSetting.GeminiWeb
+        assertTrue(trialSaved(edited))
+    }
+
+    @Test fun `v1060 login saves only the account and preserves enabled and disabled drafts independently`() {
+        for (saved in listOf(false, true)) {
+            val previous = trialDraft(saved)
+            val edited = trialDraft(!saved).copy(id = previous.id)
+            val verified = edited.copy(cookie = "fake-new")
+            val active = mergeVerifiedGeminiWebLogin(listOf(previous), verified).single() as ProviderSetting.GeminiWeb
+            assertEquals(saved, trialSaved(active))
+            val draft = rebaseGeminiWebLoginDraft(edited, previous, active)
+            assertEquals(!saved, trialSaved(draft)); assertEquals("fake-new", draft.cookie)
+            assertEquals(!saved, trialSaved(rebaseGeminiWebLoginDraft(previous, previous, edited)))
+        }
+    }
+
     private fun candidate() = ProviderSetting.GeminiWeb(
         cookie = "__Secure-1PSID=FAKE_NEW_SESSION; OSID=FAKE_NEW_HOST_SESSION",
         userAgent = "FAKE_NEW_BROWSER",

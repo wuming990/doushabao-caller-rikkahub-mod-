@@ -171,7 +171,10 @@ class GeminiWebProvider(
         val requestUuid = UUID.randomUUID().toString()
         // v1022: actually send the selected tier; previously every request was hardcoded to low=1.
         val thinkingWire = geminiWebThinkingWire(params.reasoningLevel, webModel.isArgonModel())
-        val fReq = buildFReq(prompt, webModel, requestUuid, thinkingWire, upload.references)
+        val fReq = buildFReq(
+            prompt, webModel, requestUuid, thinkingWire, upload.references,
+            useNewWebRequest = providerSetting.useNewWebRequest,
+        )
 
         val body = buildString {
             append("at=").append(java.net.URLEncoder.encode(session.at, "UTF-8"))
@@ -426,6 +429,7 @@ class GeminiWebProvider(
         requestUuid: String,
         thinkingWire: Int,
         fileData: JsonArray?,
+        useNewWebRequest: Boolean,
     ): String {
         val inner = arrayOfNulls<JsonElement>(81)
         inner[0] = buildJsonArray {
@@ -459,6 +463,12 @@ class GeminiWebProvider(
         inner[68] = JsonPrimitive(1)
         inner[79] = JsonPrimitive(model.number)
         inner[80] = JsonPrimitive(thinkingWire) // v1022: must match header thinking slot.
+
+        // v1060：参考 Gemini-API #385 / gpool #18，仅对目录最终编号 3、8 补数值 40。
+        // 不覆盖专用工具标记；不改模型、思考档或重试策略，也不额外发一遍做对照。
+        if (useNewWebRequest && (model.number == 3 || model.number == 8) && inner[49] == null) {
+            inner[49] = JsonPrimitive(40)
+        }
 
         val filled = inner.map { it ?: JsonNull }
         return buildJsonArray {

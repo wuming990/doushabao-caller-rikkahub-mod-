@@ -81,6 +81,8 @@ data class TextGenerationParams(
     // 我方 GoogleProvider 的两处生成请求仍不带它（v255 起自有一套换 key 请求构建），
     // 只有官方 InteractionsAPI 这条路在用。
     val sessionId: String? = Uuid.random().toString(),
+    // v1054: internal observer, never serialized in the request or a backup.
+    @kotlinx.serialization.Transient val agentCodexCache: CodexAgentCache? = null,
 )
 
 @Serializable

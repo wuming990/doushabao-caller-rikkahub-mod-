@@ -632,6 +632,13 @@
   <string name="setting_display_page_create_new_conversation_on_start_title">啟動時新建對話</string>
   <string name="setting_display_page_enable_auto_scroll_desc">AI 正在產生內容時，自動捲動至底部</string>
   <string name="setting_display_page_enable_auto_scroll_title">自動滾動</string>
+  <string name="setting_page_preferences_notification_battery_optimization">忽略電池最佳化</string>
+  <string name="setting_page_preferences_notification_battery_optimization_on">已允許。背景生成較不容易被系統停止</string>
+  <string name="setting_page_preferences_notification_battery_optimization_off">未允許。系統可能會為了節省電量而停止背景生成</string>
+  <string name="setting_display_page_chat_scroll_mode_title">傳送後</string>
+  <string name="setting_display_page_chat_scroll_mode_desc">讓您的訊息保持在頂端，或隨回覆一起捲動</string>
+  <string name="setting_display_page_chat_scroll_mode_pin">釘選我的訊息</string>
+  <string name="setting_display_page_chat_scroll_mode_follow">跟隨回覆</string>
   <string name="setting_display_page_enable_blur_effect_desc">在聊天輸入列啟用模糊效果</string>
   <string name="setting_display_page_enable_blur_effect_title">啟用模糊效果</string>
   <string name="setting_display_page_enable_latex_rendering_desc">使用 LaTeX 語法呈現數學表達式與公式</string>
@@ -1623,6 +1630,8 @@
   <string name="chat_message_usage_total_input">總輸入</string>
   <string name="chat_message_usage_total_cached">快取總計</string>
   <string name="chat_message_usage_total_output">總輸出</string>
+  <string name="chat_message_usage_reply_cost">本則預估花費</string>
+  <string name="chat_message_usage_price_missing">未設定價格</string>
   <string name="chat_message_usage_speed">速度</string>
   <string name="chat_message_usage_duration">時長</string>
   <string name="stats_page_usage_title">Token 使用量</string>

@@ -13,6 +13,8 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.agent.model.AgentModelChoice
 import me.rerere.rikkahub.agent.model.AgentReport
+import me.rerere.rikkahub.agent.model.canFollowUp
+import me.rerere.rikkahub.agent.model.savedCompletionUnknown
 import me.rerere.rikkahub.agent.model.AgentErrorKind
 import me.rerere.rikkahub.agent.model.AgentPipelineStage
 import me.rerere.rikkahub.agent.model.AgentRole
@@ -81,11 +83,13 @@ fun createAgentControlTools(
 ): List<Tool> = listOf(
     createSpawnTool(conversationId, manager, workspaceId, fullContextProvider, agentModelCatalog),
     createListAgentModelsTool(agentModelCatalog),
-    createWaitTool(manager),
+    createWaitTool(conversationId, manager),
+    // v1055：在原线程基于已保存的回答提新问题，按回执轮次取新答复。
+    createFollowUpTool(conversationId, manager),
     createListTool(conversationId, manager),
-    createSendMessageTool(manager),
-    createStopTool(manager),
-    createCloseTool(manager),
+    createSendMessageTool(conversationId, manager),
+    createStopTool(conversationId, manager),
+    createCloseTool(conversationId, manager),
     createResumeTool(conversationId, manager, agentModelCatalog),
     createPipelineTool(conversationId, manager, workspaceId, fullContextProvider, agentModelCatalog),
 )
@@ -385,7 +389,7 @@ private fun createSpawnTool(
     },
 )
 
-private fun createWaitTool(manager: AgentThreadManager) = Tool(
+private fun createWaitTool(conversationId: String, manager: AgentThreadManager) = Tool(
     name = "wait_agents",
     description = "Wait for one or more agent threads to finish and return their compressed reports. " +
         "Returns current status if timeout is reached.",
@@ -399,6 +403,9 @@ private fun createWaitTool(manager: AgentThreadManager) = Tool(
                         put("type", "string")
                         put("description", "A thread id returned by spawn_agent")
                     })
+                })
+                put("expected_turn", buildJsonObject {
+                    put("type", "integer"); put("description", "For a single thread, wait for exactly this turn_number from follow_up_agent, even if another turn has begun.")
                 })
                 put("timeout_seconds", buildJsonObject {
                     put("type", "integer")
@@ -418,7 +425,15 @@ private fun createWaitTool(manager: AgentThreadManager) = Tool(
         }
         val timeoutSeconds = params["timeout_seconds"]?.jsonPrimitive?.contentOrNull
             ?.toLongOrNull()?.coerceIn(1, 3600) ?: 600L
-        val threads = manager.awaitTerminal(threadIds, timeoutSeconds * 1000)
+        val rawTurn = params["expected_turn"]
+        val turn = (rawTurn as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+        if (rawTurn != null && (threadIds.size != 1 || turn == null || turn < 0)) return@Tool listOf(UIMessagePart.Text("{\"error\":\"expected_turn requires a single thread and a nonnegative turn number\"}"))
+        val currentNumbers = manager.ownedTurns(conversationId,threadIds)
+        val wanted = if (turn != null) currentNumbers.mapValues { turn } else currentNumbers
+        val views = manager.awaitPinnedTurns(conversationId,wanted,timeoutSeconds*1000).associateBy { it.thread.id }
+        val threads = views.values.map { it.thread }
+        val numbers = manager.matchingTurns(conversationId, threads)
+        val eligible = threads.filter { numbers.containsKey(it.id) && it.canFollowUp }.mapTo(hashSetOf()) { it.id }
         // v321：真实生效的续跑上限。必须在 buildJsonObject **之前**取好 ——
         // 那是个非挂起 lambda，挂起函数进不去；而且只有这里取对了，主模型看到的
         // 才是真数（回传裸常量的话永远是 8，会误判「快烧穿了」而提前接手）。
@@ -431,12 +446,20 @@ private fun createWaitTool(manager: AgentThreadManager) = Tool(
                             val report = AgentReport.decode(t.reportJson)
                             val conclusion = report?.conclusion ?: t.reportJson ?: ""
                             put("thread_id", t.id)
+                            wanted[t.id]?.let { put("turn_number", it) }
+                            putFollowUpAvailability(t.id in eligible && wanted[t.id] == numbers[t.id])
+                            val observation = views.getValue(t.id)
+                            val historical = observation.historical
+                            put("historical", historical)
                             put("status", t.status.name)
+                            if (t.savedCompletionUnknown) put("saved_completion", "unknown")
                             // v234：不再回传任务书全文。任务是主模型自己写的，没必要原样读回来；
                             // 实测 4 个线程查一次进度就白读几千字符的上下文额度。
                             put("task_preview", agentTaskPreview(t.task))
                             put("task_chars", t.task.length)
-                            put("conclusion", conclusion)
+                            val usable = t.canFollowUp
+                            put(if (usable || conclusion.isEmpty()) "conclusion" else "partial_conclusion", conclusion)
+                            if (!usable && conclusion.isNotEmpty()) put("report_state", "unfinished")
                             // v235：结构化四段现在会被真正填充（v234 之前三个列表恒为空），
                             // 分字段回传，主线可以只取带文件行号、能机械核对的 evidence，
                             // 而不取主观的 suggestions —— 用廉价模型跑子代理时尤其重要。
@@ -470,11 +493,11 @@ private fun createWaitTool(manager: AgentThreadManager) = Tool(
                             // v245：「多久没有新内容」是区分「还在稳定产出」和「已经卡住」的
                             // 唯一硬指标。此前主模型只能看到 status=RUNNING，于是要么白等到
                             // 超时、要么白重派一次（真机踩过）。
-                            manager.idleSecondsOrNull(t.id)?.let { idle -> put("idle_seconds", idle) }
+                            observation.idle?.let { idle -> put("idle_seconds", idle) }
                             // v245：它是不是马上会自己接着跑 —— 别把一条正要复活的线程当失败
-                            put("auto_resume_planned", manager.isAutoResumePlanned(t.id))
+                            put("auto_resume_planned", observation.auto)
                             // v236：审查位的通过与否，主模型据此决定是否接手
-                            report?.verdict?.takeIf { v -> v.isNotBlank() }?.let { v ->
+                            report?.verdict?.takeIf { v -> v.isNotBlank() && usable && !t.savedCompletionUnknown }?.let { v ->
                                 put("verdict", v)
                                 put("verdict_normalized", AgentVerdict.parse(v).name)
                             }
@@ -537,6 +560,16 @@ private fun agentTaskPreview(task: String): String {
  * 错误信息刻意分得细：`resume` 返回 null 的原因有好几种（不可续跑 / 已在跑 /
  * 达上限），全都回一句「失败」的话主模型没法决定下一步。
  */
+private fun expectedControlTurn(args: kotlinx.serialization.json.JsonObject, current: Int?): Int? {
+    if (current == null) return null
+    val supplied = args["expected_turn"] ?: return 0.takeIf { current == 0 }
+    return (supplied as? JsonPrimitive)?.contentOrNull?.toIntOrNull()?.takeIf { it == current }
+}
+
+private fun kotlinx.serialization.json.JsonObjectBuilder.putControlTurn() {
+    put("expected_turn", buildJsonObject { put("type","integer");put("description","Use the turn_number you saw in list_agents / wait_agents. Required after the first follow-up; stale operations do not start, stop or alter another turn.") })
+}
+
 private fun createResumeTool(
     conversationId: String,
     manager: AgentThreadManager,
@@ -551,6 +584,7 @@ private fun createResumeTool(
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
+                putControlTurn()
                 put("thread_id", buildJsonObject {
                     put("type", "string")
                     put("description", "Target thread id")
@@ -609,13 +643,15 @@ private fun createResumeTool(
         if (threadId.isBlank()) {
             return@Tool listOf(UIMessagePart.Text("{\"error\":\"thread_id is required\"}"))
         }
-        val target = manager.list(conversationId).firstOrNull { t -> t.id == threadId }
+        val currentNumber = manager.ownedTurns(conversationId,listOf(threadId))[threadId]
+        val capturedTurn = expectedControlTurn(it.jsonObject,currentNumber)
+        val target = capturedTurn?.let { manager.thread(threadId) }
         // v321：手动「继续输出」与自动续跑必须同一把尺子。此前手动这条路拿裸常量 8 判，
         // 自动那条走 max(8, 次数×2) —— 用户设 10 次时自动还能续、按钮却回他
         // 「resume limit reached (8/8)」，明明有额度却不给点。
         val resumeLimit = manager.resumeTotalMax()
         val failure = when {
-            target == null -> "thread not found in this conversation"
+            target == null -> if (currentNumber == null) "thread not found in this conversation" else "stale or missing expected_turn: refresh list_agents"
             // v243：换模型时先确认这个模型真的存在，并把原因说清楚。
             // 否则 switchModelAndResume 只返回 null，工具层统一回一句
             // 「already running, or state changed just now」，把真实原因（模型是假的）盖掉 ——
@@ -645,9 +681,9 @@ private fun createResumeTool(
         }
         val revived = runCatching {
             if (switching) {
-                manager.switchModelAndResume(threadId, modelId!!, extra)
+                manager.switchModelAndResume(threadId, modelId!!, extra, expectedTurn = capturedTurn)
             } else {
-                manager.resume(threadId, extra)
+                manager.resume(threadId, extra, expectedTurn = capturedTurn)
             }
         }
         listOf(
@@ -695,13 +731,18 @@ private fun createListTool(
     },
     execute = {
         val threads = manager.list(conversationId)
+        val numbers = manager.matchingTurns(conversationId, threads)
+        val eligible = threads.filter { numbers.containsKey(it.id) && it.canFollowUp }.mapTo(hashSetOf()) { it.id }
         listOf(
             UIMessagePart.Text(
                 buildJsonObject {
                     put("threads", JsonArray(threads.map { t ->
                         buildJsonObject {
                             put("thread_id", t.id)
+                            numbers[t.id]?.let { put("turn_number", it) }
+                            putFollowUpAvailability(t.id in eligible)
                             put("status", t.status.name)
+                            if (t.savedCompletionUnknown) put("saved_completion", "unknown")
                             put("task_preview", agentTaskPreview(t.task))
                             put("task_chars", t.task.length)
                             put("role", t.role.name)
@@ -720,14 +761,49 @@ private fun createListTool(
     },
 )
 
-private fun createSendMessageTool(manager: AgentThreadManager) = Tool(
+private fun kotlinx.serialization.json.JsonObjectBuilder.putFollowUpAvailability(eligible: Boolean) {
+    put("can_follow_up", eligible)
+    if (eligible) put("follow_up_tool", "follow_up_agent")
+}
+
+private fun pinnedWaitArguments(threadId: String, turn: Int) = buildJsonObject {
+    put("thread_ids", JsonArray(listOf(JsonPrimitive(threadId))))
+    put("expected_turn", turn)
+}
+
+private fun createFollowUpTool(conversationId: String, manager: AgentThreadManager) = Tool(
+    name = "follow_up_agent",
+    description = "Ask the same agent a new question using its saved answer in this conversation. A legacy CLOSED answer with saved_completion=unknown is background, not a verified completion or verdict. Use can_follow_up and turn_number from wait_agents or list_agents. After success pass wait_arguments to wait_agents to collect this reply. Only this explicit call starts new work; earlier reports are kept. Not for a truncated report; use resume_agent for that.",
+    parameters = { InputSchema.Obj(properties = buildJsonObject {
+        put("thread_id", buildJsonObject { put("type", "string") });put("instruction",buildJsonObject { put("type","string") })
+        put("expected_turn", buildJsonObject { put("type", "integer");put("description", "Current turn_number from wait_agents or list_agents; prevents duplicate submission.") })
+    }, required = listOf("thread_id","instruction","expected_turn")) },
+    execute = {
+        val args = it.jsonObject
+        val id = (args["thread_id"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val ask = (args["instruction"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val turn = (args["expected_turn"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+        val result = if (id.isBlank() || ask.isBlank() || turn == null || turn < 0) null else manager.followUp(conversationId, id, ask, turn)
+        listOf(UIMessagePart.Text(buildJsonObject {
+            if (result == null) { put("ok",false);put("error","No new task started. Check the original turn and whether another call already asked this question. Do not replay it against a newer turn.") }
+            else {
+                val startedTurn = requireNotNull(turn) + 1
+                put("ok", true); put("thread_id", result.id); put("turn_number", startedTurn); put("status", result.status.name)
+                put("wait_arguments", pinnedWaitArguments(result.id, startedTurn))
+            }
+        }.toString()))
+    },
+)
+
+private fun createSendMessageTool(conversationId: String, manager: AgentThreadManager) = Tool(
     name = "send_agent_message",
     description = "Append a follow-up instruction to an agent thread. It is stored and " +
         "takes effect when the thread is re-run; it cannot interrupt a running generation " +
-        "(avoiding duplicate billing). Fails if the thread is already finished.",
+        "(avoiding duplicate billing). For a new question after a saved answer use follow_up_agent, not this tool.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
+                putControlTurn()
                 put("thread_id", buildJsonObject {
                     put("type", "string")
                     put("description", "Target thread id")
@@ -747,11 +823,15 @@ private fun createSendMessageTool(manager: AgentThreadManager) = Tool(
         if (threadId.isBlank() || content.isBlank()) {
             return@Tool listOf(UIMessagePart.Text("{\"error\":\"thread_id and content are required\"}"))
         }
-        val message = manager.sendMessage(threadId, content)
+        val capturedTurn = expectedControlTurn(it.jsonObject, manager.ownedTurns(conversationId,listOf(threadId))[threadId]) ?: return@Tool listOf(UIMessagePart.Text("{\"error\":\"No instruction queued: unknown thread or stale/missing turn. Inspect status; do not resend automatically on a newer turn.\"}"))
+        val message = manager.sendMessage(threadId, content, capturedTurn)
         if (message == null) {
             return@Tool listOf(
                 UIMessagePart.Text(
-                    "{\"error\":\"thread not found or already finished (no auto re-run): $threadId\"}"
+                    buildJsonObject {
+                        put("error", "No instruction queued: thread not found, already finished, or the turn changed. Use wait_agents with wait_arguments to inspect the original turn. Only if that report still offers follow_up_agent and a new answer is needed, ask on that exact turn. Do not resubmit this question against a newer turn.")
+                        put("wait_arguments", pinnedWaitArguments(threadId, capturedTurn))
+                    }.toString()
                 )
             )
         }
@@ -759,13 +839,14 @@ private fun createSendMessageTool(manager: AgentThreadManager) = Tool(
     },
 )
 
-private fun createStopTool(manager: AgentThreadManager) = Tool(
+private fun createStopTool(conversationId: String, manager: AgentThreadManager) = Tool(
     name = "stop_agent",
     description = "Stop a running agent thread. Other agents are not affected. " +
         "It also cancels a pending auto-retry backoff, so the thread cannot come back to life.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
+                putControlTurn()
                 put("thread_id", buildJsonObject {
                     put("type", "string")
                     put("description", "Target thread id")
@@ -779,17 +860,19 @@ private fun createStopTool(manager: AgentThreadManager) = Tool(
         if (threadId.isBlank()) {
             return@Tool listOf(UIMessagePart.Text("{\"error\":\"thread_id is required\"}"))
         }
-        manager.stop(threadId)
+        val capturedTurn = expectedControlTurn(it.jsonObject, manager.ownedTurns(conversationId,listOf(threadId))[threadId]) ?: return@Tool listOf(UIMessagePart.Text("{\"error\":\"thread not owned, or stale/missing expected_turn: refresh list_agents\"}"))
+        if (!manager.stopAtTurn(threadId, capturedTurn)) return@Tool listOf(UIMessagePart.Text("{\"error\":\"turn changed, not stopped\"}"))
         listOf(UIMessagePart.Text("{\"ok\":true,\"thread_id\":\"$threadId\"}"))
     },
 )
 
-private fun createCloseTool(manager: AgentThreadManager) = Tool(
+private fun createCloseTool(conversationId: String, manager: AgentThreadManager) = Tool(
     name = "close_agent",
     description = "Close a finished agent thread. Records are kept. Fails if the thread is still running.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
+                putControlTurn()
                 put("thread_id", buildJsonObject {
                     put("type", "string")
                     put("description", "Target thread id")
@@ -803,7 +886,8 @@ private fun createCloseTool(manager: AgentThreadManager) = Tool(
         if (threadId.isBlank()) {
             return@Tool listOf(UIMessagePart.Text("{\"error\":\"thread_id is required\"}"))
         }
-        val closed = manager.close(threadId)
+        val capturedTurn = expectedControlTurn(it.jsonObject, manager.ownedTurns(conversationId,listOf(threadId))[threadId]) ?: return@Tool listOf(UIMessagePart.Text("{\"error\":\"thread not owned, or stale/missing expected_turn: refresh list_agents\"}"))
+        val closed = manager.close(threadId, capturedTurn)
         listOf(
             UIMessagePart.Text(
                 if (closed) "{\"ok\":true,\"thread_id\":\"$threadId\"}"
@@ -974,11 +1058,12 @@ private fun createPipelineTool(
                             put("thread_id", thread.id)
                             put("role", thread.role.name)
                             put("status", thread.status.name)
-                            put("conclusion", report?.conclusion ?: thread.reportJson ?: "")
+                            val usable = thread.canFollowUp
+                            put(if (usable) "conclusion" else "partial_conclusion", report?.conclusion ?: thread.reportJson ?: "")
                             if (report != null && report.evidence.isNotEmpty()) {
                                 put("evidence", JsonArray(report.evidence.map { e -> JsonPrimitive(e) }))
                             }
-                            report?.verdict?.takeIf { v -> v.isNotBlank() }?.let { v ->
+                            report?.verdict?.takeIf { v -> v.isNotBlank() && usable && !thread.savedCompletionUnknown }?.let { v ->
                                 put("verdict", v)
                                 put("verdict_normalized", AgentVerdict.parse(v).name)
                             }

@@ -1,5 +1,11 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.CancellationException
+import me.rerere.rikkahub.data.datastore.ChatScrollMode
 import android.net.Uri
 import android.util.Log
 import androidx.activity.compose.BackHandler
@@ -130,7 +136,9 @@ import me.rerere.rikkahub.ui.components.ai.ConversationTokenStatsLine
 import me.rerere.rikkahub.ui.components.ai.FilesPicker
 import me.rerere.rikkahub.ui.components.ai.SearchMode
 import me.rerere.rikkahub.ui.components.ai.completion.WorkspaceCompletionProvider
-import me.rerere.rikkahub.ui.components.ai.useCropLauncher
+import me.rerere.rikkahub.ui.components.ai.croppedJpegMime
+import me.rerere.rikkahub.ui.components.ai.AttachmentPanelCloseGate
+import me.rerere.rikkahub.ui.components.ai.useScopedCropLauncher
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionCamera
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkahub.ui.components.ui.permission.rememberPermissionState
@@ -160,6 +168,7 @@ fun ChatPage(
     // v224：从圆桌「查看过程」跳进来的过程对话，顶栏要给一个明确的返回按钮，
     // 用户原话：「需要保证可以正常回到主对话」。
     showBack: Boolean = false,
+    submittedAfter: Uuid? = null,
 ) {
     val vm: ChatVM = koinViewModel(
         parameters = {
@@ -215,35 +224,18 @@ fun ChatPage(
 
     val inputState = vm.inputState
 
-    // 初始化输入状态（处理传入的 files 和 text 参数）
-    LaunchedEffect(files, text) {
-        if (files.isNotEmpty()) {
-            val localFiles = filesManager.createChatFilesByContents(files)
-            val contentTypes = files.mapNotNull { file ->
-                filesManager.getFileMimeType(file)
-            }
-            val parts = buildList {
-                localFiles.forEachIndexed { index, file ->
-                    val type = contentTypes.getOrNull(index)
-                    if (type?.startsWith("image/") == true) {
-                        add(UIMessagePart.Image(url = file.toString()))
-                    } else if (type?.startsWith("video/") == true) {
-                        add(UIMessagePart.Video(url = file.toString()))
-                    } else if (type?.startsWith("audio/") == true) {
-                        add(UIMessagePart.Audio(url = file.toString()))
-                    }
-                }
-            }
-            inputState.messageContent = parts
-        }
-        text?.base64Decode()?.let { decodedText ->
-            if (decodedText.isNotEmpty()) {
-                inputState.setMessageText(decodedText)
-            }
+    // v1057: restored local drafts win over replayed share arguments, without replacing our attachment pipeline.
+    val incomingToaster = LocalToaster.current
+    val incomingScope: AppScope = koinInject()
+    LaunchedEffect(vm, files, text) {
+        vm.applyIncomingContent(files.isNotEmpty() || !text.isNullOrEmpty()) {
+            text?.base64Decode()?.takeIf { it.isNotEmpty() }?.let(inputState::setMessageText)
+            startAttachCopy(files, incomingScope, filesManager, inputState, incomingToaster)
         }
     }
 
     val chatListState = rememberLazyListState()
+    var submittedAnchorUsed by rememberSaveable(id.toString(), submittedAfter?.toString()) { mutableStateOf(false) }
     LaunchedEffect(nodeId, conversation.messageNodes.size) {
         if (!vm.chatListInitialized && conversation.messageNodes.isNotEmpty()) {
             if (nodeId != null) {
@@ -251,7 +243,7 @@ fun ChatPage(
                 if (index >= 0) {
                     chatListState.scrollToItem(index)
                 }
-            } else {
+            } else if (submittedAfter == null) {
                 chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
             }
             vm.chatListInitialized = true
@@ -287,6 +279,8 @@ fun ChatPage(
                     onDismissError = { vm.dismissError(it) },
                     onClearAllErrors = { vm.clearAllErrors() },
                     showBack = showBack,
+                    submittedAfter = submittedAfter?.takeUnless { submittedAnchorUsed },
+                    onSubmittedAnchorUsed = { submittedAnchorUsed = true },
                 )
             }
         }
@@ -320,6 +314,8 @@ fun ChatPage(
                     onDismissError = { vm.dismissError(it) },
                     onClearAllErrors = { vm.clearAllErrors() },
                     showBack = showBack,
+                    submittedAfter = submittedAfter?.takeUnless { submittedAnchorUsed },
+                    onSubmittedAnchorUsed = { submittedAnchorUsed = true },
                 )
             }
             BackHandler(drawerState.isOpen) {
@@ -348,6 +344,8 @@ private fun ChatPageContent(
     onClearAllErrors: () -> Unit,
     // v224：圆桌「查看过程」进来的过程对话，顶栏用返回箭头代替抽屉按钮
     showBack: Boolean = false,
+    submittedAfter: Uuid? = null,
+    onSubmittedAnchorUsed: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
@@ -397,6 +395,10 @@ private fun ChatPageContent(
     var agentPanelExpanded by remember(conversation.id) { mutableStateOf(false) }
     val agentPanelAvailable = setting.enableAgentTools && assistant.enableAgentTools &&
         visibleAgentThreads(agentThreads).isNotEmpty()
+    // v1055：已收起的记录不放回活动面板；即使没有未关闭线程，历史入口仍独立可用。
+    val closedThreads = remember(agentThreads) { closedAgentThreads(agentThreads) }
+    val closedAgentCount = if (setting.enableAgentTools && assistant.enableAgentTools) closedThreads.size else 0
+    var showClosedAgentTasks by remember(conversation.id, closedAgentCount > 0) { mutableStateOf(false) }
     // v1023：旧组件移出页面后会忘记展开态；保留这一点，清完/关闭后下批代理默认收起。
     LaunchedEffect(conversation.id, agentPanelAvailable) {
         if (!agentPanelAvailable) agentPanelExpanded = false
@@ -463,6 +465,18 @@ private fun ChatPageContent(
     // 列表滚到标题栏下面时才显示胶囊背景，空页面或在顶部时按钮直接浮在背景上
     // 概览页有自己的列表，切过去后跟着它判断
     val previewListState = rememberLazyListState()
+    val scrollingOn = setting.displaySetting.enableAutoScroll
+    val chatScrollAnchor = remember(conversation.id, scrollingOn, setting.displaySetting.chatScrollMode) {
+        ChatScrollAnchorState(followReply = !scrollingOn || setting.displaySetting.chatScrollMode == ChatScrollMode.FOLLOW_REPLY)
+    }
+    LaunchedEffect(chatScrollAnchor, submittedAfter, conversation.messageNodes) {
+        val previous = submittedAfter ?: return@LaunchedEffect
+        val newUser = routedUserAnchor(conversation.messageNodes, previous) ?: return@LaunchedEffect
+        onSubmittedAnchorUsed()
+        chatScrollAnchor.anchorTo(newUser)
+    }
+    val draftReady by vm.draftReady.collectAsStateWithLifecycle()
+    val draftSaveFailed by vm.draftSaveFailed.collectAsStateWithLifecycle()
     val listScrolledUnderTopBar by remember(chatListState, previewListState) {
         derivedStateOf {
             if (previewMode) previewListState.canScrollBackward else chatListState.canScrollBackward
@@ -542,6 +556,9 @@ private fun ChatPageContent(
                         // （用户原话：「我需要这个助手开子代理，另外一个助手关闭都做不到」）。
                         // 外层这个 if 是 v224 的门禁（有测试按原文钉住），所以分闸套在里面。
                         if (assistant.enableAgentTools) {
+                            val openAgentThreadChat: (String) -> Unit = { threadId ->
+                                navController.navigate(Screen.AgentThreadChat(threadId, conversation.id.toString()))
+                            }
                             AgentActivityPanel(
                                 threads = agentThreads,
                                 expanded = agentPanelExpanded,
@@ -549,11 +566,19 @@ private fun ChatPageContent(
                                 onStop = { vm.stopAgent(it) },
                                 onMerge = { vm.mergeAgentReport(it) },
                                 onClose = { vm.closeAgent(it) },
-                                onCloseFinished = { vm.closeFinishedAgents() },
-                                onOpenThreadChat = { threadId ->
-                                    navController.navigate(Screen.AgentThreadChat(threadId, conversation.id.toString()))
-                                },
+                                onCloseFinished = { vm.closeFinishedAgents(it) },
+                                onOpenThreadChat = openAgentThreadChat,
                             )
+                            if (showClosedAgentTasks && closedAgentCount > 0) {
+                                FinishedAgentTasksDialog(
+                                    threads = closedThreads,
+                                    onDismiss = { showClosedAgentTasks = false },
+                                    onOpenThreadChat = { threadId ->
+                                        showClosedAgentTasks = false
+                                        openAgentThreadChat(threadId)
+                                    },
+                                )
+                            }
                         }
                     }
                     // v213：圆桌进行中显示座位控制面板（停止/换模型/重试/跳过 + 缺席检查点）
@@ -660,10 +685,19 @@ private fun ChatPageContent(
                         } else null,
                         onExpandAgents = { agentPanelExpanded = true },
                         onExpandGroup = onToggleGroupPanel,
+                        closedAgentCount = closedAgentCount,
+                        onShowClosedAgentTasks = { showClosedAgentTasks = true },
                     )
                     // v1024：压缩在本对话后台继续，不盖住侧栏和新建对话入口。
                     ManualCompressionNotice(manualCompressionJob)
-                    ChatInput(
+                    if (draftSaveFailed) {
+                        Text(stringResource(R.string.chat_private_draft_not_saved), style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (!draftReady) {
+                        if (draftSaveFailed) {
+                            TextButton(onClick = vm::ensureInputReady) { Text(stringResource(R.string.chat_private_draft_retry)) }
+                        } else Text(stringResource(R.string.chat_private_draft_loading), modifier = Modifier.padding(12.dp))
+                    } else ChatInput(
                         onStartVoiceMode = if (
                             setting.getSelectedASRProvider()?.supportsServerVadVoiceMode == true &&
                             voiceState.phase == VoicePhase.Off
@@ -728,23 +762,21 @@ private fun ChatPageContent(
                                         )
                                         runCatching {
                                             val fork = vm.autoCompressForkForSend()
-                                            navigateToChatPage(navController, chatId = fork.id)
+                                            navigateToChatPage(navController, chatId = fork.id,
+                                                submittedAfter = fork.messageNodes.lastAnchorableUser() ?: Uuid.NIL)
                                             vm.sendMessageToConversation(fork.id, contents)
                                         }.onFailure {
                                             toaster.show(
                                                 context.getString(R.string.chat_page_auto_compress_failed_fallback),
                                                 type = ToastType.Warning,
                                             )
+                                            chatScrollAnchor.anchorNextUserMessage(conversation.messageNodes)
                                             vm.handleMessageSend(contents)
                                         }
-                                        chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
                                     }
                                 } else {
+                                    chatScrollAnchor.anchorNextUserMessage(conversation.messageNodes)
                                     vm.handleMessageSend(contents)
-                                    scope.launch {
-                                        delay(100.milliseconds)
-                                        chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
-                                    }
                                 }
                             }
                             inputState.clearInput()
@@ -756,10 +788,8 @@ private fun ChatPageContent(
                                     messageId = inputState.editingMessage!!,
                                 )
                             } else {
+                                chatScrollAnchor.anchorNextUserMessage(conversation.messageNodes)
                                 vm.handleMessageSend(content = inputState.getContents(), answer = false)
-                                scope.launch {
-                                    chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
-                                }
                             }
                             inputState.clearInput()
                         },
@@ -790,6 +820,7 @@ private fun ChatPageContent(
                 state = chatListState,
                 previewListState = previewListState,
                 selectionState = selectionState,
+                scrollAnchor = chatScrollAnchor,
                 loading = loadingJob != null,
                 compressing = sessionActivity == SessionActivity.Compressing,
                 processingStatus = processingStatus,
@@ -801,11 +832,14 @@ private fun ChatPageContent(
                 onDismissError = onDismissError,
                 onClearAllErrors = onClearAllErrors,
                 onRegenerate = {
+                    if (scrollingOn) chatScrollAnchor.anchorTurnOf(conversation.messageNodes, it.id)
                     vm.regenerateAtMessage(it)
                 },
                 onEdit = {
-                    inputState.editingMessage = it.id
-                    inputState.setContents(it.parts)
+                    if (vm.draftReady.value) {
+                        inputState.editingMessage = it.id
+                        inputState.setContents(it.parts)
+                    } else toaster.show(context.getString(R.string.chat_private_draft_loading), type = ToastType.Info)
                 },
                 onForkMessage = {
                     scope.launch {
@@ -834,8 +868,10 @@ private fun ChatPageContent(
                     vm.saveConversationAsync()
                 },
                 onClickSuggestion = { suggestion ->
-                    inputState.editingMessage = null
-                    inputState.setMessageText(suggestion)
+                    if (vm.draftReady.value) {
+                        inputState.exitEditing()
+                        inputState.setMessageText(suggestion)
+                    } else toaster.show(context.getString(R.string.chat_private_draft_loading), type = ToastType.Info)
                 },
                 onTranslate = { message, locale ->
                     vm.translateMessage(message, locale)
@@ -1116,20 +1152,22 @@ private fun startAttachCopy(
     filesManager: FilesManager,
     inputState: ChatInputState,
     toaster: ToasterState,
+    generatedCropJpeg: Boolean = false,
     onLocalImageReady: (List<Uri>) -> Unit = {},
-) {
-    if (uris.isEmpty()) return
+): List<Job> {
+    if (uris.isEmpty()) return emptyList()
+    val copies = mutableListOf<Job>()
     val existingCount = inputState.messageContent.size + inputState.pendingAttachments.size
     if (existingCount + uris.size > FilesManager.MAX_ATTACH_COUNT) {
         toaster.show(
             "附件最多 ${FilesManager.MAX_ATTACH_COUNT} 个，请先减少数量再试",
             type = ToastType.Warning,
         )
-        return
+        return emptyList()
     }
     uris.forEach { uri ->
         val name = filesManager.getFileNameFromUri(uri) ?: "附件"
-        val mime = filesManager.getFileMimeType(uri)
+        val mime = croppedJpegMime(filesManager.getFileMimeType(uri), generatedCropJpeg)
         val kind = filesManager.classifyAttachment(mime)
         val sizeBytes = filesManager.getUriSizeBytes(uri)
         val limit = if (kind == FilesManager.AttachmentKind.IMAGE) {
@@ -1146,15 +1184,14 @@ private fun startAttachCopy(
             return@forEach
         }
         val key = uri.toString()
-        inputState.updatePending(
-            key,
-            AttachmentPending(displayName = name, status = AttachmentPendingStatus.PROCESSING),
-        )
-        scope.launch {
+        if (inputState.pendingAttachments[key]?.status == AttachmentPendingStatus.PROCESSING) return@forEach
+        val pending = AttachmentPending(displayName = name, status = AttachmentPendingStatus.PROCESSING)
+        inputState.updatePending(key, pending)
+        copies += scope.launch {
             runCatching { filesManager.copyChatFile(uri) }
                 .onSuccess { localUri ->
                     // 用户在复制途中点了移除 → 不再塞进输入框，避免出现删不掉的孤儿附件
-                    if (!inputState.pendingAttachments.containsKey(key)) return@onSuccess
+                    if (inputState.pendingAttachments[key]?.copyRequest !== pending.copyRequest) return@onSuccess
                     inputState.removePending(key)
                     val displayName = filesManager.getFileNameFromUri(localUri) ?: name
                     when (kind) {
@@ -1179,6 +1216,8 @@ private fun startAttachCopy(
                     }
                 }
                 .onFailure { e ->
+                    if (e is CancellationException) throw e
+                    if (inputState.pendingAttachments[key]?.copyRequest !== pending.copyRequest) return@onFailure
                     inputState.updatePending(
                         key,
                         AttachmentPending(
@@ -1190,6 +1229,7 @@ private fun startAttachCopy(
                 }
         }
     }
+    return copies
 }
 
 /** v255：重试一条失败的附件（附件条上点红色 chip 触发） */
@@ -1242,9 +1282,13 @@ private fun ChatFilesPickerSheet(
     val manualCompressionJob by vm.manualCompressionJob.collectAsStateWithLifecycle()
     var showFileBrowser by remember { mutableStateOf(false) }
     var showImageTargetDialog by remember { mutableStateOf(false) }
-    var imageTarget by remember { mutableStateOf<ChatImageTarget>(ChatImageTarget.AiOnly) }
+    val photoPanel = remember { AttachmentPanelCloseGate() }
+    var choosingGallery by remember { mutableStateOf<Any?>(null) }
+    data class GalleryRequest(val ticket: Any, val target: ChatImageTarget)
+    var awaitingGalleryResult by remember { mutableStateOf<GalleryRequest?>(null) }
 
     fun dismissAll() {
+        photoPanel.invalidate()
         showInjectionSheet = false
         showCompressDialog = false
         showFileBrowser = false
@@ -1264,8 +1308,8 @@ private fun ChatFilesPickerSheet(
      * 选择“保存到工作区”时，把已经落到本地上传目录的图片再复制一份到工作区。
      * 使用 AppScope，避免底部弹窗关闭后协程被取消导致复制中断。
      */
-    fun saveImagesToWorkspaceIfNeeded(localUris: List<Uri>) {
-        val target = imageTarget as? ChatImageTarget.Workspace ?: return
+    fun saveImagesToWorkspaceIfNeeded(localUris: List<Uri>, pickedTarget: ChatImageTarget) {
+        val target = pickedTarget as? ChatImageTarget.Workspace ?: return
         if (localUris.isEmpty()) return
         appScope.launch {
             runCatching {
@@ -1317,7 +1361,12 @@ private fun ChatFilesPickerSheet(
      * v255：统一附件入口 —— 校验（数量 / 类型 / 大小）→ 标记「处理中」→ 异步复制到本地 →
      * 成功进输入框（并按需保存到工作区）/ 失败标记「失败，可点击重试」。
      */
-    fun attachSources(uris: List<Uri>, kind: FilesManager.AttachmentKind) {
+    fun attachSources(
+        uris: List<Uri>,
+        kind: FilesManager.AttachmentKind,
+        pickedTarget: ChatImageTarget = ChatImageTarget.AiOnly,
+        afterLaunch: () -> Unit = ::dismissAll,
+    ) {
         if (uris.isEmpty()) return
         // v255：复制走应用级作用域 —— 面板马上会关闭，用面板自己的作用域会把复制掐断
         startAttachCopy(
@@ -1326,76 +1375,86 @@ private fun ChatFilesPickerSheet(
             filesManager = filesManager,
             inputState = inputState,
             toaster = toaster,
-            onLocalImageReady = { localUris -> saveImagesToWorkspaceIfNeeded(localUris) },
+            onLocalImageReady = { localUris -> saveImagesToWorkspaceIfNeeded(localUris, pickedTarget) },
         )
-        dismissAll()
+        afterLaunch()
     }
 
     // v255：Kotlin 局部函数必须先声明后使用 —— attachPickedImages 依赖 attachSources，
     // 所以放在它后面
-    fun attachPickedImages(uris: List<Uri>) {
+    fun attachPickedImages(uris: List<Uri>, request: GalleryRequest) {
         if (uris.isEmpty()) return
-        attachSources(uris, FilesManager.AttachmentKind.IMAGE)
+        attachSources(uris, FilesManager.AttachmentKind.IMAGE, request.target) {
+            photoPanel.complete(request.ticket, ::dismissAll)
+        }
     }
 
     val cameraPermission = rememberPermissionState(PermissionCamera)
     PermissionManager(permissionState = cameraPermission)
 
-    var cameraOutputUri by remember { mutableStateOf<Uri?>(null) }
-    var cameraOutputFile by remember { mutableStateOf<File?>(null) }
+    data class CameraRequest(val ticket: Any, val uri: Uri, val file: File)
+    var awaitingCameraResult by remember { mutableStateOf<CameraRequest?>(null) }
     // v1017: official 3.1.1 crop launcher manages the cropped output and cleanup internally.
-    val launchCameraCrop = useCropLauncher(
-        onCroppedImageReady = { croppedUri ->
-            inputState.addImages(filesManager.createChatFilesByContents(listOf(croppedUri)))
-            dismissAll()
-        }
-    )
+    val openScopedCrop = useScopedCropLauncher()
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { captureSuccessful ->
-        if (captureSuccessful && cameraOutputUri != null) {
-            if (setting.displaySetting.skipCropImage) {
-                inputState.addImages(filesManager.createChatFilesByContents(listOf(cameraOutputUri!!)))
-                cameraOutputFile?.delete()
-                cameraOutputFile = null
-                cameraOutputUri = null
-                dismissAll()
-            } else {
-                launchCameraCrop(cameraOutputUri!!)
-            }
+        val request = awaitingCameraResult ?: return@rememberLauncherForActivityResult
+        awaitingCameraResult = null
+        if (!captureSuccessful) {
+            request.file.delete()
+        } else if (setting.displaySetting.skipCropImage) {
+            try { inputState.addImages(filesManager.createChatFilesByContents(listOf(request.uri))) }
+            finally { request.file.delete() }
+            photoPanel.complete(request.ticket, ::dismissAll)
         } else {
-            cameraOutputFile?.delete()
-            cameraOutputFile = null
-            cameraOutputUri = null
+            openScopedCrop(request.uri, { request.file.delete(); Unit }) { croppedUri ->
+                inputState.addImages(filesManager.createChatFilesByContents(listOf(croppedUri)))
+                photoPanel.complete(request.ticket, ::dismissAll)
+            }
         }
     }
     val onLaunchCamera: () -> Unit = {
-        if (cameraPermission.allRequiredPermissionsGranted) {
-            cameraOutputFile = context.cacheDir.resolve("camera_${Uuid.random()}.jpg")
-            cameraOutputUri = FileProvider.getUriForFile(
-                context, "${context.packageName}.fileprovider", cameraOutputFile!!
-            )
-            cameraLauncher.launch(cameraOutputUri!!)
-        } else {
-            cameraPermission.requestPermissions()
+        if (awaitingCameraResult == null) {
+            val ticket = photoPanel.start()
+            if (cameraPermission.allRequiredPermissionsGranted) {
+                val output = context.cacheDir.resolve("camera_${Uuid.random()}.jpg")
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", output)
+                awaitingCameraResult = CameraRequest(ticket, uri, output)
+                cameraLauncher.launch(uri)
+            } else {
+                cameraPermission.requestPermissions()
+            }
         }
     }
 
-    var preCropTempFile by remember { mutableStateOf<File?>(null) }
     // v1017: official 3.1.1 crop launcher manages the picked image itself.
-    val launchImageCrop = useCropLauncher(
-        onCroppedImageReady = { croppedUri ->
-            attachPickedImages(listOf(croppedUri))
-            dismissAll()
+    fun launchImageCrop(source: Uri, request: GalleryRequest, ownedSource: File? = null) {
+        openScopedCrop(source, ownedSource?.let { file -> { file.delete(); Unit } }) { croppedUri ->
+            val copying = startAttachCopy(listOf(croppedUri), appScope, filesManager, inputState, toaster,
+                generatedCropJpeg = true, onLocalImageReady = { saveImagesToWorkspaceIfNeeded(it, request.target) })
+            // The crop launcher deletes its temporary JPEG immediately after this suspending callback returns.
+            // Leaving the sheet doesn't cancel the app-scoped copy or release the file while it is being read.
+            withContext(NonCancellable) {
+                copying.joinAll()
+                val key = croppedUri.toString()
+                if (inputState.pendingAttachments[key]?.status == AttachmentPendingStatus.FAILED) {
+                    inputState.removePending(key)
+                    toaster.show(context.getString(R.string.chat_private_crop_copy_failed), type = ToastType.Error)
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            photoPanel.complete(request.ticket, ::dismissAll)
         }
-    )
+    }
     val imagePickerLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
+            val request = awaitingGalleryResult ?: return@rememberLauncherForActivityResult
+            awaitingGalleryResult = null
             if (selectedUris.isNotEmpty()) {
                 Log.d("ImagePickButton", "Selected URIs: $selectedUris")
                 if (setting.displaySetting.skipCropImage) {
-                    attachPickedImages(selectedUris)
-                    dismissAll()
+                    attachPickedImages(selectedUris, request)
                 } else if (selectedUris.size == 1) {
-                    val tempFile = File(context.appTempFolder, "pick_temp_${System.currentTimeMillis()}.jpg")
+                    val tempFile = File(context.appTempFolder, "pick_temp_${Uuid.random()}.jpg")
                     runCatching {
                         val source = selectedUris.first()
                         // HEIF/HEIC（尤其 HDR HEIF）进裁剪器前先解码转为 JPEG，规避裁剪解码失败（v1017：官方删了 ImageUtils 里的这两个函数，改用 HeifImageCompat）
@@ -1406,15 +1465,14 @@ private fun ChatFilesPickerSheet(
                                 tempFile.outputStream().use { output -> input.copyTo(output) }
                             }
                         }
-                        preCropTempFile = tempFile
-                        launchImageCrop(tempFile.toUri())
+                        launchImageCrop(tempFile.toUri(), request, ownedSource = tempFile)
                     }.onFailure {
+                        tempFile.delete()
                         Log.e("ImagePickButton", "Failed to copy image to temp, falling back", it)
-                        launchImageCrop(selectedUris.first())
+                        launchImageCrop(selectedUris.first(), request)
                     }
                 } else {
-                    attachPickedImages(selectedUris)
-                    dismissAll()
+                    attachPickedImages(selectedUris, request)
                 }
             } else {
                 Log.d("ImagePickButton", "No images selected")
@@ -1498,12 +1556,12 @@ private fun ChatFilesPickerSheet(
             onDismiss = { dismissAll() },
             onTakePic = onLaunchCamera,
             onPickImage = {
-                imageTarget = ChatImageTarget.AiOnly
+                choosingGallery = photoPanel.start()
                 showImageTargetDialog = true
             },
-            onPickVideo = { videoPickerLauncher.launch("video/*") },
-            onPickAudio = { audioPickerLauncher.launch("audio/*") },
-            onPickFile = { showFileBrowser = true },
+            onPickVideo = { photoPanel.invalidate(); videoPickerLauncher.launch("video/*") },
+            onPickAudio = { photoPanel.invalidate(); audioPickerLauncher.launch("audio/*") },
+            onPickFile = { photoPanel.invalidate(); showFileBrowser = true },
             onStartVoiceMode = if (
                 setting.getSelectedASRProvider()?.supportsServerVadVoiceMode == true &&
                 voiceState.phase == VoicePhase.Off
@@ -1542,11 +1600,15 @@ private fun ChatFilesPickerSheet(
         ChatImageTargetDialog(
             workspaces = workspaces,
             onSelect = { target ->
-                imageTarget = target
+                val ticket = choosingGallery
+                choosingGallery = null
                 showImageTargetDialog = false
-                imagePickerLauncher.launch("image/*")
+                if (ticket != null) {
+                    awaitingGalleryResult = GalleryRequest(ticket, target)
+                    imagePickerLauncher.launch("image/*")
+                }
             },
-            onDismiss = { showImageTargetDialog = false },
+            onDismiss = { choosingGallery = null; showImageTargetDialog = false },
         )
     }
 

@@ -8,6 +8,7 @@ import androidx.core.net.toUri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -105,6 +107,7 @@ fun ProviderConfigure(
     modifier: Modifier = Modifier,
     allowTypeSwitch: Boolean = false,
     onVerifiedGeminiLogin: (suspend (ProviderSetting.GeminiWeb) -> Unit)? = null,
+    accountPageScrollState: ScrollState? = null,
     onEdit: (provider: ProviderSetting) -> Unit
 ) {
     Column(
@@ -133,24 +136,26 @@ fun ProviderConfigure(
             )
         }
 
-        when (provider) {
-            is ProviderSetting.OpenAI -> ProviderConfigureOpenAI(provider, onEdit)
-            is ProviderSetting.Google -> ProviderConfigureGoogle(provider, onEdit)
-            is ProviderSetting.Claude -> ProviderConfigureClaude(provider, onEdit)
-            is ProviderSetting.ChatGPT -> ProviderConfigureAccount(
-                provider = provider,
-                onEdit = onEdit,
-                serviceName = "ChatGPT",
-                plan = provider.credential?.plan?.let { "ChatGPT ${ChatGPTAuth.planDisplayName(it)}" },
-                disclaimer = stringResource(R.string.setting_provider_page_chatgpt_disclaimer),
-            )
+        CompositionLocalProvider(LocalAccountPageScrollState provides accountPageScrollState) {
+            when (provider) {
+                is ProviderSetting.OpenAI -> ProviderConfigureOpenAI(provider, onEdit)
+                is ProviderSetting.Google -> ProviderConfigureGoogle(provider, onEdit)
+                is ProviderSetting.Claude -> ProviderConfigureClaude(provider, onEdit)
+                is ProviderSetting.ChatGPT -> ProviderConfigureAccount(
+                    provider = provider,
+                    onEdit = onEdit,
+                    serviceName = "ChatGPT",
+                    plan = provider.credential?.plan?.let { "ChatGPT ${ChatGPTAuth.planDisplayName(it)}" },
+                    disclaimer = stringResource(R.string.setting_provider_page_chatgpt_disclaimer),
+                )
 
-            // v323：二改的三套账号通道沿用各自的登录/多账号界面（不能换成官方的单凭据卡片，
-            // 否则多账号轮询、Grok 额度与 Gemini 项目选择都会消失）
-            is ProviderSetting.Grok -> GrokProviderConfigure(provider, onEdit)
-            is ProviderSetting.Codex -> CodexProviderConfigure(provider, onEdit)
-            is ProviderSetting.GeminiOAuth -> GeminiProviderConfigure(provider, onEdit)
-            is ProviderSetting.GeminiWeb -> GeminiWebProviderConfigure(provider, onEdit, onVerifiedGeminiLogin)
+                // v323：二改的三套账号通道沿用各自的登录/多账号界面（不能换成官方的单凭据卡片，
+                // 否则多账号轮询、Grok 额度与 Gemini 项目选择都会消失）
+                is ProviderSetting.Grok -> GrokProviderConfigure(provider, onEdit)
+                is ProviderSetting.Codex -> CodexProviderConfigure(provider, onEdit)
+                is ProviderSetting.GeminiOAuth -> GeminiProviderConfigure(provider, onEdit)
+                is ProviderSetting.GeminiWeb -> GeminiWebProviderConfigure(provider, onEdit, onVerifiedGeminiLogin)
+            }
         }
     }
 }
@@ -855,6 +860,15 @@ private fun GeminiWebProviderConfigure(
                 singleLine = true,
             )
         }
+        // v1060：和其他供应商选项一样编辑当前草稿，点击保存才写入设置。
+        switchItem(
+            checked = provider.useNewWebRequest,
+            onCheckedChange = { onEdit(provider.copy(useNewWebRequest = it)) },
+            headlineContent = { Text("新版网页请求（试用）") },
+            supportingContent = {
+                Text("仅用于 Gemini 4 Neon / Carbon。若回复失败可打开试试，关闭即恢复旧方式。Google 可能按普通档回答，也可能在网页版留下聊天记录。更改后请点保存。")
+            },
+        )
         formItem(
             headlineContent = { Text("Cookie") },
             supportingContent = {
