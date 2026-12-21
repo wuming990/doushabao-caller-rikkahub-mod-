@@ -30,6 +30,7 @@ import me.rerere.rikkahub.agent.model.AgentThread
 import me.rerere.rikkahub.agent.model.AgentUsageSnapshot
 import me.rerere.rikkahub.agent.model.agentUsageSnapshotOf
 import me.rerere.rikkahub.agent.tools.withSmallAgentOutputLimit
+import me.rerere.rikkahub.agent.tools.AgentPictures
 import me.rerere.rikkahub.agent.tools.createAgentReadOnlyTools
 import me.rerere.rikkahub.agent.tools.createAgentWritableTools
 import me.rerere.rikkahub.data.ai.GenerationChunk
@@ -901,6 +902,7 @@ class GenerationAgentBackend(
     private val cacheWriteScope: me.rerere.rikkahub.AppScope,
     private val liveConversationById: (Uuid) -> Conversation? = { null },
     private val bindingReadTransaction: suspend (suspend () -> Boolean) -> Boolean,
+    private val picturesById: (Uuid) -> AgentPictures,
 ) : AgentBackend, me.rerere.rikkahub.agent.model.FollowUpWorkspaceBinding {
 
     override suspend fun fileTarget(id: String): String? = try {
@@ -1020,6 +1022,11 @@ class GenerationAgentBackend(
         // scrape_web，却被无条件写进说明书」—— 照抄结果以后这类分叉结构上无法出现。
         // MCP 同理：名字来自实际装配结果，被跳过的非法服务器不会出现在说明书里。
         val tools: List<Tool> = buildAgentTools(thread, settings, webSearchEnabled, mcpCapability.tools, followUpMcp)
+        val catalog = picturesById(Uuid.parse(thread.conversationId)).pinned(thread.imageScope)
+        val trail = AgentPictureTrail(thread, turnNumber, catalog, agentRepository) {
+            thread.workspaceId != null && thread.fileOrigin != null && workspaceMatches(thread,thread.workspaceId,thread.fileOrigin)
+        }
+        val imageTools = trail.tracked(tools)
         val webSearchToolNames = tools.map { it.name }.filter { it == "search_web" || it == "scrape_web" }
         val requestThread = if (turnNumber > 0 && tools.none { it.name == "workspace_read_file" })
             thread.copy(workspaceId = null, writablePaths = emptyList()) else thread
@@ -1071,6 +1078,9 @@ class GenerationAgentBackend(
         // 回调一次（真机核查：GenerationLoop 的 else 分支只调一次 onUpdateMessages）。
         // 静默看门狗认的是「多久没有新内容」，在这种模式下必然把正常生成判成卡死，
         // 然后同模型重试、换备用模型，全程重复做同一件事还一直烧钱。
+        // v1071: an ACP candidate may wait across more than one model attempt. Pin before the first wait.
+        val acpTurn = if (modelChain.any { it.findProvider(settings.providers) is me.rerere.ai.provider.ProviderSetting.AntigravityAcp })
+            me.rerere.rikkahub.data.acp.AcpChildTurns.forTurn(thread.id,turnNumber) else null
         val streamingOutput = settings.getCurrentAssistant().streamOutput
         val attemptTimeoutMillis = AGENT_ATTEMPT_HARD_DEADLINE_MILLIS
         // v270：用户拍板合并——同模型重试次数直接复用「自动续跑次数」设置
@@ -1155,6 +1165,7 @@ class GenerationAgentBackend(
                         progress = progress,
                     ) {
                         runWithModel(
+                            acpTurn = acpTurn,
                             thread = requestThread,
                             // v1032：token 事件 id 用「候选模型序号-尝试序号」区分，互不覆盖
                             usageOrdinal = "${index + 1}-$attempt",
@@ -1162,9 +1173,14 @@ class GenerationAgentBackend(
                             resume = resumeThisRound,
                             settings = settings,
                             model = model,
-                            messages = withFollowUpReports(messages, turns, model.contextLength),
+                            // v1070: resolve only explicitly chosen IDs. Bind to this task on every attempt,
+                            // including model switches. Do not insert media into the stored report or system prompt.
+                            messages = withFollowUpReports(
+                                trail.prepare(messages,tools),
+                                turns, model.contextLength,
+                            ),
                             previousTurns = turns,
-                            tools = tools,
+                            tools = imageTools,
                             webSearchToolNames = webSearchToolNames,
                             mcp = mcpCapability,
                             onMessage = watchedOnMessage,
@@ -1318,6 +1334,7 @@ class GenerationAgentBackend(
      * 协程取消不包装、原样上抛 —— 用户停止必须立刻生效，绝不能被当成"换个模型再试"。
      */
     private suspend fun runWithModel(
+        acpTurn: me.rerere.rikkahub.data.acp.AcpChildTurn?,
         thread: AgentThread,
         resume: Boolean,
         settings: me.rerere.rikkahub.data.datastore.Settings,
@@ -1388,7 +1405,8 @@ class GenerationAgentBackend(
         // 同一条模型消息的首次出现时间（保持列表顺序稳定，避免每次覆盖写都把它顶到最后）
         val messageFirstSeen = mutableMapOf<String, Instant>()
         // 已经落过库的工具事件（toolCallId + 阶段），避免重复写
-        val emittedToolEvents = mutableSetOf<String>()
+        val emittedToolEvents = if (model.findProvider(settings.providers) is me.rerere.ai.provider.ProviderSetting.AntigravityAcp)
+            java.util.concurrent.ConcurrentHashMap.newKeySet<String>() else mutableSetOf<String>()
         // v251：输入里已有的 assistant 消息（续跑回灌的检查点/历史）不算「本轮新产出」，
         // 检查点与 freshText 都只累计本轮模型真正新写的内容，避免把历史再拼一遍。
         val inputAssistantIds = messages
@@ -1461,14 +1479,30 @@ class GenerationAgentBackend(
                 model = model,
                 messages = messages,
                 assistant = assistant,
-                tools = tools,
+                tools = if (model.findProvider(settings.providers) is me.rerere.ai.provider.ProviderSetting.AntigravityAcp) {
+                    checkNotNull(acpTurn).verify()
+                    me.rerere.rikkahub.data.acp.AcpChildTools(tools,acpTurn.epoch,
+                        beginOperation = { id,name ->
+                            val eventKey = "$id:CALL"
+                            progress.producedOutput = true
+                            progress.markToolCall(id)
+                            progress.touch()
+                            if (emittedToolEvents.add(eventKey)) {
+                                onEvent(AgentEvent(id = agentEventId(runKey, eventKey), threadId = thread.id,
+                                    type = "TOOL_CALL", detail = "正在调用 $name", createdAt = Instant.now()))
+                            }
+                        },
+                        endOperation = { id -> progress.markToolResult(id); progress.touch() },
+                        turn = acpTurn,
+                    )
+                } else tools,
                 maxSteps = agentMaxSteps(thread, settings),
                 conversationSystemPrompt = null,
                 conversationModeInjectionIds = emptySet(),
                 conversationLorebookIds = emptySet(),
                 workspaceCwd = null,
                 memories = null,
-                inputTransformers = listOfNotNull(followUpFrame),
+                inputTransformers = listOfNotNull(followUpFrame, agentImageFrame(messages,model.findProvider(settings.providers))),
                 outputTransformers = emptyList(),
                 processingStatus = MutableStateFlow(null),
                 // v248：子代理的工具返回上限单独调大（用户可设）。
@@ -1738,6 +1772,8 @@ class GenerationAgentBackend(
         mcpTools: List<Tool>,
         followUpMcp: FollowUpMcpPermission?,
     ): List<Tool> = withSmallAgentOutputLimit(buildList {
+        // v1070: every role can read the parent chat's pictures, independently of history search or a workspace.
+        add(picturesById(Uuid.parse(thread.conversationId)).pinned(thread.imageScope).readTool())
         val fileTools = buildList {
             addAll(createAgentReadOnlyTools(
             thread.workspaceId,
@@ -2851,9 +2887,12 @@ internal fun buildAgentSystemPrompt(
     } else if (thread.observedTurn > 0 && thread.workspaceId == null) {
         appendLine("本次追问没有工作区文件权限。可参考已保存的原任务和答复；不要声称已打开或修改文件。")
     } else {
-        appendLine("你只能读取工作区文件进行查证，不能修改任何文件、不能执行命令。")
+        appendLine("就文件操作而言：绑定工作区时，你只能读取工作区文件进行查证，不能修改任何文件、不能执行命令。这不影响查看本对话中的图片。")
     }
     appendLine()
+    appendLine("可用 `read_conversation_images` 查看本对话图片，和是否携带全文、是否开启记忆检索无关。空参数列图号，image_ids 填图号列表、[\"last_user\"]（最近一组用户图）、[\"latest\"] 或 [\"all\"] 看实际图片。")
+    if (!thread.workspaceId.isNullOrBlank()) appendLine("`workspace_read_file` 可直接查看工作区图片，不用转写成文字。")
+    appendLine("图号、文件名或读取回执不是画面本身；没有收到画面时说明情况。")
     // v281：开关打开时必须把这件能力**写进提示词**，光把工具塞进 tools 列表不够。
     //
     // 为什么：上面那两句写的是「你只能读取工作区文件」，模型看完会认定自己的能力边界就到
@@ -3053,7 +3092,7 @@ internal fun buildAgentSystemPrompt(
     // 工具已经支持 start_line 续读，但只写在工具说明里，模型未必会主动用，这里再点一次。
     appendLine("## 读大文件（别拿半截内容下结论）")
     appendLine()
-    appendLine("读文件工具单次只给一段（按行切）。返回里如果带 `next_start_line`，说明这个文件还没读完 ——")
+    appendLine("文本文件单次只给一段（按行切，图片不按行切）。返回里如果带 `next_start_line`，说明这个文件还没读完 ——")
     appendLine("用同一个路径、把 `start_line` 填成那个数字再读一次，接着往下看，直到不再返回它。")
     appendLine("需要判断某段代码对不对，就必须真的读到那一段：只凭搜索命中的零散行去推断，很容易得出相反的结论。")
     appendLine()

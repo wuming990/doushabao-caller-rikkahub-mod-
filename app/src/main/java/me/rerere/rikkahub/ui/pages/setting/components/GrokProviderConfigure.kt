@@ -61,6 +61,8 @@ fun GrokProviderConfigure(
     val oauthManager = koinInject<GrokOAuthManager>()
     val providerManager = koinInject<ProviderManager>()
     val accounts by repository.accounts.collectAsStateWithLifecycle()
+    val cachePosition by repository.cacheRoute.position.collectAsStateWithLifecycle()
+    val cacheMode = cachePosition.enabled
     val oauthStatus by oauthManager.status.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
@@ -185,7 +187,7 @@ fun GrokProviderConfigure(
         }
 
         Text(
-            text = stringResource(R.string.grok_import_hint),
+            text = stringResource(if (cacheMode) R.string.account_cache_grok_import_hint else R.string.grok_import_hint),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -240,7 +242,7 @@ fun GrokProviderConfigure(
                     stringResource(R.string.grok_enable),
                     style = MaterialTheme.typography.titleMedium,
                 )
-                Text(
+                if (!cacheMode || !canEnable) Text(
                     text = if (canEnable) {
                         stringResource(R.string.grok_round_robin_description)
                     } else {
@@ -256,6 +258,8 @@ fun GrokProviderConfigure(
                 enabled = provider.enabled || canEnable,
             )
         }
+
+        AccountCacheToggle(cacheMode, repository.cacheRoute::setEnabled)
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -290,9 +294,12 @@ fun GrokProviderConfigure(
         } else {
             AccountDisplayList(
                 pool = DisplayPool.Grok,
+                cacheRoute = repository.cacheRoute,
+                selectable = { it.enabled && it.tokenStatus != GrokTokenStatus.INVALID },
                 accounts = accounts,
                 id = { it.id },
                 currentAccounts = { repository.accounts.value },
+                label = { it.name },
             ) { account, uniquelyIdentified ->
                 GrokAccountCard(
                     uniquelyIdentified = uniquelyIdentified,
@@ -408,6 +415,7 @@ private fun GrokAccountCard(
                         )
                     }
                 }
+                AccountCacheAction()
                 Switch(
                     modifier = Modifier.accountDragAction(),
                     enabled = uniquelyIdentified,

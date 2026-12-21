@@ -51,6 +51,22 @@ internal fun mapExifOrientationToTransform(orientation: Int): ExifTransformType 
     else -> ExifTransformType.NONE
 }
 
+// v1070: an in-memory marker, never inferred from persisted metadata or a model-supplied field.
+// Ordinary chat, roundtable and video inputs continue down the original data-URL path.
+private val agentImageOrigin = kotlinx.serialization.json.buildJsonObject { }
+fun agentInputImage(url: String, label: String? = null, imageId: String? = null) = UIMessagePart.Image(
+    url, metadata = kotlinx.serialization.json.buildJsonObject {
+        put("agentPhoto",agentImageOrigin)
+        if (label != null) put("agentPhotoLabel",kotlinx.serialization.json.JsonPrimitive(label))
+        if (imageId != null) put("agentPhotoId",kotlinx.serialization.json.JsonPrimitive(imageId))
+    },
+)
+fun UIMessagePart.Image.isAgentPhoto():Boolean = metadata?.get("agentPhoto") === agentImageOrigin
+fun UIMessagePart.Image.agentPictureLabel() = if (!isAgentPhoto()) null else
+    (metadata?.get("agentPhotoLabel") as? kotlinx.serialization.json.JsonPrimitive)?.content
+fun UIMessagePart.Image.agentPictureId() = if (!isAgentPhoto()) null else
+    (metadata?.get("agentPhotoId") as? kotlinx.serialization.json.JsonPrimitive)?.content
+
 fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<EncodedImage> = runCatching {
     when {
         this.url.startsWith("file://") -> {
@@ -72,7 +88,8 @@ fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<Encoded
         this.url.startsWith("data:") -> {
             // 从 data URL 提取 mime type
             val mimeType = url.substringAfter("data:").substringBefore(";")
-            EncodedImage(base64 = url, mimeType = mimeType)
+            val data = if (isAgentPhoto() && !withPrefix) url.substringAfter(',') else url
+            EncodedImage(base64 = data, mimeType = mimeType)
         }
         this.url.startsWith("http") -> {
             // HTTP URL 无法确定 mime type，默认使用 image/png
@@ -83,6 +100,8 @@ fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<Encoded
 }
 
 fun UIMessagePart.Video.encodeBase64(withPrefix: Boolean = true): Result<String> = runCatching {
+    // v1067: the local Codex clip has its own reader. Never encode the original for another provider.
+    require(metadata?.containsKey("codexVideoOwner") != true) { "Codex video is local-only" }
     when {
         this.url.startsWith("file://") -> {
             val filePath =

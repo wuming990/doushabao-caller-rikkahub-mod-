@@ -3,6 +3,10 @@ package me.rerere.rikkahub.data.codex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import me.rerere.ai.provider.CodexAgentAccountPin
+import me.rerere.rikkahub.data.ai.account.CacheAttempt
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -56,6 +60,9 @@ class CodexProvider(
     private val scope: AppScope,
 ) : Provider<ProviderSetting.Codex> {
     private val credentials = CodexAccountCredentials(repository)
+    // A synchronous authentication challenge must not occupy a slot needed by a status read
+    // that already holds the repository mutex. Keep one bounded dispatcher for this pool.
+    private val cacheDispatcher by lazy { okhttp3.Dispatcher() }
 
     private val chatGpt: ChatGPTProvider by lazy {
         ChatGPTProvider(usageAwareClient(), credentials).apply {
@@ -66,22 +73,48 @@ class CodexProvider(
 
     // v1044/v1045 曾增加的实验通道已按用户要求于 v1046 撤下。
     // 旧备份字段不再参与路由；目录与两条生成路径统一复用官方实现，账号池与记账不变。
-    override suspend fun listModels(providerSetting: ProviderSetting.Codex): List<Model> =
-        chatGpt.listModels(providerSetting.asChatGpt())
+    override suspend fun listModels(providerSetting: ProviderSetting.Codex): List<Model> {
+        val preview = repository.cacheRoute.begin(preview = true)
+            ?: return chatGpt.listModels(providerSetting.asChatGpt())
+        return forAttempt(preview).listModels(providerSetting.asChatGpt())
+    }
+
+    // v1062: an isolated credential binding per request, not a mutable switch on the shared client.
+    // The ordinary path has no key roulette. Preserve the bearer paired with the selected account.
+    private fun forAttempt(attempt: CacheAttempt): ChatGPTProvider {
+        val binding = CodexAgentRequestCredentials(repository, CodexAgentAccountPin(), scope, attempt)
+        return ChatGPTProvider(usageAwareClient(binding), binding).apply {
+            preserveConfiguredAuthorization = true
+            agentCredentialsFor = { binding }
+        }
+    }
 
     override suspend fun generateText(
         providerSetting: ProviderSetting.Codex,
         messages: List<UIMessage>,
         params: TextGenerationParams,
-    ): TextGenerationResult =
-        chatGpt.generateText(providerSetting.asChatGpt(), messages, params.codexSafe())
+    ): TextGenerationResult {
+        val route = repository.cacheRoute.begin()
+            ?: return chatGpt.generateText(providerSetting.asChatGpt(), messages, params.codexSafe())
+        return route.execute {
+            forAttempt(route).generateText(providerSetting.asChatGpt(), messages, params.codexSafe())
+        }
+    }
 
     override suspend fun streamText(
         providerSetting: ProviderSetting.Codex,
         messages: List<UIMessage>,
         params: TextGenerationParams,
-    ): Flow<StreamChunk> =
-        chatGpt.streamText(providerSetting.asChatGpt(), messages, params.codexSafe())
+    ): Flow<StreamChunk> = flow {
+        val route = repository.cacheRoute.begin()
+        if (route == null) {
+            emitAll(chatGpt.streamText(providerSetting.asChatGpt(), messages, params.codexSafe()))
+        } else {
+            emitAll(route.stream {
+                forAttempt(route).streamText(providerSetting.asChatGpt(), messages, params.codexSafe())
+            })
+        }
+    }
 
     override suspend fun generateImage(
         providerSetting: ProviderSetting,
@@ -113,12 +146,40 @@ class CodexProvider(
      * 在官方通道的 client 上再包一层：记账（`x-codex-*` 响应头）、真正的失效判定，
      * 外加补一个缺失的 Content-Type，避免个别响应被 OkHttp 当成普通文本而不是 SSE。
      */
-    private fun usageAwareClient(): OkHttpClient = client.newBuilder()
+    private fun usageAwareClient(): OkHttpClient = usageAwareClient(null)
+
+    private fun usageAwareClient(bound: CodexAgentRequestCredentials?): OkHttpClient = client.newBuilder()
+        .apply {
+            if (bound != null) {
+                dispatcher(cacheDispatcher)
+                // No follow-up to a different URL with this scoped chat or model-list login.
+                followRedirects(false)
+                followSslRedirects(false)
+                addNetworkInterceptor { chain ->
+                    val request = chain.request()
+                    val response = chain.proceed(request)
+                    // The ordinary authenticator consumes a 401 before the outer interceptor
+                    // returns. Capture just its quota against the original login before refresh.
+                    if (response.code == 401 && !bound.refreshedForChallenge && request.method == "POST" &&
+                        request.url.pathSegments.lastOrNull() == "responses" &&
+                        request.tag(me.rerere.ai.provider.CodexRequestCredentialSource::class.java) == null
+                    ) {
+                        parseCodexUsage(response.headers)?.let { usage ->
+                            bound.observe(request.header("Authorization")?.removePrefix("Bearer "),
+                                request.header("ChatGPT-Account-ID"), 200, usage,
+                                request.tag(CodexAccountRepository.HeaderArrival::class.java)?.sequence)
+                        }
+                    }
+                    response
+                }
+            }
+        }
         .addNetworkInterceptor(repository::stampCodexHeaderArrival)
         .addInterceptor { chain ->
             // v1052: outer interceptor sees the final authenticated response and its ACTUAL credential.
             val original=chain.request()
-            val arrival=if (original.tag(me.rerere.ai.provider.CodexRequestCredentialSource::class.java) != null) CodexAccountRepository.HeaderArrival() else null
+            val scoped = bound?.takeIf { original.method == "POST" && original.url.pathSegments.lastOrNull() == "responses" }
+            val arrival=if (scoped != null || original.tag(me.rerere.ai.provider.CodexRequestCredentialSource::class.java) != null) CodexAccountRepository.HeaderArrival() else null
             val physical=if (arrival == null) original else original.newBuilder().tag(CodexAccountRepository.HeaderArrival::class.java,arrival).build()
             val response = chain.proceed(physical)
             val request = response.request
@@ -139,7 +200,13 @@ class CodexProvider(
                 // Only capture the physical request's return here. Do not wait for Room, the
                 // credential pool or another HTTP request while a networking slot is occupied.
                 child.observe(token, accountId, response.code, parseCodexUsage(response.headers), arrival?.sequence)
-            } else if (account != null) {
+            } else if (scoped != null && request.method == "POST" && original.url == request.url) {
+                // v1062: normal cache-mode requests can receive a full quota on a successful answer.
+                // Enqueue it before returning headers; only the next selection waits for the write.
+                val alreadyCaptured = response.code == 401 && !scoped.refreshedForChallenge && arrival?.sequence != null
+                val quota = if (alreadyCaptured) null else parseCodexUsage(response.headers)
+                scoped.observe(token, accountId, response.code, quota, arrival?.sequence, finalResponse = true)
+            } else if (bound == null && account != null) {
                 parseCodexUsage(response.headers)?.let { usage ->
                     scope.launch { repository.updateUsage(account.id, usage) }
                 }

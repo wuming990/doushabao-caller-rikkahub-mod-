@@ -14,6 +14,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.common.http.await
 import okhttp3.FormBody
+import me.rerere.rikkahub.data.ai.account.AccountCacheRoute
+import me.rerere.rikkahub.data.ai.account.CacheAttempt
+import me.rerere.rikkahub.data.ai.account.acquireAvailable
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -21,6 +24,7 @@ class GrokAccountRepository internal constructor(
     private val store: GrokCredentialStore,
     private val client: OkHttpClient,
     private val json: Json,
+    internal val cacheRoute: AccountCacheRoute = AccountCacheRoute(),
 ) {
     private val mutex = Mutex()
     private var state = store.read().let { stored ->
@@ -74,6 +78,7 @@ class GrokAccountRepository internal constructor(
                 accounts = state.accounts.filterNot { it.id == account.id } + account
             )
         )
+        cacheRoute.loginReplaced(account.id)
         account
     }
 
@@ -96,6 +101,7 @@ class GrokAccountRepository internal constructor(
         var imported = 0
         var updated = 0
         var accounts = state.accounts
+        val replaced = mutableSetOf<String>()
         parsed.credentials.forEach { credential ->
             val existing = accounts.firstOrNull {
                 (credential.userId.isNotBlank() && it.userId == credential.userId) ||
@@ -116,11 +122,21 @@ class GrokAccountRepository internal constructor(
                 tokenStatus = GrokTokenStatus.UNKNOWN,
                 usage = existing?.usage,
             )
+            if (existing != null) replaced += account.id
             accounts = accounts.filterNot { it.id == account.id } + account
             if (existing == null) imported++ else updated++
         }
         updateState(state.copy(accounts = accounts))
+        replaced.forEach(cacheRoute::loginReplaced)
         GrokImportResult(imported = imported, updated = updated, skipped = parsed.skipped)
+    }
+
+    internal suspend fun acquireFor(attempt: CacheAttempt?): GrokAccount {
+        if (attempt == null) return acquireAccount()
+        return mutex.withLock {
+            if (state.accounts.isEmpty()) error("No Grok account is signed in")
+            attempt.selectGrok(state.accounts) { ensureFreshLocked(it) }
+        }
     }
 
     suspend fun acquireAccount(): GrokAccount = mutex.withLock {
@@ -164,7 +180,9 @@ class GrokAccountRepository internal constructor(
         replaceAccount(accountId) { it.copy(enabled = enabled) }
     }
 
-    suspend fun markInvalid(accountId: String) = mutex.withLock {
+    // A late response cannot invalidate a new login reusing the same row id.
+    suspend fun markInvalid(accountId: String, issued: GrokAccount? = null) = mutex.withLock {
+        if (issued != null && state.accounts.singleOrNull { it.id == accountId } !== issued) return@withLock
         replaceAccount(accountId) { it.copy(tokenStatus = GrokTokenStatus.INVALID) }
     }
 
@@ -177,7 +195,8 @@ class GrokAccountRepository internal constructor(
      * 冷却只影响「有别的账号可选时优先跳过它」；全部账号都在冷却时 [acquireAccount] 会忽略冷却
      * 照样发（宁可再撞一次，也不能让只有一个账号的用户完全发不出消息）。
      */
-    suspend fun markQuotaExhausted(accountId: String, limit: GrokModelUsageLimit?) = mutex.withLock {
+    suspend fun markQuotaExhausted(accountId: String, limit: GrokModelUsageLimit?, issued: GrokAccount? = null) = mutex.withLock {
+        if (issued != null && state.accounts.singleOrNull { it.id == accountId } !== issued) return@withLock
         val now = System.currentTimeMillis()
         replaceAccount(accountId) { account ->
             val snapshot = account.usage ?: GrokUsageSnapshot()
@@ -202,6 +221,7 @@ class GrokAccountRepository internal constructor(
                 nextAccountIndex = 0,
             )
         )
+        cacheRoute.loginReplaced(accountId)
     }
 
     suspend fun refreshAccount(accountId: String): GrokAccount = mutex.withLock {
@@ -318,6 +338,7 @@ class GrokAccountRepository internal constructor(
     private fun updateState(newState: GrokAccountState) {
         state = newState
         store.write(newState)
+        cacheRoute.rowsChanged(_accounts.value.map { it.id }, newState.accounts.map { it.id })
         _accounts.value = newState.accounts
     }
 
@@ -365,4 +386,15 @@ internal fun selectGrokAccountIndex(
         if (accounts[index].isAvailable(nowMillis, ignoreCooldown = ignoreCooldown)) return index
     }
     return null
+}
+
+internal suspend fun CacheAttempt.selectGrok(
+    rows: List<GrokAccount>, fresh: suspend (GrokAccount) -> GrokAccount,
+): GrokAccount {
+    val now = System.currentTimeMillis()
+    // Preserve the existing last-resort path when every usable account is cooling down.
+    val ignoreCooldown = rows.none { it.isAvailable(now) }
+    return acquireAvailable(rows, rows.map { it.id }, "No available Grok account", fresh) { index ->
+        rows[index].isAvailable(now, ignoreCooldown = ignoreCooldown)
+    }
 }

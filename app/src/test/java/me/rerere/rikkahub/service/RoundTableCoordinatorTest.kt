@@ -868,6 +868,30 @@ class RoundTableCoordinatorTest {
         )
     }
 
+    @Test fun rejectedRetryAndReplacementKeepModelResultAndPage() = runBlocking {
+        for (replace in listOf(false, true)) for (deleted in listOf(false, true)) {
+            val run = newRun(explorerCount = 1)
+            val id = RoundTableSeatIds.explorer(0)
+            val callbacks = FakeCallbacks { _, _, _ -> validProposal("saved") }
+            val coordinator = coordinatorOf(run,callbacks)
+            try {
+                withTimeout(5000) { coordinator.runGroup(listOf(id)) { emptyList() } }
+                val before = run.snapshot()
+                val saved = checkNotNull(coordinator.resultOf(id))
+                val command = if (replace) RoundTableSeatCommand.Replace(Uuid.random(),"replacement") else RoundTableSeatCommand.Retry
+                val old = me.rerere.rikkahub.data.model.MessageNode.of(UIMessage.assistant("old"))
+                val base = me.rerere.rikkahub.data.model.Conversation(assistantId=Uuid.random(),messageNodes=listOf(old))
+                val page = me.rerere.rikkahub.data.model.MessageNode(id=run.nodeId,messages=listOf(saved))
+                val live = base.copy(messageNodes = if (deleted) listOf(page) else listOf(
+                    old.copy(messages=listOf(old.currentMessage,UIMessage.assistant("different")),selectIndex=1),page))
+                val accepted = run.submitForTableHistory(id,command,base,base.currentMessages,live)
+                if (accepted) withTimeout(5000) { coordinator.runGroup(listOf(id)) { emptyList() } }
+                assertFalse(accepted);assertEquals(before,run.snapshot());assertEquals(saved,coordinator.resultOf(id))
+                assertTrue(callbacks.clearSeatOutputCalls.isEmpty());assertEquals(1,callbacks.generateCalls.size)
+            } finally { run.cleanup() }
+        }
+    }
+
     // ==================== v276：换模型/重试清旧输出 ====================
 
     @Test

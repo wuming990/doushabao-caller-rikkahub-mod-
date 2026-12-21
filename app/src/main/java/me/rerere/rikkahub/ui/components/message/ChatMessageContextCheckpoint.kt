@@ -34,6 +34,7 @@ import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Package01
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.service.isSmartCard
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 
 /**
@@ -47,7 +48,8 @@ fun ChatMessageContextCheckpoint(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
+    var expanded by rememberSaveable(message.id) { mutableStateOf(false) }
+    val smart = message.isSmartCard()
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -70,7 +72,7 @@ fun ChatMessageContextCheckpoint(
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                text = stringResource(R.string.chat_page_compress_checkpoint_title),
+                text = if (smart) "以上内容已智能压缩" else stringResource(R.string.chat_page_compress_checkpoint_title),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -98,7 +100,7 @@ fun ChatMessageContextCheckpoint(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = stringResource(R.string.chat_page_compress_checkpoint_hint),
+                        text = if (smart) "取消压缩后恢复原记录，后续聊天保留。" else stringResource(R.string.chat_page_compress_checkpoint_hint),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -112,7 +114,7 @@ fun ChatMessageContextCheckpoint(
                         }
                         TextButton(onClick = onDelete) {
                             Text(
-                                text = stringResource(R.string.delete),
+                                text = if (smart) "取消压缩" else stringResource(R.string.delete),
                                 color = MaterialTheme.colorScheme.error,
                             )
                         }

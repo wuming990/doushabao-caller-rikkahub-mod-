@@ -4,6 +4,10 @@ import me.rerere.ai.provider.ProviderSetting
 
 private val iconCache = mutableMapOf<String, String>()
 
+// v1072: identify the provider card, not every model the provider offers.
+internal fun ProviderSetting.providerIconName(): String =
+    if (this is ProviderSetting.AntigravityAcp) "Gemini" else name
+
 // https://lobehub.com/zh/icons
 // v1021: Real web model IDs are opaque; provider identity must win before name matching/cache.
 fun computeAIIconByName(name: String, providerSetting: ProviderSetting?): String? =
@@ -36,6 +40,8 @@ fun computeAIIconByName(name: String): String? {
         PATTERN_AIHUBMIX.containsMatchIn(lowerName) -> "aihubmix-color.svg"
         PATTERN_NAAPI.containsMatchIn(lowerName) -> "naapi-color.svg"
         PATTERN_STA1N.containsMatchIn(lowerName) -> "sta1n.png"
+        PATTERN_XIAOLIHAI.containsMatchIn(lowerName) -> "xiaolihai.png"
+        PATTERN_SEAN_AI.containsMatchIn(lowerName) -> "seanai-color.svg"
         PATTERN_OLLAMA.containsMatchIn(lowerName) -> "ollama.svg"
         PATTERN_GITHUB.containsMatchIn(lowerName) -> "github.svg"
         PATTERN_CLOUDFLARE.containsMatchIn(lowerName) -> "cloudflare-color.svg"
@@ -56,6 +62,7 @@ fun computeAIIconByName(name: String): String? {
         PATTERN_VERCEL.containsMatchIn(lowerName) -> "vercel.svg"
         PATTERN_GROQ.containsMatchIn(lowerName) -> "groq.svg"
         PATTERN_TOKENPONY.containsMatchIn(lowerName) -> "tokenpony.svg"
+        PATTERN_THINKING_MACHINES.containsMatchIn(lowerName) -> "thinkingmachines.svg"
         PATTERN_LING.containsMatchIn(lowerName) -> "ling.png"
         PATTERN_MIMO.containsMatchIn(lowerName) -> "xiaomimimo.svg"
         PATTERN_LONGCAT.containsMatchIn(lowerName) -> "longcat-color.svg"
@@ -86,7 +93,7 @@ private val PATTERN_ANTHROPIC = Regex("anthropic")
 private val PATTERN_CLAUDE = Regex("claude")
 private val PATTERN_DEEPSEEK = Regex("deepseek")
 private val PATTERN_GROK = Regex("grok")
-private val PATTERN_QWEN = Regex("qwen|qwq|qvq|\\bwanx?[\\d-]")
+private val PATTERN_QWEN = Regex("qwen|qwq|qvq|happywan|\\bwanx?[\\d-]")
 private val PATTERN_DOUBAO = Regex("doubao|豆包|火山")
 private val PATTERN_OPENROUTER = Regex("openrouter")
 private val PATTERN_ZHIPU = Regex("zhipu|智谱|glm")
@@ -101,6 +108,8 @@ private val PATTERN_SILLICON_CLOUD = Regex("silicon|硅基")
 private val PATTERN_AIHUBMIX = Regex("aihubmix")
 private val PATTERN_NAAPI = Regex("naapi|钠api|鈉api")
 private val PATTERN_STA1N = Regex("sta1n")
+private val PATTERN_XIAOLIHAI = Regex("小力孩|ygxnhzy")
+private val PATTERN_SEAN_AI = Regex("\\bsean\\s*ai|seanaiai|入梦")
 private val PATTERN_OLLAMA = Regex("ollama")
 private val PATTERN_GITHUB = Regex("github")
 private val PATTERN_CLOUDFLARE = Regex("cloudflare")
@@ -121,7 +130,8 @@ private val PATTERN_PPIO = Regex("ppio|派欧")
 private val PATTERN_VERCEL = Regex("vercel")
 private val PATTERN_GROQ = Regex("groq")
 private val PATTERN_TOKENPONY = Regex("tokenpony|小马算力")
-private val PATTERN_LING = Regex("ling|ring|百灵")
+private val PATTERN_THINKING_MACHINES = Regex("thinking.?machines|inkling")
+private val PATTERN_LING = Regex("\\b(ling|ring)(?![a-z])|百灵")
 private val PATTERN_MIMO = Regex("mimo|xiaomi|小米")
 private val PATTERN_LONGCAT = Regex("longcat")
 private val PATTERN_ELEVENLABS = Regex("elevenlabs")

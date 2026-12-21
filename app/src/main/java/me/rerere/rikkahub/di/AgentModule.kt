@@ -76,6 +76,7 @@ val agentModule = module {
                 // Resolved lazily: ChatService itself depends on the agent manager.
                 bindingReadTransaction = { read -> mainDatabase.withTransaction { read() } },
                 liveConversationById = { id -> get<me.rerere.rikkahub.service.ChatService>().peekAgentConversationMetadata(id) },
+                picturesById = { id -> get<me.rerere.rikkahub.service.ChatService>().agentPictures(id) },
             ),
             scope = get(),
             maxConcurrent = 4,

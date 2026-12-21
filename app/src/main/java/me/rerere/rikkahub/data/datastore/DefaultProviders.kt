@@ -55,6 +55,11 @@ val DEFAULT_PROVIDERS = listOf(
             Text(stringResource(R.string.gemini_provider_short_description))
         },
     ),
+    // v1071: selecting the account explicitly is the only way to start/download Google CLI.
+    ProviderSetting.AntigravityAcp(
+        id = Uuid.parse("014400a3-54f4-44eb-a843-2ec92cbfd334"),
+        shortDescription = { Text("Google 官方程序 · 独立登录，首次使用需下载组件") },
+    ),
     // v323：Gemini 网页版（浏览器 Cookie 直连 gemini.google.com，非官方接口）。
     // 默认关闭；用户在配置页粘贴 Cookie 后再启用。
     ProviderSetting.GeminiWeb(

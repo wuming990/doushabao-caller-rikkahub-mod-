@@ -31,6 +31,9 @@ import okhttp3.Call
 import okhttp3.FormBody
 import okhttp3.Response
 import okhttp3.MediaType.Companion.toMediaType
+import me.rerere.rikkahub.data.ai.account.AccountCacheRoute
+import me.rerere.rikkahub.data.ai.account.CacheAttempt
+import me.rerere.rikkahub.data.ai.account.acquireAvailable
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -39,6 +42,7 @@ class GeminiAccountRepository internal constructor(
     private val store: GeminiCredentialStore,
     private val client: OkHttpClient,
     private val json: Json,
+    internal val cacheRoute: AccountCacheRoute = AccountCacheRoute(),
 ) {
     private val mutex = Mutex()
     private var state = store.read().let { stored ->
@@ -100,7 +104,9 @@ class GeminiAccountRepository internal constructor(
                 withContext(NonCancellable) {
                     store.write(updated)
                     state = updated
+                    cacheRoute.rowsChanged(_accounts.value.map { it.id }, updated.accounts.map { it.id })
                     _accounts.value = updated.accounts
+                    cacheRoute.loginReplaced(account.id)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -147,7 +153,16 @@ class GeminiAccountRepository internal constructor(
             updateState(
                 state.copy(accounts = state.accounts.filterNot { it.id == account.id } + account)
             )
+            cacheRoute.loginReplaced(account.id)
             account
+        }
+    }
+
+    internal suspend fun acquireFor(attempt: CacheAttempt?, modelId: String): GeminiAccount {
+        if (attempt == null) return acquireAccount()
+        return mutex.withLock {
+            if (state.accounts.isEmpty()) error("No Google account is signed in")
+            attempt.selectGemini(state.accounts, modelId) { ensureFreshLocked(it) }
         }
     }
 
@@ -170,7 +185,9 @@ class GeminiAccountRepository internal constructor(
         replaceAccount(accountId) { it.copy(enabled = enabled) }
     }
 
-    suspend fun markInvalid(accountId: String) = mutex.withLock {
+    // A late response cannot invalidate a new login reusing the same row id.
+    suspend fun markInvalid(accountId: String, issued: GeminiAccount? = null) = mutex.withLock {
+        if (issued != null && state.accounts.singleOrNull { it.id == accountId } !== issued) return@withLock
         replaceAccount(accountId) { it.copy(tokenStatus = GeminiTokenStatus.INVALID) }
     }
 
@@ -181,6 +198,7 @@ class GeminiAccountRepository internal constructor(
                 nextAccountIndex = 0,
             )
         )
+        cacheRoute.loginReplaced(accountId)
     }
 
     suspend fun refreshAccount(accountId: String): GeminiAccount = mutex.withLock {
@@ -565,6 +583,7 @@ class GeminiAccountRepository internal constructor(
     private fun updateState(newState: GeminiAccountState) {
         state = newState
         store.write(newState)
+        cacheRoute.rowsChanged(_accounts.value.map { it.id }, newState.accounts.map { it.id })
         _accounts.value = newState.accounts
     }
 
@@ -1005,4 +1024,33 @@ internal fun selectGeminiAccountIndex(
         if (accounts[index].isAvailable()) return index
     }
     return null
+}
+
+// v1062: a Gemini bucket is not a Claude/GPT bucket. Unknown models, missing amounts
+// and stale undated zeroes cannot permanently disable an account.
+private fun GeminiAccount.hasLiveLimit(modelId: String, now: Long): Boolean {
+    val snapshot = usage ?: return false
+    val name = modelId.lowercase().substringAfterLast('/')
+    val family = when {
+        name.startsWith("gemini") -> "gemini"
+        name.startsWith("claude") || name.startsWith("gpt") -> "3p"
+        else -> return false
+    }
+    fun spent(remaining: Double, reset: Long?): Boolean = remaining <= 0.0 &&
+        (reset?.let { it > now / 1000 } ?: (now - snapshot.updatedAt in 0L until 300_000L))
+    // The old endpoint reports a minimum over *all* models. It is not a per-model limit.
+    // Only the named, shared family windows are reliable; e.g. an image-only bucket is unrelated.
+    val shared = setOf("$family-5h", "$family-weekly")
+    return snapshot.groups.any { group -> group.buckets.any { bucket ->
+        bucket.bucketId.lowercase().replace('_', '-') in shared && spent(bucket.remainingFraction, bucket.resetsAt)
+    } }
+}
+
+internal suspend fun CacheAttempt.selectGemini(
+    rows: List<GeminiAccount>, modelId: String, fresh: suspend (GeminiAccount) -> GeminiAccount,
+): GeminiAccount {
+    val now = System.currentTimeMillis()
+    return acquireAvailable(rows, rows.map { it.id }, "No available Google account", fresh) { index ->
+        rows[index].isAvailable() && !rows[index].hasLiveLimit(modelId, now)
+    }
 }

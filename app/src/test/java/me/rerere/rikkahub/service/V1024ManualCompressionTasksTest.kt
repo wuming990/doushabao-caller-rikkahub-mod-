@@ -141,8 +141,10 @@ class V1024ManualCompressionTasksTest {
     @Test fun `接线守卫 原对话进度可见且智能写回检查源内容未变`() {
         val service = source("service/ChatService")
         assertTrue(service.contains("expectedManualSource = source"))
-        assertTrue(service.contains("commitManualSmartCompression("))
-        assertTrue(source("service/ManualSmartCompressionCommit").contains("latest.messageNodes == source.messageNodes"))
+        assertTrue(service.contains("session.commitSmartCard("))
+        val card = source("service/SmartCard")
+        assertTrue(card.contains("latest.acceptsSummarySource(source)") && card.contains("ClassicBoundary.count(source, 0).matches(this)") && card.contains("incarnation == revision"))
+        assertTrue(card.contains("latest.messageNodes.take(size) + card + latest.messageNodes.drop(size)"))
         val page = source("ui/pages/chat/ChatPage")
         assertTrue(page.contains("ManualCompressionNotice(manualCompressionJob)"))
         assertTrue(page.contains("runningCompressionJob = manualCompressionJob"))

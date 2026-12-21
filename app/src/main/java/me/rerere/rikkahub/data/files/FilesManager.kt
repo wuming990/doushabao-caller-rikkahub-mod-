@@ -242,6 +242,45 @@ class FilesManager(
         file.toUri()
     }
 
+    // v1067: stage only this pick. Nothing is registered or assigned to the chat after removal.
+    internal suspend fun importCodexVideo(uri: Uri, name: String, stillWanted: () -> Boolean, accept: (Uri) -> Unit) {
+        withContext(Dispatchers.IO) {
+            val temp = File.createTempFile("selected-video-", ".partial", context.cacheDir)
+            try {
+                val task = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
+                val copied = context.contentResolver.openInputStream(uri)?.use { input ->
+                    temp.outputStream().use { output ->
+                        me.rerere.rikkahub.data.codex.copyPickedVideo(input,output,
+                            me.rerere.rikkahub.data.codex.CODEX_VIDEO_BYTES) { task?.isActive != false && stillWanted() }
+                    }
+                } ?: error("无法读取视频")
+                if (!copied || !stillWanted()) return@withContext
+                // A source may report null/octet-stream even when selected via video/*.
+                val info = android.media.MediaMetadataRetriever()
+                val mime = try {
+                    info.setDataSource(temp.path)
+                    require(info.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes") {
+                        "文件未包含可读取的画面，请选择其他视频"
+                    }
+                    info.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_MIMETYPE)
+                        ?.takeIf { it.startsWith("video/") } ?: "video/mp4"
+                } finally { info.release() }
+                val target = createTargetFile(FileFolders.UPLOAD,"video",mime)
+                withContext(Dispatchers.Main.immediate) {
+                    if (stillWanted()) {
+                        // Both directories are on the same app-private volume. Do not copy a large file on Main.
+                        check(!target.exists() && temp.renameTo(target)) { "视频保存失败，请检查存储空间" }
+                        accept(target.toUri())
+                        trackManagedFile(FileFolders.UPLOAD,target,name,mime)
+                    }
+                }
+            } finally {
+                // Only the uncommitted scratch file allocated above, never an input or saved attachment.
+                if (temp.exists()) temp.delete()
+            }
+        }
+    }
+
     /** v255：读取 content:// 或 file:// Uri 的字节大小；读取失败返回 null */
     fun getUriSizeBytes(uri: Uri): Long? = runCatching {
         when (uri.scheme) {

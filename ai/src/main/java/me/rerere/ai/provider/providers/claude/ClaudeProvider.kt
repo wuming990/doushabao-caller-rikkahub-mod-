@@ -70,6 +70,7 @@ import me.rerere.ai.util.withKeyRetry
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
 import me.rerere.ai.util.logRequestBody
+import me.rerere.ai.util.logResponseContent
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.parseErrorDetail
 import me.rerere.ai.util.isKeyRetryableError
@@ -856,7 +857,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                 // v1012：换密钥 / 降档 / refusal 重发之后，被取代的旧连接还会迟到回调，
                 // 整批丢弃（否则旧连接的收尾会把新流 close 掉，新 key 的回答一个字都到不了界面）
                 if (eventSource in obsoleteSources) return
-                Log.d(TAG, "onEvent: type=$type, data=$data")
+                logResponseContent(TAG) { "onEvent: type=$type, data=$data" }
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
                     sendChunks(result.chunks)
@@ -970,11 +971,11 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                 try {
                     if (!bodyRaw.isNullOrBlank()) {
                         val bodyElement = Json.parseToJsonElement(bodyRaw)
-                        Log.i(TAG, "Error response: $bodyElement")
+                        logResponseContent(TAG) { "Error response: $bodyElement" }
                         exception = bodyElement.parseErrorDetail()
                     }
                 } catch (e: Throwable) {
-                    Log.w(TAG, "onFailure: failed to parse from $bodyRaw")
+                    logResponseContent(TAG) { "onFailure: failed to parse from $bodyRaw" }
                     e.printStackTrace()
                 } finally {
                     // v285：同 ResponseAPI —— exception 为 null 时必须造一个带状态码的异常，

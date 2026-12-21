@@ -38,12 +38,20 @@ interface KeyRoulette {
 // 现在半角/全角逗号、顿号「、」、半角/全角分号、全角空格（\u3000）与各种空白都算分隔符。
 private val SPLIT_KEY_REGEX = "[\\s,，、;；\u3000]+".toRegex() // 空格换行逗号（半角/全角）顿号分号全角空格
 
-private fun splitKey(key: String): List<String> {
+internal fun splitKey(key: String): List<String> {
     return key
         .split(SPLIT_KEY_REGEX)
         .map { it.trim() }
         .filter { it.isNotBlank() }
         .distinct()
+}
+
+// v1073: retain the whole provider history while excluding keys tried by this one request.
+internal fun KeyRoulette.untriedKey(pool: List<String>, providerId: String, tried: Set<String>): String {
+    if (this is LruKeyRoulette) return select(pool, providerId, tried)
+    val candidates = pool.filterNot(tried::contains)
+    val picked = next(candidates.joinToString(" "), providerId)
+    return picked.takeIf { it in candidates } ?: candidates.first()
 }
 
 internal class DefaultKeyRoulette : KeyRoulette {
@@ -96,6 +104,11 @@ private class LruKeyRoulette(
         val keyList = splitKey(keys)
         if (keyList.isEmpty()) return keys
 
+        return select(keyList, providerId, emptySet())
+    }
+
+    fun select(keyList: List<String>, providerId: String, tried: Set<String>): String {
+        val remaining = keyList.filterNot(tried::contains)
         synchronized(LruFileLock) {
             val now = System.currentTimeMillis()
             val allCache = loadCache().toMutableMap()
@@ -111,7 +124,7 @@ private class LruKeyRoulette(
                 .filter { (k, failedAt) -> k in keyList && now - failedAt < KEY_FAILED_COOLDOWN_MS }
                 .keys
                 .toSet()
-            val pool = keyList.filter { it !in failedKeys }.ifEmpty { keyList }
+            val pool = remaining.filter { it !in failedKeys }.ifEmpty { remaining }
 
             // 优先选从未使用的 key，否则选最久未使用的
             val selected = pool.firstOrNull { it !in providerCache }

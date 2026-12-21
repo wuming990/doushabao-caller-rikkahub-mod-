@@ -40,6 +40,8 @@ import me.rerere.rikkahub.data.ai.RequestLoggingInterceptor
 import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.ai.UsageRecorder
 import me.rerere.rikkahub.data.ai.account.ProviderAccountManager
+import me.rerere.rikkahub.ui.pages.setting.components.DisplayPool
+import me.rerere.rikkahub.ui.pages.setting.components.accountCacheRoute
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.transformers.AssistantTemplateLoader
 import me.rerere.rikkahub.data.ai.transformers.TemplateTransformer
@@ -314,6 +316,7 @@ val dataSourceModule = module {
     single {
         GrokAccountRepository(
             store = GrokCredentialStore(context = get(), json = get()),
+            cacheRoute = accountCacheRoute(get<Context>(), DisplayPool.Grok),
             client = get(named("grok")),
             json = get(),
         )
@@ -332,6 +335,7 @@ val dataSourceModule = module {
     single {
         GeminiAccountRepository(
             store = GeminiCredentialStore(context = get(), json = get()),
+            cacheRoute = accountCacheRoute(get<Context>(), DisplayPool.Gemini),
             client = get(named("gemini")),
             json = get(),
         )
@@ -358,6 +362,7 @@ val dataSourceModule = module {
     single {
         CodexAccountRepository(
             store = CodexCredentialStore(context = get(), json = get()),
+            cacheRoute = accountCacheRoute(get<Context>(), DisplayPool.Codex),
             client = get(named("codex")),
             json = get(),
         )
@@ -371,6 +376,8 @@ val dataSourceModule = module {
             repository = get(),
         )
     }
+
+    single { me.rerere.rikkahub.data.acp.AcpRuntime(get<Context>()) { get<me.rerere.rikkahub.data.repository.WorkspaceRepository>() } }
 
     // v274：ProviderManager 在官方三家之外注册三套账号登录 provider（照搬 ExTV，
     // 不含其本地模型注册）。官方三家仍走 ProviderManager init 里的 ReasoningFallbackProvider 包裹。
@@ -405,6 +412,10 @@ val dataSourceModule = module {
                     repository = geminiRepository,
                     json = json,
                 )
+            )
+            pm.registerProvider(
+                "antigravity_acp",
+                me.rerere.rikkahub.data.acp.AntigravityAcpProvider(get<me.rerere.rikkahub.data.acp.AcpRuntime>()),
             )
             // v323：Gemini 网页版（浏览器 cookie 直连），与上面的反重力通道互不影响
             pm.registerProvider(
@@ -463,8 +474,10 @@ val dataSourceModule = module {
         )
     }
 
+    single<OkHttpClient>(named("media-private")) { mediaOnlyClient(get()) }
+
     single {
-        MediaGenerationManager(client = get())
+        MediaGenerationManager(client = get(named("media-private")))
     }
 
     single<Retrofit> {

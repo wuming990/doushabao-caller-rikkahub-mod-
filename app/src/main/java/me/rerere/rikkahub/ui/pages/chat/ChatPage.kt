@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import me.rerere.rikkahub.ui.pages.home.isHomeTwoPane
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.NonCancellable
@@ -61,7 +62,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -84,6 +84,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import me.rerere.rikkahub.data.codex.CODEX_VIDEO_BYTES
+import me.rerere.rikkahub.data.codex.CodexVideoPick
+import me.rerere.rikkahub.data.codex.videoDestinationAllowed
+import me.rerere.rikkahub.data.codex.canUseCodexVideo
+import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
@@ -122,8 +127,22 @@ import me.rerere.rikkahub.service.RoundTableTaskGuard
 import me.rerere.rikkahub.service.approxConversationTokens
 import me.rerere.rikkahub.service.buildContextUsageInfo
 import me.rerere.rikkahub.service.reportedConversationTokens
-import me.rerere.rikkahub.service.resolveAutoCompressTriggerTokens
+import me.rerere.rikkahub.data.model.autoPlanFor
+import me.rerere.rikkahub.service.SmartDeletePlan
+import me.rerere.rikkahub.service.smartDeletePlan
+import me.rerere.rikkahub.service.inlineUsage
+import me.rerere.rikkahub.service.isSmartCard
+import me.rerere.rikkahub.service.briefContextKey
+import me.rerere.rikkahub.service.effectiveReplyTokens
+import me.rerere.rikkahub.service.latestReplyTokens
+import me.rerere.rikkahub.service.usesReplyWindow
+import me.rerere.rikkahub.service.replyWindow
+import me.rerere.rikkahub.service.containsBriefSource
+import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.ui.components.ai.BackgroundTasksSheet
+import me.rerere.rikkahub.service.ClassicBoundary
+import me.rerere.rikkahub.service.ClassicTimeline
+import me.rerere.rikkahub.ui.components.ai.ChatCompressionDialog
 import me.rerere.rikkahub.ui.components.ai.ChatInput
 import me.rerere.rikkahub.ui.components.ai.ChatTopBarCapsule
 import me.rerere.rikkahub.ui.components.ai.ChatFileBrowserSheet
@@ -169,10 +188,11 @@ fun ChatPage(
     // 用户原话：「需要保证可以正常回到主对话」。
     showBack: Boolean = false,
     submittedAfter: Uuid? = null,
+    assistantId: Uuid? = null,
 ) {
     val vm: ChatVM = koinViewModel(
         parameters = {
-            parametersOf(id.toString())
+            parametersOf(id.toString(), assistantId?.toString())
         }
     )
     // v300：每次进入本对话页都检查一次「本对话上次用的模型」。
@@ -184,6 +204,7 @@ fun ChatPage(
 
     val setting by vm.settings.collectAsStateWithLifecycle()
     val conversation by vm.conversation.collectAsStateWithLifecycle()
+    me.rerere.rikkahub.ui.pages.setting.components.AcpConversationPrompt(conversation.id.toString())
     val loadingJob by vm.conversationJob.collectAsStateWithLifecycle()
     val processingStatus by vm.processingStatus.collectAsStateWithLifecycle()
     val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
@@ -196,16 +217,17 @@ fun ChatPage(
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val softwareKeyboardController = LocalSoftwareKeyboardController.current
 
+    val imMode = navController.isImMode
     // Handle back press when drawer is open
-    BackHandler(enabled = drawerState.isOpen) {
+    BackHandler(enabled = !imMode && drawerState.isOpen) {
         scope.launch {
             drawerState.close()
         }
     }
 
     // Hide keyboard when drawer is open
-    LaunchedEffect(drawerState.isOpen) {
-        if (drawerState.isOpen) {
+    LaunchedEffect(drawerState.isOpen, imMode) {
+        if (!imMode && drawerState.isOpen) {
             softwareKeyboardController?.hide()
         }
     }
@@ -251,6 +273,30 @@ fun ChatPage(
     }
 
     when {
+        // v1061: never write a null folder to an existing conversation from the all-chats list.
+        imMode -> {
+            ChatPageContent(
+                inputState = inputState,
+                loadingJob = loadingJob,
+                processingStatus = processingStatus,
+                setting = setting,
+                conversation = conversation,
+                drawerState = drawerState,
+                navController = navController,
+                vm = vm,
+                chatListState = chatListState,
+                enableWebSearch = enableWebSearch,
+                currentChatModel = currentChatModel,
+                bigScreen = isHomeTwoPane(),
+                errors = errors,
+                onDismissError = { vm.dismissError(it) },
+                onClearAllErrors = { vm.clearAllErrors() },
+                showBack = showBack || !isHomeTwoPane(),
+                processView = showBack,
+                submittedAfter = submittedAfter?.takeUnless { submittedAnchorUsed },
+                onSubmittedAnchorUsed = { submittedAnchorUsed = true },
+            )
+        }
         isBigScreen -> {
             PermanentNavigationDrawer(
                 drawerContent = {
@@ -344,6 +390,7 @@ private fun ChatPageContent(
     onClearAllErrors: () -> Unit,
     // v224：圆桌「查看过程」进来的过程对话，顶栏用返回箭头代替抽屉按钮
     showBack: Boolean = false,
+    processView: Boolean = showBack,
     submittedAfter: Uuid? = null,
     onSubmittedAnchorUsed: () -> Unit = {},
 ) {
@@ -363,6 +410,7 @@ private fun ChatPageContent(
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val selectionState = rememberChatSelectionState()
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var pendingSmartDelete by remember(conversation.id) { mutableStateOf<SmartDeletePlan?>(null) }
     val hazeState = rememberHazeState()
     // v323：官方 3.1 的会话视角助手 —— 模型/思考档/MCP/技能以会话配置为准。
     // 旧写法 setting.getCurrentAssistant() 是「全局当前助手」，bind 过 config 的会话里
@@ -379,6 +427,50 @@ private fun ChatPageContent(
     // v316：v315 那个「先弹框写题目」的确认框已撤 —— 用户拍板改走输入框
     // （能顺手加图片/文件）。开始讨论的入口见 GroupChatPanel 的 onContinue / onStartWithTopic。
     val groupConfig = setting.groupChatConfigs[conversation.id]
+    // v1067: never start a paid discussion with an attachment meant for the local Codex reader.
+    fun videoNotReady(discussion: Boolean = false): Boolean {
+        if (!inputState.hasPendingCodexVideo() && inputState.messageContent.none { it is UIMessagePart.Video }) return false
+        val originalVideos = if (inputState.isEditing()) inputState.toDraft().editingParts.orEmpty()
+            .filterIsInstance<UIMessagePart.Video>().map { it.url }.toSet() else emptySet()
+        val parts = if (discussion || originalVideos.isEmpty()) inputState.messageContent else
+            inputState.messageContent.filterNot { it is UIMessagePart.Video && it.url in originalVideos }
+        val issue = when {
+            inputState.hasPendingCodexVideo() -> "视频还未就绪，请稍候或重试失败的附件"
+            !parts.any { it is UIMessagePart.Video } -> return false
+            !videoDestinationAllowed(parts, currentChatModel, currentChatModel?.findProvider(setting.providers), discussion) ->
+                if (discussion) "所选 Codex 视频仅用于普通聊天，已保留在输入框"
+                else "当前渠道与所选视频不匹配，请切回原模型或重新选择视频"
+            else -> return false
+        }
+        toaster.show(issue, type = ToastType.Warning)
+        return true
+    }
+    val manualCompressionJob by vm.manualCompressionJob.collectAsStateWithLifecycle()
+    val allowPosition = !processView && groupConfig?.enabled != true
+    var keepRound by remember(conversation.id, allowPosition) { mutableStateOf<ClassicBoundary?>(null) }
+    keepRound?.let { picked ->
+        ChatCompressionDialog(
+            conversation = conversation, assistant = assistant, settings = setting,
+            initialBoundary = picked, runningCompressionJob = manualCompressionJob,
+            onCompressContext = { prompt, source, custom -> vm.handleCompressContext(prompt, source, custom) },
+            onCompressContextClassic = { prompt, keep, protect ->
+                vm.handleCompressContextClassic(prompt, keep, protect, ClassicBoundary.count(conversation, keep))
+            },
+            onCompressAt = { prompt, cut, protect -> vm.handleCompressContextClassic(prompt, cut.keep, protect, cut) },
+            onDismiss = { keepRound = null },
+        )
+    }
+    var replyTarget by remember(conversation.id) { mutableStateOf<MessageNode?>(null) }
+    val pendingBrief by vm.replyDraft.collectAsStateWithLifecycle()
+    replyTarget?.let { chosen ->
+        androidx.compose.runtime.key(conversation.id, chosen.id, chosen.currentMessage.id) {
+            ReplyCompressionSheet(
+                chosen, conversation, setting, vm, pendingBrief,
+                busy = loadingJob != null || manualCompressionJob != null,
+                close = { replyTarget = null },
+            )
+        }
+    }
     // v314：成员是否够两个。删过模型之后配置还在、但讨论开不起来，面板要据此说清楚
     //（不然用户只会看到「点了没反应」—— 审查位 v314 抓的那类体验问题）。
     val groupMembersEnough = remember(groupConfig, setting.providers) {
@@ -390,7 +482,6 @@ private fun ChatPageContent(
         config.memberModelIds.count { it in existing } >= GroupChatConfig.MIN_MEMBERS
     }
     val agentThreads by vm.agentThreads.collectAsStateWithLifecycle()
-    val manualCompressionJob by vm.manualCompressionJob.collectAsStateWithLifecycle()
     // v1023：只上移显示状态，不碰代理任务；换对话时默认收起。
     var agentPanelExpanded by remember(conversation.id) { mutableStateOf(false) }
     val agentPanelAvailable = setting.enableAgentTools && assistant.enableAgentTools &&
@@ -418,29 +509,26 @@ private fun ChatPageContent(
     // 输入框上方常显的「当前上下文占用」。
     // 真实用量的读取很便宜，可以跟着对话实时更新；没有真实用量时才需要遍历全文估算，
     // 那条路径按消息节点数量做节流，避免流式输出过程中每收到一个字都把整段对话重算一遍。
+    val auto = setting.autoPlanFor(assistant)
     val contextUsage = if (setting.displaySetting.showContextUsage) {
-        val reportedTokens = remember(conversation.messageNodes) {
-            reportedConversationTokens(conversation)
+        val window = setting.replyWindow(conversation)
+        val briefKey = remember(conversation.messageNodes) { conversation.currentMessages.briefContextKey() }
+        val countTools = conversation.usesReplyWindow(auto.enabled && auto.localFirst)
+        val reportedTokens = remember(conversation.messageNodes, window, countTools, auto.inPlace) {
+            if (auto.inPlace) conversation.inlineUsage(window)?.toLong()
+            else if (countTools) conversation.latestReplyTokens(window) else reportedConversationTokens(conversation)
         }
-        val approxTokens = remember(conversation.messageNodes.size, reportedTokens == null) {
-            if (reportedTokens == null) approxConversationTokens(conversation) else 0L
+        val selectedVersions = if (countTools) conversation.messageNodes.map { it.currentMessage.id } else null
+        val approxTokens = remember(conversation.id, conversation.messageNodes.size, reportedTokens == null, briefKey, selectedVersions,
+            window, countTools, loadingJob == null, conversation.messageNodes.lastOrNull()?.currentMessage?.id) {
+            if (reportedTokens != null) 0L else if (countTools) conversation.effectiveReplyTokens(window)
+            else approxConversationTokens(conversation)
         }
         // 分母跟着「特殊模型」表走：当前模型单独设过就用它自己的值
-        val triggerTokens = remember(
-            assistant.autoCompressTriggerTokens,
-            assistant.chatModelId,
-            setting.chatModelId,
-            setting.autoCompressModelOverrides,
-        ) {
-            resolveAutoCompressTriggerTokens(
-                assistant = assistant,
-                chatModelId = assistant.chatModelId ?: setting.chatModelId,
-                overrides = setting.autoCompressModelOverrides,
-            )
-        }
-        remember(reportedTokens, approxTokens, assistant.enableAutoCompress, triggerTokens) {
+        val triggerTokens = auto.limit(setting.getChatModelOf(conversation))
+        remember(reportedTokens, approxTokens, auto.enabled, triggerTokens) {
             buildContextUsageInfo(
-                assistant = assistant,
+                assistant = assistant.copy(enableAutoCompress = auto.enabled),
                 triggerTokens = triggerTokens,
                 reportedTokens = reportedTokens,
                 approxTokens = approxTokens,
@@ -690,6 +778,10 @@ private fun ChatPageContent(
                     )
                     // v1024：压缩在本对话后台继续，不盖住侧栏和新建对话入口。
                     ManualCompressionNotice(manualCompressionJob)
+                    if (!processView) ForkCompressionNotice(vm.forkTransfers, navController, conversation.id, inputState, draftReady)
+                    pendingBrief?.let { task ->
+                        ReplyDraftBar(task, conversation, vm) { replyTarget = it }
+                    }
                     if (draftSaveFailed) {
                         Text(stringResource(R.string.chat_private_draft_not_saved), style = MaterialTheme.typography.bodySmall)
                     }
@@ -734,6 +826,7 @@ private fun ChatPageContent(
                                 toaster.show("请先选择模型", type = ToastType.Error)
                                 return@ChatInput
                             }
+                            if (videoNotReady(groupConfig?.enabled == true || processView)) return@ChatInput
                             // v255/v323：附件还在处理中 / 有失败附件时不让发送。
                             // 官方 3.1 重做聊天页时丢了这个拦截，附件还在复制就能点发送。
                             if (inputState.hasPendingProcessing()) {
@@ -754,26 +847,19 @@ private fun ChatPageContent(
                                 // v268/v323：发送前「自动压缩分叉」。官方 3.1 重做聊天页时
                                 // 把这段覆盖掉了，ChatVM 里的两个函数变成死代码 —— 用户的
                                 // 自动压缩设置看起来还在，实际从不生效。
-                                if (vm.shouldAutoCompressBeforeSend()) {
-                                    scope.launch {
-                                        toaster.show(
-                                            context.getString(R.string.chat_page_auto_compress_branching),
-                                            type = ToastType.Info,
-                                        )
-                                        runCatching {
-                                            val fork = vm.autoCompressForkForSend()
-                                            navigateToChatPage(navController, chatId = fork.id,
-                                                submittedAfter = fork.messageNodes.lastAnchorableUser() ?: Uuid.NIL)
-                                            vm.sendMessageToConversation(fork.id, contents)
-                                        }.onFailure {
-                                            toaster.show(
-                                                context.getString(R.string.chat_page_auto_compress_failed_fallback),
-                                                type = ToastType.Warning,
-                                            )
-                                            chatScrollAnchor.anchorNextUserMessage(conversation.messageNodes)
-                                            vm.handleMessageSend(contents)
-                                        }
+                                if (auto.forSend && (groupConfig?.enabled == true || processView || loadingJob != null)) {
+                                    chatScrollAnchor.anchorNextUserMessage(conversation.messageNodes)
+                                    vm.handleMessageSend(contents)
+                                } else if (auto.forSend && (auto.localFirst || vm.shouldAutoCompressBeforeSend())) {
+                                    val accepted = vm.submitWithBriefCheck(contents)
+                                    if (accepted == null) {
+                                        val pending = vm.forkTransfers.items.value[conversation.id]
+                                        toaster.show(if (pending?.creating == true) "正在压缩并另开对话，当前输入已保留。"
+                                            else "正在检查上一条消息，当前输入已保留。", type = ToastType.Info)
+                                        return@ChatInput
                                     }
+                                    chatScrollAnchor.anchorNextUserMessage(conversation.messageNodes)
+                                    // v1078: the source page observes a completed handoff even after recreation.
                                 } else {
                                     chatScrollAnchor.anchorNextUserMessage(conversation.messageNodes)
                                     vm.handleMessageSend(contents)
@@ -782,6 +868,7 @@ private fun ChatPageContent(
                             inputState.clearInput()
                         },
                         onLongSendClick = {
+                            if (videoNotReady(groupConfig?.enabled == true || processView)) return@ChatInput
                             if (inputState.isEditing()) {
                                 vm.handleMessageEdit(
                                     parts = inputState.getContents(),
@@ -841,6 +928,12 @@ private fun ChatPageContent(
                         inputState.setContents(it.parts)
                     } else toaster.show(context.getString(R.string.chat_private_draft_loading), type = ToastType.Info)
                 },
+                onKeepRound = if (!allowPosition || manualCompressionJob != null) null else { node ->
+                    keepRound = ClassicTimeline(conversation).pick(node.id)
+                },
+                onCompressReply = if (processView || groupConfig?.enabled == true) null else { node ->
+                    if (conversation.containsBriefSource(node)) replyTarget = node
+                },
                 onForkMessage = {
                     scope.launch {
                         val fork = vm.forkMessage(message = it)
@@ -851,22 +944,15 @@ private fun ChatPageContent(
                     if (loadingJob != null) {
                         vm.showDeleteBlockedWhileGeneratingError()
                     } else {
-                        vm.deleteMessage(it)
+                        val action = conversation.smartDeletePlan(it.id)
+                        when {
+                            action == null -> vm.deleteMessage(it)
+                            action.confirm -> pendingSmartDelete = action
+                            else -> vm.confirmSmartAction(action)
+                        }
                     }
                 },
-                onUpdateMessage = { newNode ->
-                    vm.updateConversation(
-                        conversation.copy(
-                            messageNodes = conversation.messageNodes.map { node ->
-                                if (node.id == newNode.id) {
-                                    newNode
-                                } else {
-                                    node
-                                }
-                            }
-                        ))
-                    vm.saveConversationAsync()
-                },
+                onUpdateMessage = vm::selectReplyBranch,
                 onClickSuggestion = { suggestion ->
                     if (vm.draftReady.value) {
                         inputState.exitEditing()
@@ -885,22 +971,37 @@ private fun ChatPageContent(
                         chatListState.requestScrollToItem(index)
                     }
                 },
-                onToolApproval = { toolCallId, approved, reason ->
-                    vm.handleToolApproval(toolCallId, approved, reason)
+                onToolApproval = { node, toolCallId, approved, reason ->
+                    vm.handleToolApproval(toolCallId, approved, reason, node)
                 },
-                onToolAnswer = { toolCallId, answer ->
-                    vm.handleToolAnswer(toolCallId, answer)
+                onToolAnswer = { node, toolCallId, answer ->
+                    vm.handleToolAnswer(toolCallId, answer, node)
                 },
                 onToggleFavorite = { node ->
                     vm.toggleMessageFavorite(node)
                 },
                 onConversationSystemPromptChange = { newPrompt ->
-                    vm.updateConversation(conversation.copy(customSystemPrompt = newPrompt))
-                    vm.saveConversationAsync()
+                    vm.updateReplyOptions(conversation, conversation.copy(customSystemPrompt = newPrompt))
                 },
             )
         }
 
+        pendingSmartDelete?.let { action ->
+            val reverting = action.target.isSmartCard()
+            RikkaConfirmDialog(
+                show = true,
+                title = if (reverting) "取消这次和后面的智能压缩？" else "删除发言并取消相关智能压缩？",
+                confirmText = if (reverting) "取消压缩" else "确认删除",
+                dismissText = stringResource(R.string.cancel),
+                onConfirm = {
+                    pendingSmartDelete = null
+                    if (loadingJob == null) vm.confirmSmartAction(action) else vm.showDeleteBlockedWhileGeneratingError()
+                },
+                onDismiss = { pendingSmartDelete = null },
+                text = { Text(if (reverting) "将取消 ${action.dependent.size + 1} 次智能压缩，后续聊天保留。"
+                    else "将同时取消 ${action.dependent.size} 次智能压缩。其他消息不变，已引用这句话的回复不会被改写。") },
+            )
+        }
         RikkaConfirmDialog(
             show = showDeleteConfirm,
             title = stringResource(R.string.confirm_delete),
@@ -910,7 +1011,7 @@ private fun ChatPageContent(
                 showDeleteConfirm = false
                 scope.launch {
                     vm.deleteConversation(conversation).join()
-                    navigateToChatPage(navController)
+                    if (navController.isImMode) navController.popBackStack() else navigateToChatPage(navController)
                 }
             },
             onDismiss = { showDeleteConfirm = false },
@@ -919,6 +1020,7 @@ private fun ChatPageContent(
 
         if (showFilesSheet) {
             ChatFilesPickerSheet(
+                allowPosition = allowPosition,
                 inputState = inputState,
                 setting = setting,
                 conversation = conversation,
@@ -926,6 +1028,7 @@ private fun ChatPageContent(
                 vm = vm,
                 onDismiss = { showFilesSheet = false },
                 onRequestRoundTable = { autoSummarize ->
+                    if (videoNotReady(discussion = true)) return@ChatFilesPickerSheet
                     val contents = inputState.getContents()
                     roundTableRequest = RoundTableConfirmRequest(
                         autoSummarize = autoSummarize,
@@ -1093,6 +1196,7 @@ private fun ChatPageContent(
                     TextButton(
                         enabled = canStart,
                         onClick = {
+                            if (videoNotReady(discussion = true)) return@TextButton
                             val contents = inputState.getContents()
                             val attachments = contents.filterNot { it is UIMessagePart.Text }
                             val task = taskText.trim()
@@ -1153,6 +1257,8 @@ private fun startAttachCopy(
     inputState: ChatInputState,
     toaster: ToasterState,
     generatedCropJpeg: Boolean = false,
+    codexVideoOwner: String? = null,
+    retryPick: CodexVideoPick? = null,
     onLocalImageReady: (List<Uri>) -> Unit = {},
 ): List<Job> {
     if (uris.isEmpty()) return emptyList()
@@ -1165,12 +1271,15 @@ private fun startAttachCopy(
         )
         return emptyList()
     }
+    var lastVideoCopy: Job? = null
     uris.forEach { uri ->
         val name = filesManager.getFileNameFromUri(uri) ?: "附件"
         val mime = croppedJpegMime(filesManager.getFileMimeType(uri), generatedCropJpeg)
-        val kind = filesManager.classifyAttachment(mime)
+        val kind = if (codexVideoOwner != null) FilesManager.AttachmentKind.VIDEO else filesManager.classifyAttachment(mime)
         val sizeBytes = filesManager.getUriSizeBytes(uri)
-        val limit = if (kind == FilesManager.AttachmentKind.IMAGE) {
+        val limit = if (codexVideoOwner != null) {
+            CODEX_VIDEO_BYTES
+        } else if (kind == FilesManager.AttachmentKind.IMAGE) {
             FilesManager.MAX_ATTACH_IMAGE_BYTES
         } else {
             FilesManager.MAX_ATTACH_DOC_BYTES
@@ -1185,6 +1294,32 @@ private fun startAttachCopy(
         }
         val key = uri.toString()
         if (inputState.pendingAttachments[key]?.status == AttachmentPendingStatus.PROCESSING) return@forEach
+        if (codexVideoOwner != null) {
+            val pick = retryPick?.retry() ?: CodexVideoPick(codexVideoOwner)
+            val editTarget = inputState.editingMessage
+            val item = AttachmentPending(name, AttachmentPendingStatus.PROCESSING, copyRequest = pick)
+            inputState.updatePending(key, item)
+            val previous = lastVideoCopy
+            fun wanted() = inputState.pendingAttachments[key]?.copyRequest === pick && inputState.editingMessage == editTarget
+            val job = scope.launch {
+                previous?.join() // selected order, including slow large files and cancelled picks
+                if (!wanted()) return@launch
+                try {
+                    filesManager.importCodexVideo(uri, name, ::wanted) { saved ->
+                        inputState.messageContent = pick.insert(inputState.messageContent,saved.toString())
+                        inputState.removePending(key)
+                    }
+                } catch (stop: CancellationException) {
+                    throw stop
+                } catch (e: Exception) {
+                    if (wanted()) inputState.updatePending(key, item.copy(status = AttachmentPendingStatus.FAILED,
+                        error = "视频导入失败，请检查格式、大小和空间后重试"))
+                }
+            }
+            lastVideoCopy = job
+            copies += job
+            return@forEach
+        }
         val pending = AttachmentPending(displayName = name, status = AttachmentPendingStatus.PROCESSING)
         inputState.updatePending(key, pending)
         copies += scope.launch {
@@ -1240,11 +1375,13 @@ private fun retryAttachCopy(
     inputState: ChatInputState,
     toaster: ToasterState,
 ) {
-    if (!inputState.pendingAttachments.containsKey(uriString)) return
+    val prior = inputState.pendingAttachments[uriString] ?: return
     inputState.removePending(uriString)
     val uri = runCatching { uriString.toUri() }.getOrNull() ?: return
     startAttachCopy(
         uris = listOf(uri),
+        codexVideoOwner = (prior.copyRequest as? CodexVideoPick)?.owner,
+        retryPick = prior.copyRequest as? CodexVideoPick,
         scope = scope,
         filesManager = filesManager,
         inputState = inputState,
@@ -1254,6 +1391,7 @@ private fun retryAttachCopy(
 
 @Composable
 private fun ChatFilesPickerSheet(
+    allowPosition: Boolean,
     inputState: ChatInputState,
     setting: Settings,
     conversation: Conversation,
@@ -1365,6 +1503,7 @@ private fun ChatFilesPickerSheet(
         uris: List<Uri>,
         kind: FilesManager.AttachmentKind,
         pickedTarget: ChatImageTarget = ChatImageTarget.AiOnly,
+        codexVideoOwner: String? = null,
         afterLaunch: () -> Unit = ::dismissAll,
     ) {
         if (uris.isEmpty()) return
@@ -1375,6 +1514,8 @@ private fun ChatFilesPickerSheet(
             filesManager = filesManager,
             inputState = inputState,
             toaster = toaster,
+            // v1067: only this video picker gets the larger import allowance, not documents.
+            codexVideoOwner = codexVideoOwner?.takeIf { kind == FilesManager.AttachmentKind.VIDEO },
             onLocalImageReady = { localUris -> saveImagesToWorkspaceIfNeeded(localUris, pickedTarget) },
         )
         afterLaunch()
@@ -1479,10 +1620,27 @@ private fun ChatFilesPickerSheet(
             }
         }
 
+    var selectedVideoOwner by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedVideoChat by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedVideoEdit by rememberSaveable { mutableStateOf<String?>(null) }
+    fun codexDestination(): String? {
+        val chosen = setting.getChatModelOf(conversation)
+        val actual = chosen?.findProvider(setting.providers)
+        return actual?.id?.toString()?.takeIf { canUseCodexVideo(actual,chosen) }
+    }
     val videoPickerLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
+            val owner = selectedVideoOwner
+            val chat = selectedVideoChat
+            val editing = selectedVideoEdit
+            selectedVideoEdit = null
+            selectedVideoOwner = null
+            selectedVideoChat = null
             if (selectedUris.isNotEmpty()) {
-                attachSources(selectedUris, FilesManager.AttachmentKind.VIDEO)
+                if (owner != codexDestination() || (owner != null &&
+                    (chat != conversation.id.toString() || editing != inputState.editingMessage?.toString()))) {
+                    toaster.show("对话或模型已切换，请重新选择视频", type = ToastType.Warning)
+                } else attachSources(selectedUris, FilesManager.AttachmentKind.VIDEO, codexVideoOwner = owner)
             }
         }
 
@@ -1537,18 +1695,22 @@ private fun ChatFilesPickerSheet(
             },
             // v268：经典压缩（官方旧版流程）
             onCompressContextClassic = { additionalPrompt, keepRecentMessages, protectUserMessages ->
-                vm.handleCompressContextClassic(additionalPrompt, keepRecentMessages, protectUserMessages)
+                vm.handleCompressContextClassic(additionalPrompt, keepRecentMessages, protectUserMessages,
+                    ClassicBoundary.count(conversation, keepRecentMessages))
+            },
+            onCompressAt = if (!allowPosition) null else { prompt, cut, protect ->
+                vm.handleCompressContextClassic(prompt, cut.keep, protect, cut)
             },
             // v323：必须走 VM（ChatService.updateChatAssistant → withoutConversationFields 剥掉会话字段）。
             // 旧写法直接把「会话视角助手」整份写回 settings.assistants：以前 assistant 是全局助手
             // 所以无害，改成会话视角后，在 + 面板里改工作区/MCP/技能就会污染该助手的全局默认值，
             // 影响其它对话与新建对话（审查位抓，本轮引入的 P0）。
             onUpdateAssistant = vm::updateAssistant,
-            onUpdateSettings = { updated -> vm.updateSettings { updated } },
-            onUpdateConversation = {
-                vm.updateConversation(it)
-                vm.saveConversationAsync()
-            },
+            onUpdateSettings = { updated -> vm.updateSettings { latest ->
+                updated.copy(assistants=latest.assistants,autoCompressModelOverrides=latest.autoCompressModelOverrides)
+            } },
+            onCompressionSettings = { edit -> vm.updateSettings(edit) },
+            onUpdateConversation = { change -> vm.updateReplyOptions(conversation, change) },
             showInjectionSheet = showInjectionSheet,
             onShowInjectionSheetChange = { showInjectionSheet = it },
             showCompressDialog = showCompressDialog,
@@ -1559,7 +1721,13 @@ private fun ChatFilesPickerSheet(
                 choosingGallery = photoPanel.start()
                 showImageTargetDialog = true
             },
-            onPickVideo = { photoPanel.invalidate(); videoPickerLauncher.launch("video/*") },
+            onPickVideo = {
+                photoPanel.invalidate()
+                selectedVideoChat = conversation.id.toString()
+                selectedVideoEdit = inputState.editingMessage?.toString()
+                selectedVideoOwner = codexDestination()
+                videoPickerLauncher.launch("video/*")
+            },
             onPickAudio = { photoPanel.invalidate(); audioPickerLauncher.launch("audio/*") },
             onPickFile = { photoPanel.invalidate(); showFileBrowser = true },
             onStartVoiceMode = if (
@@ -1671,7 +1839,7 @@ private fun TopBar(
                             scope.launch { drawerState.open() }
                         }
                     ) {
-                        Icon(HugeIcons.Menu03, "Messages")
+                        Icon(HugeIcons.Menu03, stringResource(R.string.chat_page_open_conversation_list))
                     }
                 }
             }
@@ -1732,7 +1900,7 @@ private fun TopBar(
                         onNewChat()
                     }
                 ) {
-                    Icon(HugeIcons.MessageAdd01, "New Message")
+                    Icon(HugeIcons.MessageAdd01, stringResource(R.string.chat_page_new_conversation))
                 }
                 ChatPageMenu(
                     enabled = conversation.messageNodes.isNotEmpty(),

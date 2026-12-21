@@ -52,7 +52,20 @@ data class Model(
     val requestPrice: Double? = null,
 
     // 上下文窗口大小(token)
-    val contextLength: Int = 1_000_000,)
+    val contextLength: Int = 1_000_000,
+    // v1061: local estimates only. Blank threshold means normal rates, including older model settings.
+    val longContextRates: LongContextRates? = null,
+)
+
+@Serializable
+data class LongContextRates(
+    val threshold: Int? = null,
+    val input: Double = 2.0,
+    val cached: Double = 2.0,
+    val output: Double = 2.0,
+) {
+    val enabled: Boolean get() = (threshold ?: 0) > 0
+}
 
 @Serializable
 enum class ModelType {

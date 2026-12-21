@@ -1,6 +1,29 @@
 package me.rerere.ai.core
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerialName
+
+/** v1061: one provider receipt. No text, tool arguments, account details or prices. */
+@Serializable
+data class BillingRequest(
+    @SerialName("i") val input: Int = 0,
+    @SerialName("c") val cached: Int = 0,
+    @SerialName("o") val output: Int = 0,
+    // v1061: local model UUID only. No provider account, credentials or message content.
+    @SerialName("m") val modelId: String? = null,
+) {
+    companion object {
+        fun from(usage: TokenUsage?, modelId: String? = null): BillingRequest {
+            val input = usage?.promptTokens?.coerceAtLeast(0) ?: 0
+            return BillingRequest(
+                input,
+                usage?.cachedTokens?.coerceIn(0, input) ?: 0,
+                usage?.completionTokens?.coerceAtLeast(0) ?: 0,
+                modelId,
+            )
+        }
+    }
+}
 
 @Serializable
 data class TokenUsage(

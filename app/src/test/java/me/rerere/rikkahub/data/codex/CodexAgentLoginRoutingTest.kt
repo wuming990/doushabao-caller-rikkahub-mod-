@@ -39,6 +39,70 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CodexAgentLoginRoutingTest {
+    @Test fun manualStartUsesChosenCredentialsAcrossOrdinaryAndAgentAndMovesOnlyOnNextSend() = withFixture(beforeReply = {
+        if (requestCount == 3) throw IOException("fixture")
+    }) {
+        val route = repository.cacheRoute
+        route.setEnabled(true)
+        val child = CodexAgentCache("child-manual")
+        stream(child)
+        val rows = repository.accounts.value
+        assertTrue(route.selectStart("b", rows.map { it.id }) { rows[it].enabled })
+        assertEquals(1, requestCount)
+        generate(); assertTrue(runCatching { stream(child) }.isFailure)
+        assertEquals(3, requestCount)
+        stream(); generate(child)
+        assertRoutes("a", "b", "b", "c", "c")
+    }
+
+    @Test fun cacheModeUsesTheDisplayedLoginAcrossWholeAndStreamingCallsAndAgents() = withFixture {
+        repository.cacheRoute.reordered("c\na\nb")
+        repository.cacheRoute.setEnabled(true)
+        stream(); stream(CodexAgentCache("test")); generate(); stream()
+        assertRoutes("c", "c", "c", "c")
+    }
+
+    @Test fun dragOverridesAnExistingAgentBindingAndClosingRestoresTheOldCursor() = withFixture {
+        val child = CodexAgentCache("old")
+        stream(child)
+        repository.cacheRoute.setEnabled(true)
+        repository.cacheRoute.reordered("c\nb\na")
+        generate(child); stream(); stream(CodexAgentCache("other"))
+        repository.cacheRoute.reordered("b\na\nc")
+        stream(child); generate()
+        repository.cacheRoute.setEnabled(false)
+        stream(child); stream()
+        assertRoutesWithOrdinaryCalls(listOf("a" to "a", "c" to "c", "c" to "c", "c" to "c",
+            "b" to "b", "b" to "b", "a" to "a", null to "b"))
+    }
+
+    @Test fun upstreamErrorDoesNotResubmitAndChangesTheNextLoginOnce() = withFixture(beforeReply = {
+        if (requestCount == 2 || requestCount == 4) throw IOException("synthetic failure")
+    }) {
+        repository.cacheRoute.setEnabled(true)
+        val meter = CodexAgentCache("child")
+        stream()
+        assertTrue(runCatching { stream(meter) }.isFailure)
+        assertEquals(2, requestCount)
+        stream(meter)
+        assertTrue(runCatching { generate() }.isFailure)
+        assertEquals(4, requestCount)
+        generate(meter);stream()
+        assertRoutes("a", "a", "b", "b", "c", "c")
+    }
+
+    @Test fun previousLoginWithRestoredQuotaDoesNotStealTheCurrentOne() = withFixture {
+        repository.cacheRoute.setEnabled(true)
+        stream()
+        repository.updateUsage("a", CodexUsageSnapshot(primary = CodexUsageWindow(100.0)))
+        generate()
+        repository.updateUsage("a", CodexUsageSnapshot(primary = CodexUsageWindow(10.0)))
+        generate(CodexAgentCache("test"))
+        repository.setEnabled("b", false)
+        stream()
+        assertRoutes("a", "b", "b", "c")
+    }
+
     @Test fun `first generation sends the selected pool account credentials`() = withFixture {
         stream(CodexAgentCache("childA"))
         assertRoutes("a")

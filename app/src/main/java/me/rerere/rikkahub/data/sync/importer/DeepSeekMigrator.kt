@@ -25,6 +25,7 @@ class DeepSeekMigrator(
     private val context: Context,
     private val settingsStore: SettingsStore,
     private val conversationRepository: ConversationRepository,
+    private val chatService: me.rerere.rikkahub.service.ChatService,
     private val filesManager: FilesManager,
     private val appScope: AppScope,
 ) {
@@ -82,7 +83,7 @@ class DeepSeekMigrator(
                     filesManager.getFile(entity).toUri().toString()
                 },
                 onConversation = { conversation ->
-                    conversationRepository.insertConversation(conversation.bindConfig(currentSettings))
+                    chatService.restoreConversation(conversation.bindConfig(currentSettings))
                 },
             )
         } finally {

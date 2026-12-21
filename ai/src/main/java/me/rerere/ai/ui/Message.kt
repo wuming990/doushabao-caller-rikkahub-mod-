@@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
+import me.rerere.ai.core.BillingRequest
 import me.rerere.ai.provider.Model
 import me.rerere.ai.util.json
 import kotlin.math.roundToInt
@@ -123,7 +124,19 @@ data class UIMessage(
     val fromRoundTable: Boolean = false,
     // v1042：只供消息概览标出智能摘要，不参与请求的历史截取。
     val isSmartCompressionSummary: Boolean = false,
+    // v1061: receipts stay separate from the context gauge, the cumulative counters and the prompt.
+    val billingRequests: List<BillingRequest> = emptyList(),
+    // v1064: optional request-view metadata. The original parts and all billing receipts stay intact.
+    val replyBrief: ReplyBrief? = null,
+    val briefReceiptKey: String? = null,
 ) {
+    /** A legacy aggregate is a single request only if the actual request counter confirms it. */
+    fun knownBillingRequests(): List<BillingRequest> {
+        if (billingRequests.isNotEmpty()) return billingRequests
+        if (cumulativeRequestCount != 1 || (stepCount ?: 1) > 1) return emptyList()
+        return listOf(BillingRequest.from(cumulativeUsage ?: usage))
+    }
+
     fun summaryAsText(maxLength: Int = Int.MAX_VALUE): String {
         val text = "[${role.name}]: " + parts.joinToString(separator = "\n") { part ->
             when (part) {
@@ -677,4 +690,19 @@ data class UIMessageChoice(
     val delta: UIMessage?,
     val message: UIMessage?,
     val finishReason: String?
+)
+
+// v1064: disabled records remember an explicit restore, not a second copy of the conversation.
+@Serializable
+data class ReplyBrief(
+    val origin: String,
+    val revision: String,
+    val note: String = "",
+    val replaceBody: Boolean = false,
+    val enabled: Boolean = true,
+    val automatic: Boolean = false,
+    val modelName: String? = null,
+    val summaryUsage: TokenUsage? = null,
+    val unmeasuredTokens: Long = 0L,
+    val estimateScope: String? = null,
 )

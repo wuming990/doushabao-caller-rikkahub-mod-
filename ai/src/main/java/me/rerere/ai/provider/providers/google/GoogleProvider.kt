@@ -193,15 +193,19 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 models.mapNotNull {
                     val modelObject = it.jsonObject
 
-                    // 忽略非chat/embedding模型
+                    // 忽略非chat/embedding模型；部分模型不返回 supportedGenerationMethods，无法判断类型，直接跳过
                     val supportedGenerationMethods =
-                        modelObject["supportedGenerationMethods"]!!.jsonArray
-                            .map { method -> method.jsonPrimitive.content }
+                        (modelObject["supportedGenerationMethods"] as? JsonArray)
+                            ?.mapNotNull { method -> method.jsonPrimitiveOrNull?.contentOrNull }
+                            ?: return@mapNotNull null
                     if ("generateContent" !in supportedGenerationMethods && "embedContent" !in supportedGenerationMethods) {
                         return@mapNotNull null
                     }
 
-                    val modelId = modelObject["name"]!!.jsonPrimitive.content.substringAfter("/")
+                    val modelId = modelObject["name"]?.jsonPrimitiveOrNull?.contentOrNull
+                        ?.substringAfter("/")
+                        ?.takeIf { it.isNotBlank() }
+                        ?: return@mapNotNull null
                     Model(
                         modelId = modelId,
                         displayName = modelObject["displayName"]?.jsonPrimitiveOrNull?.contentOrNull
@@ -939,7 +943,10 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         }
 
         is UIMessagePart.Video -> {
-            encodeBase64(false).getOrNull()?.let { base64Data ->
+            // v1067: a Codex video-only history node must not yield an empty Google user turn.
+            if (metadata?.containsKey("codexVideoOwner") == true) buildJsonObject {
+                put("text", "[Codex 视频仅保存在本机，本渠道未附原片]")
+            } else encodeBase64(false).getOrNull()?.let { base64Data ->
                 buildJsonObject {
                     put("inlineData", buildJsonObject {
                         put("mimeType", "video/mp4")

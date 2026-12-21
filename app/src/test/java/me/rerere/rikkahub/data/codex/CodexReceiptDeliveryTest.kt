@@ -26,7 +26,7 @@ import org.junit.Test
 
 class CodexReceiptDeliveryTest {
     // All hostnames are rewritten to one loopback listener even for the pool's refresh/status requests.
-    private class Fixture(nearExpiryA:Boolean=false, private val handle:(String, Map<String,String>)->Reply):AutoCloseable {
+    private class Fixture(nearExpiryA:Boolean=false, follow:Boolean=false, private val handle:(String, Map<String,String>)->Reply):AutoCloseable {
         val seen=CopyOnWriteArrayList<Pair<String,String?>>()
         val refreshForms=CopyOnWriteArrayList<String>()
         @Volatile var statusReturnGate:(()->Unit)?=null
@@ -37,7 +37,7 @@ class CodexReceiptDeliveryTest {
         val accept=thread(isDaemon=true){ try {while(!server.isClosed){val socket=server.accept(); workers+=thread(isDaemon=true){try{socket.use { s-> s.soTimeout=18000;val input=s.getInputStream().bufferedReader();val target=input.readLine().split(' ')[1];val h=mutableMapOf<String,String>();while(true){val line=input.readLine();if(line.isNullOrEmpty())break;h[line.substringBefore(':').lowercase()]=line.substringAfter(':').trim()};val size=h["content-length"]?.toInt()?:0;repeat(size){check(input.read()>=0)};seen+=target to h["authorization"]; val reply=handle(target,h);val bytes=reply.body.toByteArray();s.getOutputStream().apply{write("HTTP/1.1 ${reply.code} Fake\r\nConnection: close\r\nContent-Type: ${reply.type}\r\nContent-Length: ${bytes.size}\r\n${reply.headers}\r\n".toByteArray());flush();reply.afterHead?.invoke();write(bytes);flush()} }}catch(e:Throwable){if(!server.isClosed)serverFailure.compareAndSet(null,e)} }}}catch(e:IOException){if(!server.isClosed)serverFailure.compareAndSet(null,e)} }
         val dispatcher=Dispatcher().apply{maxRequestsPerHost=1;maxRequests=1}; val scope=AppScope()
         init {val field=AppScope::class.java.declaredFields.single{CoroutineScope::class.java.isAssignableFrom(it.type)}.apply{isAccessible=true};(field.get(scope) as CoroutineScope).cancel();field.set(scope,CoroutineScope(SupervisorJob()+Dispatchers.Unconfined))}
-        val client=OkHttpClient.Builder().dispatcher(dispatcher).proxy(java.net.Proxy.NO_PROXY).dns{check(it=="127.0.0.1");listOf(address)}.followRedirects(false).addNetworkInterceptor { nc->nc.proceed(nc.request()).also{res->if(nc.request().url.encodedPath.endsWith("/usage")){statusHeaders.complete(Unit); statusReturnGate?.invoke()} else if(nc.request().url.encodedPath.endsWith("/responses")) generationReturnGate?.invoke()} }.addInterceptor{chain->val req=chain.request()
+        val client=OkHttpClient.Builder().dispatcher(dispatcher).proxy(java.net.Proxy.NO_PROXY).dns{check(it=="127.0.0.1");listOf(address)}.followRedirects(follow).addNetworkInterceptor { nc->nc.proceed(nc.request()).also{res->if(nc.request().url.encodedPath.endsWith("/usage")){statusHeaders.complete(Unit); statusReturnGate?.invoke()} else if(nc.request().url.encodedPath.endsWith("/responses")) generationReturnGate?.invoke()} }.addInterceptor{chain->val req=chain.request()
             if(req.url.encodedPath.endsWith("/token")){(req.body as? FormBody)?.let { form -> (0 until form.size).firstOrNull {form.name(it)=="refresh_token"}?.let {refreshForms.add(form.value(it))} }}
             chain.proceed(req.newBuilder().url(req.url.newBuilder().scheme("http").host("127.0.0.1").port(server.localPort).build()).build())}.build()
         @Volatile var beforeStoreWrite:((CodexAccountState)->Unit)?=null
@@ -54,6 +54,289 @@ class CodexReceiptDeliveryTest {
     }
     private data class Reply(val code:Int=200,val type:String="text/event-stream",val headers:String="",val body:String="data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m\",\"delta\":\"answer\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n", val afterHead:(()->Unit)?=null)
     private val used="x-codex-primary-used-percent: 100\r\n"
+
+    @Test fun cacheModeNeverSendsALoginToARedirectedPath(): Unit = runBlocking {
+        for (meter in listOf(null, CodexAgentCache("probe"))) {
+            Fixture(follow=true) { path, _ ->
+                if (path.endsWith("/responses")) Reply(307, "application/json", "Location: /unrelated\r\n", "{}") else Reply()
+            }.use { f ->
+                f.repo.cacheRoute.setEnabled(true)
+                val err = runCatching { withTimeout(8_000) { f.send(meter) } }.exceptionOrNull()
+                assertEquals(1, f.seen.size)
+                assertTrue(f.seen.single().first.endsWith("/responses"))
+                assertNotNull(err);assertFalse(err is CancellationException)
+            }
+        }
+    }
+
+    @Test fun cacheModeModelCatalogDenialIsNotAChatDenial(): Unit = runBlocking {
+        Fixture { path, _ -> when {
+            path.contains("/models") -> Reply(401, "application/json", body="{}")
+            path.endsWith("/token") -> Reply(type="application/json",body="""{"access_token":"fake-a","expires_in":3600}""")
+            else -> Reply()
+        } }.use { f ->
+            f.repo.cacheRoute.setEnabled(true)
+            val result = runCatching { withTimeout(8_000) { f.provider.listModels(ProviderSetting.Codex()) } }
+            assertTrue(result.isFailure); assertFalse(result.exceptionOrNull() is CancellationException)
+            assertFalse(f.repo.accounts.value.first().modelAccessRejected)
+            withTimeout(10_000) { f.send(null); f.repo.cacheRoute.setEnabled(false); f.send(CodexAgentCache("old")) }
+            assertEquals(listOf("Bearer fake-a", "Bearer fake-a"), f.seen.filter { it.first.endsWith("/responses") }.map { it.second })
+        }
+    }
+
+    @Test fun cacheModeFirst401QuotaIsKeptAcrossARefreshAndSuccess(): Unit = runBlocking {
+        val first = AtomicBoolean(true)
+        Fixture { path, _ -> when {
+            path.endsWith("/token") -> Reply(type="application/json",body="""{"access_token":"new-a","expires_in":3600}""")
+            first.getAndSet(false) -> Reply(401, "application/json", used, "{}")
+            else -> Reply()
+        } }.use { f ->
+            f.repo.cacheRoute.setEnabled(true)
+            withTimeout(15_000) { f.send(null); f.send(null); f.send(CodexAgentCache("next")) }
+            assertEquals(listOf("Bearer fake-a", "Bearer new-a", "Bearer fake-b", "Bearer fake-b"),
+                f.seen.filter { it.first.endsWith("/responses") }.map { it.second })
+        }
+    }
+
+    @Test fun cacheModeChatChallengeCannotBlockManualUsageCheck(): Unit = runBlocking {
+        val first = AtomicBoolean(true)
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        Fixture { path, _ -> when {
+            path.endsWith("/usage") -> Reply(type="application/json",body="""{"rate_limit":{}}""")
+            path.endsWith("/token") -> Reply(type="application/json",body="""{"access_token":"new-a","expires_in":3600}""")
+            first.getAndSet(false) -> { entered.complete(Unit);check(release.await(15,TimeUnit.SECONDS)); Reply(401, "application/json",body="{}") }
+            else -> Reply()
+        } }.use { f ->
+            f.repo.cacheRoute.setEnabled(true)
+            val send=async(Dispatchers.IO){f.send(null)}
+            val status=async(Dispatchers.IO){entered.await(); f.repo.refreshAccount("a")}
+            try {
+                withTimeout(8_000) { while(f.dispatcher.queuedCallsCount()==0 && !status.isCompleted){delay(10)} }
+                release.countDown()
+                withTimeout(5_000){send.await();status.await()}
+                assertEquals(1, f.refreshForms.size)
+                assertEquals(2, f.seen.count { it.first.endsWith("/responses") })
+            } finally { release.countDown();status.cancel();send.cancel();f.client.dispatcher.cancelAll() }
+        }
+    }
+
+    @Test fun cacheModeSuccessfulLastQuotaReceiptIsVisibleToTheVeryNextRequest(): Unit = runBlocking {
+        val hold = CountDownLatch(1)
+        val writing = CompletableDeferred<Unit>()
+        val first = AtomicBoolean(true)
+        Fixture { _, _ -> if (first.getAndSet(false)) Reply(headers = used) else Reply() }.use { f ->
+            f.repo.cacheRoute.setEnabled(true)
+            f.beforeStoreWrite = { state ->
+                if (state.accounts.first().usage != null && writing.complete(Unit)) check(hold.await(15, TimeUnit.SECONDS))
+            }
+            try {
+                withTimeout(10_000) { f.send(null) }
+                withTimeout(10_000) { writing.await() }
+                val next = async(Dispatchers.IO) { f.send(CodexAgentCache("child")) }
+                hold.countDown()
+                withTimeout(10_000) { next.await() }
+                assertEquals(listOf("Bearer fake-a", "Bearer fake-b"), f.seen.map { it.second })
+            } finally { hold.countDown() }
+        }
+    }
+
+    @Test fun cacheModeRefreshStaysWithTheSameLoginAndOnlyRealFailureAdvances(): Unit = runBlocking {
+        val first = AtomicBoolean(true)
+        Fixture { path, _ -> when {
+            path.endsWith("/token") -> Reply(type="application/json", body="""{"access_token":"fresh-a","expires_in":3600}""")
+            first.getAndSet(false) -> Reply(401, "application/json", body="{}")
+            else -> Reply()
+        } }.use { f ->
+            f.repo.cacheRoute.setEnabled(true)
+            withTimeout(12_000) { f.send(null); f.send(CodexAgentCache("follow")) }
+            assertEquals(listOf("rt-a"), f.refreshForms.toList())
+            assertEquals(listOf("Bearer fake-a", "Bearer fresh-a", "Bearer fresh-a"),
+                f.seen.filter { it.first.endsWith("/responses") }.map { it.second })
+        }
+    }
+
+    @Test fun cacheModeAnOldFailureCannotAdvanceNewlyDraggedOrder(): Unit = runBlocking {
+        val first = AtomicBoolean(true)
+        val entered = CompletableDeferred<Unit>()
+        val hold = CountDownLatch(1)
+        Fixture { _, _ -> if (first.getAndSet(false)) {
+            entered.complete(Unit);check(hold.await(25, TimeUnit.SECONDS));Reply(503, "application/json", body="{}")
+        } else Reply() }.use { f ->
+            f.repo.cacheRoute.setEnabled(true)
+            val old = async(Dispatchers.IO) { runCatching { f.send(null) }.isFailure }
+            try {
+                withTimeout(10_000) { entered.await() }
+                f.repo.cacheRoute.reordered("b\na")
+                hold.countDown()
+                assertTrue(withTimeout(10_000) { old.await() })
+                withTimeout(10_000) { f.send(CodexAgentCache("new")); f.send(null) }
+                assertEquals(listOf("Bearer fake-a", "Bearer fake-b", "Bearer fake-b"), f.seen.map { it.second })
+            } finally { hold.countDown() }
+        }
+    }
+
+    @Test fun finalUnauthorizedOnlyWritesOneQuotaUpdateAndNeverResendsAfterDenial(): Unit = runBlocking {
+        val writes = AtomicInteger();val count = AtomicInteger()
+        Fixture { path, _ -> when {
+            path.endsWith("/token") -> Reply(type="application/json",body="""{"access_token":"new-a","expires_in":3600}""")
+            count.incrementAndGet()==1 -> Reply(401, "application/json",body="{}")
+            count.get()==2 -> Reply(401,"application/json",used,"{}")
+            else -> Reply()
+        } }.use { f ->
+            f.repo.cacheRoute.setEnabled(true)
+            f.beforeStoreWrite = { state -> if (state.accounts.first().usage != null) writes.incrementAndGet() }
+            assertTrue(runCatching { withTimeout(10_000) { f.send(null) } }.isFailure)
+            withTimeout(10_000) { f.send(null) }
+            assertEquals(listOf("Bearer fake-a", "Bearer new-a", "Bearer fake-b"),f.seen.filter { it.first.endsWith("/responses") }.map { it.second })
+            assertEquals("One final 401 must not enqueue its usage receipt twice",1,writes.get())
+        }
+    }
+
+    @Test fun replacedLoginIsNotAdvancedByItsPredecessorsError(): Unit = runBlocking {
+        val entered=CompletableDeferred<Unit>();val oldRelease=CountDownLatch(1);val first=AtomicBoolean(true)
+        val claims="""{"sub":"user-a","https://api.openai.com/auth":{"chatgpt_account_id":"group-a"}}"""
+        val id="x."+java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(claims.toByteArray())+".x"
+        Fixture { _,_-> if (first.getAndSet(false)) {entered.complete(Unit);check(oldRelease.await(25,TimeUnit.SECONDS));Reply(503,"application/json",body="{}") } else Reply() }.use { f ->
+            f.repo.cacheRoute.reordered("a\nb");f.repo.cacheRoute.setEnabled(true)
+            val old=async(Dispatchers.IO) { runCatching { f.send(null) } }
+            try {
+                withTimeout(10_000) {entered.await()}
+                f.repo.saveLogin("""{"id_token":"$id","access_token":"new-a","refresh_token":"new-rt","expires_in":3600}""")
+                oldRelease.countDown();assertTrue(withTimeout(10_000){old.await()}.isFailure)
+                withTimeout(10_000){f.send(null)}
+                assertEquals(listOf("Bearer fake-a","Bearer new-a"), f.seen.map { it.second })
+            } finally { oldRelease.countDown() }
+        }
+    }
+
+    @Test fun newLoginDuringOldPreflightDoesNotGetExcludedOrMoveTheCursor(): Unit = runBlocking {
+        val token=CompletableDeferred<Unit>();val release=CountDownLatch(1)
+        val claims="""{"sub":"user-a","https://api.openai.com/auth":{"chatgpt_account_id":"group-a"}}"""
+        val id="x."+java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(claims.toByteArray())+".x"
+        Fixture(nearExpiryA=true) { path, _ -> if(path.endsWith("/token")) {
+            token.complete(Unit);check(release.await(25,TimeUnit.SECONDS))
+            Reply(type="application/json",body="""{"access_token":"obsolete","expires_in":3600}""")
+        } else Reply() }.use { f ->
+            f.repo.cacheRoute.reordered("a\nb\nc");f.repo.cacheRoute.setEnabled(true)
+            val old=async(Dispatchers.IO) { f.send(null) }
+            try {
+                withTimeout(10_000){token.await()}
+                f.repo.saveLogin("""{"id_token":"$id","access_token":"new-a","refresh_token":"new-rt","expires_in":3600}""")
+                release.countDown();withTimeout(10_000){old.await();f.send(null)}
+                assertEquals(listOf("Bearer new-a","Bearer new-a"),f.seen.filter { it.first.endsWith("/responses") }.map { it.second })
+                assertEquals(1,f.refreshForms.size)
+            } finally { release.countDown();old.cancel() }
+        }
+    }
+
+    @Test fun manualChoiceConfirmedAfterJoiningARefreshBeforeTheFirstSend(): Unit = runBlocking {
+        val exchange = CompletableDeferred<Unit>()
+        val finish = CountDownLatch(1)
+        val claims = """{"sub":"user-a","https://api.openai.com/auth":{"chatgpt_account_id":"group-a","chatgpt_user_id":"user-a"}}"""
+        val id = "x." + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(claims.toByteArray()) + ".x"
+        Fixture(nearExpiryA = true) { path, headers -> when {
+            path.endsWith("/token") -> {
+                exchange.complete(Unit); check(finish.await(30,TimeUnit.SECONDS))
+                Reply(type="application/json",body="""{"id_token":"$id","access_token":"joined-a","refresh_token":"new-rt","expires_in":3600}""")
+            }
+            headers["authorization"] == "Bearer joined-a" -> Reply(503,"application/json",body="{}")
+            else -> Reply()
+        } }.use { f ->
+            val route = f.repo.cacheRoute
+            route.reordered("b\na\nc"); route.setEnabled(true)
+            withTimeout(12000) { f.send(null) }
+            assertEquals("b",route.position.value.current)
+            assertTrue(route.selectStart("a",listOf("a","b","c")){true})
+            val sending = async(Dispatchers.IO) { runCatching { f.send(null) }.exceptionOrNull() }
+            try {
+                withTimeout(12000) { exchange.await() }
+                val imported = async(Dispatchers.IO) { f.repo.importJsonAccounts("""{"refresh_token":"rt-a"}""") }
+                twoWaiting(f); finish.countDown()
+                withTimeout(12000) {
+                    assertEquals(1,imported.await().successCount)
+                    val failure = sending.await(); assertNotNull(failure); assertFalse(failure is CancellationException)
+                }
+                val after = route.position.value
+                val nextFailure = runCatching { withTimeout(12000) { f.send(null) } }.exceptionOrNull()
+                assertEquals(1,f.refreshForms.size)
+                val issued = f.seen.filter { it.first.endsWith("/responses") }.map { it.second }
+                assertEquals(listOf("Bearer fake-b","Bearer joined-a","Bearer fake-c"), issued)
+                assertNull(nextFailure)
+                assertEquals("a", after.current);assertTrue(after.advance);assertNull(after.pending)
+                assertEquals("c", route.position.value.current)
+            } finally { finish.countDown(); sending.cancel() }
+        }
+    }
+
+    @Test fun joinedVerifiedImportSupersedesTheOldRequestButDoesNotResendIt(): Unit = runBlocking {
+        val entered=CompletableDeferred<Unit>();val oldGo=CountDownLatch(1)
+        val exchange=CompletableDeferred<Unit>();val tokenGo=CountDownLatch(1);val posts=AtomicInteger()
+        val claims="""{"sub":"user-a","https://api.openai.com/auth":{"chatgpt_account_id":"group-a","chatgpt_user_id":"user-a"}}"""
+        val id="x."+java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(claims.toByteArray())+".x"
+        Fixture { path, _ -> when {
+            path.endsWith("/token") -> {
+                exchange.complete(Unit);check(tokenGo.await(35,TimeUnit.SECONDS))
+                Reply(type="application/json",body="""{"id_token":"$id","access_token":"joined-a","refresh_token":"new-rt","expires_in":3600}""")
+            }
+            posts.incrementAndGet() == 1 -> { entered.complete(Unit);check(oldGo.await(40,TimeUnit.SECONDS));Reply(503,"application/json",body="{}") }
+            posts.get() == 2 -> Reply(401,"application/json",body="{}")
+            else -> Reply()
+        } }.use { f ->
+            f.repo.cacheRoute.reordered("a\nb");f.repo.cacheRoute.setEnabled(true)
+            val old=async(Dispatchers.IO){runCatching{f.send(null)}.isFailure}
+            try {
+                withTimeout(10_000){entered.await()}
+                val second=async(Dispatchers.IO){ f.send(null) }
+                withTimeout(10_000){exchange.await()}
+                val imported=async(Dispatchers.IO){f.repo.importJsonAccounts("""{"refresh_token":"rt-a"}""")}
+                twoWaiting(f);tokenGo.countDown()
+                withTimeout(12_000) { assertEquals(1,imported.await().successCount);second.await() }
+                oldGo.countDown();withTimeout(10_000){assertTrue(old.await());f.send(null)}
+                assertEquals(1,f.refreshForms.size)
+                assertEquals(listOf("Bearer fake-a","Bearer fake-a","Bearer joined-a","Bearer joined-a"),
+                    f.seen.filter { it.first.endsWith("/responses") }.map { it.second })
+            } finally {oldGo.countDown();tokenGo.countDown();old.cancel()}
+        }
+    }
+
+    @Test fun quotaOnlyUpdateDoesNotResubmitFailedPreflight(): Unit = runBlocking {
+        val started=CompletableDeferred<Unit>();val release=CountDownLatch(1)
+        Fixture(nearExpiryA=true) { path, _ -> if(path.endsWith("/token")) {
+            started.complete(Unit);check(release.await(25,TimeUnit.SECONDS));Reply(503,"application/json",body="{}")
+        } else Reply() }.use { f ->
+            f.repo.cacheRoute.setEnabled(true)
+            val send=async(Dispatchers.IO){f.send(null)}
+            try {
+                withTimeout(10_000){started.await()}
+                f.repo.updateUsage("a", CodexUsageSnapshot(primary=CodexUsageWindow(12.0)))
+                release.countDown();withTimeout(10_000){send.await();f.send(null)}
+                assertEquals(1,f.refreshForms.size)
+                assertEquals(listOf("Bearer fake-b","Bearer fake-b"),f.seen.filter { it.first.endsWith("/responses") }.map { it.second })
+            } finally {release.countDown();send.cancel()}
+        }
+    }
+
+    @Test fun waiterOnSupersededRefreshMayUseItsOwnFreshLoginWithoutRotatingAgain(): Unit = runBlocking {
+        val started=CompletableDeferred<Unit>();val release=CountDownLatch(1)
+        val claims="""{"sub":"user-a","https://api.openai.com/auth":{"chatgpt_account_id":"group-a"}}"""
+        val id="x."+java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(claims.toByteArray())+".x"
+        Fixture(nearExpiryA=true) { path, _ -> if (path.endsWith("/token")) {
+            started.complete(Unit);check(release.await(35,TimeUnit.SECONDS));Reply(503,"application/json",body="{}")
+        } else Reply() }.use { f ->
+            f.repo.cacheRoute.reordered("a\nb\nc");f.repo.cacheRoute.setEnabled(true)
+            val old=async(Dispatchers.IO){f.send(null)}
+            try {
+                withTimeout(10_000){started.await()}
+                f.repo.saveLogin("""{"id_token":"$id","access_token":"new-a","expires_in":3600}""")
+                val current=async(Dispatchers.IO){f.send(null)}
+                twoWaiting(f);release.countDown()
+                withTimeout(12_000){old.await();current.await();f.send(null)}
+                assertEquals(1, f.refreshForms.size)
+                assertEquals(List(3){"Bearer new-a"}, f.seen.filter {it.first.endsWith("/responses")}.map { it.second })
+            } finally { release.countDown();old.cancel() }
+        }
+    }
 
     @Test fun cancellingAnImportAfterJoinedCommitBeginsStillNotifiesExactlyTheSavedResult()=cancelJoinedCommit(1)
     @Test fun cancellingBeforeJoinedCommitBeginsDoesNotTreatAnAutomaticRotationAsAUserImport()=cancelJoinedCommit(0)

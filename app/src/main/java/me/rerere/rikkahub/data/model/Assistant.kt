@@ -70,6 +70,8 @@ data class Assistant(
     // 旧版字段：上下文窗口大小，达到 90% 时触发。仅用于兼容旧设置迁移。
     @SerialName("autoCompressContextWindow")
     val legacyAutoCompressContextWindow: Int? = null,
+    // v1076: null only on older settings. Keep legacy fields for importing older backups.
+    val compression: AutoPlan? = null,
 )
 
 @Serializable

@@ -324,17 +324,23 @@ internal class RoundTableRun(
 
     /** 整场被取消时，把还在跑的位置标成意外中断，已完成的一律保留 */
     fun markAllActiveInterrupted() {
+        // v1066: invalidate first. Cancellation does not guarantee the provider stops emitting.
+        val interrupted = mutableListOf<String>()
         _state.update { state ->
+            interrupted.clear()
             state.copy(
                 seats = state.seats.map {
-                    if (it.status.isTerminal) it
-                    else it.copy(
-                        status = RoundTableSeatStatus.INTERRUPTED,
-                        includeInSummary = false,
-                        pendingCommand = false,
-                    )
+                    if (it.status.isTerminal) it else {
+                        interrupted.add(it.seatId)
+                        it.copy(status = RoundTableSeatStatus.INTERRUPTED, attempt = it.attempt + 1,
+                            includeInSummary = false, pendingCommand = false)
+                    }
                 }
             )
+        }
+        interrupted.forEach { id ->
+            commands.remove(id)
+            attemptJobs.remove(id)?.cancel(RoundTableSeatCancellation(id))
         }
     }
 

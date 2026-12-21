@@ -807,6 +807,44 @@ class CodexAgentGenerationTest {
         return source.buffer().asResponseBody(SSE_TYPE)
     }
 
+    @Test fun agentPhotosReachTheCodexRequestAsImagesOnlyWhenRequested() = withFixture(
+        completed(1,call("read_conversation_images",0).replace("\"arguments\":\"{}\"", "\"arguments\":\"{\\\"image_ids\\\":[\\\"latest\\\"]}\"")),
+        completed(2,text("ok",0)),
+    ) {
+        val pixels = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGP4zwAE/wEHAAH/4iOeWQAAAABJRU5ErkJggg=="
+        val stable = UIMessage.user("not forwarded").copy(parts=listOf(UIMessagePart.Text("parent-private-text"),UIMessagePart.Image(pixels)))
+        val book = me.rerere.rikkahub.agent.tools.AgentPictures(emptyList()) { listOf(stable) }
+        val frame=me.rerere.rikkahub.agent.runtime.agentImageFrame(emptyList(),ProviderSetting.Codex())
+        generate(tools=listOf(book.readTool()),transform=listOf(frame)).collect()
+        assertEquals(2,sent.size)
+        assertFalse(sent[0].body.toString().contains(pixels))
+        val item=sent.last().input.single { it.field("type")=="function_call_output" }
+        val chunks=item.getValue("output").jsonArray.map { it.jsonObject }
+        assertEquals(pixels,chunks.single { it.field("type")=="input_image" }.field("image_url"))
+        assertTrue(chunks.filter { it.field("type")=="input_text" }.none { pixels in it.toString() })
+        assertFalse(sent.last().body.toString().contains("parent-private-text"))
+    }
+
+    @Test fun agentSuppliedPicturePrecedesAnyToolAndSurvivesLaterGeneration() = withFixture(
+        completed(1,call("a",0)),completed(2,text("ok",0)),
+    ) {
+        val pixels="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4/5+B4T8DAAz6Av6fcW1VAAAAAElFTkSuQmCC"
+        val original=UIMessage.user("photo").copy(parts=listOf(UIMessagePart.Image(pixels)))
+        val book=me.rerere.rikkahub.agent.tools.AgentPictures(emptyList()) { listOf(original) }
+        val keys=book.select(Json.parseToJsonElement("""{"image_ids":["all"]}""").jsonObject)!!
+        val base=book.attach(listOf(UIMessage.user("check attached")),keys)
+        val frame=me.rerere.rikkahub.agent.runtime.agentImageFrame(base,ProviderSetting.Codex())
+        generate(tools=listOf(tool("a")),input=base,transform=listOf(frame)).collect()
+        assertEquals(2,sent.size)
+        for (req in sent) {
+            val user=req.input.single { it.field("role")=="user" }
+            val chunks=user.getValue("content").jsonArray.map { it.jsonObject }
+            assertEquals(pixels,chunks.single { it.field("type")=="input_image" }.field("image_url"))
+            assertEquals("check attached",chunks.first().field("text"))
+        }
+        assertEquals(sent.first().input, sent.last().input.take(sent.first().input.size))
+    }
+
     private fun text(value: String, index: Int) = sse(
         """{"type":"response.output_text.delta","item_id":"msg_$value","output_index":$index,"delta":"$value"}""",
     )

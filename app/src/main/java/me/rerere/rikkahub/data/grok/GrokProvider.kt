@@ -4,6 +4,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -40,6 +42,11 @@ import okhttp3.ResponseBody.Companion.asResponseBody
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
+internal fun Request.forGrokChat(account: GrokAccount): Request {
+    if (method != "POST" || url.toString() != "${GrokCliClient.BASE_URL}/responses") return this
+    return newBuilder().header("Authorization", "Bearer ${account.accessToken}").build()
+}
+
 class GrokProvider(
     private val client: OkHttpClient,
     private val repository: GrokAccountRepository,
@@ -49,7 +56,8 @@ class GrokProvider(
 
     override suspend fun listModels(providerSetting: ProviderSetting.Grok): List<Model> =
         withContext(Dispatchers.IO) {
-            val account = repository.acquireAccount()
+            val preview = repository.cacheRoute.begin(preview = true)
+            val account = repository.acquireFor(preview)
             val request = Request.Builder()
                 .url("$API_BASE/models")
                 .grokHeaders(account)
@@ -57,7 +65,7 @@ class GrokProvider(
                 .build()
             val response = client.newCall(request).await()
             if (!response.isSuccessful) {
-                if (response.code == 401) repository.markInvalid(account.id)
+                if (response.code == 401 && preview == null) repository.markInvalid(account.id)
                 error("Failed to get Grok models: ${response.code} ${response.body.string()}")
             }
             val models = json.parseToJsonElement(response.body.string())
@@ -95,12 +103,17 @@ class GrokProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): TextGenerationResult {
-        val account = repository.acquireAccount()
-        return responseApiFor(account).generateText(
+        val route = repository.cacheRoute.begin()
+        val account = repository.acquireFor(route)
+        suspend fun generate() = responseApiFor(account, keepLogin = route != null).generateText(
             providerSetting = syntheticSetting(providerSetting, account),
             messages = messages,
             params = withGrokParams(params, account),
         )
+        if (route == null) return generate()
+        return route.execute {
+            try { generate() } catch (error: Exception) { reportFailure(account, error) }
+        }
     }
 
     /**
@@ -130,6 +143,19 @@ class GrokProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): Flow<StreamChunk> = flow {
+        // v1062: the caller already owns retry/continuation. Never replay an emitted step here.
+        val route = repository.cacheRoute.begin()
+        if (route != null) {
+            val account = repository.acquireFor(route)
+            emitAll(route.stream {
+                responseApiFor(account, keepLogin = true).streamText(
+                    providerSetting = syntheticSetting(providerSetting, account),
+                    messages = messages,
+                    params = withGrokParams(params, account),
+                ).catch { reportFailure(account, it) }
+            })
+            return@flow
+        }
         val maxAttempts = repository.accounts.value.size.coerceIn(1, MAX_ACCOUNT_ATTEMPTS)
         var attempt = 0
         while (true) {
@@ -158,6 +184,15 @@ class GrokProvider(
                 if (!shouldRetryWithNextGrokAccount(text, emitted, attempt, maxAttempts)) throw e
             }
         }
+    }
+
+    private suspend fun reportFailure(account: GrokAccount, error: Throwable): Nothing {
+        if (error is CancellationException) throw error
+        val text = error.message.orEmpty()
+        if (isGrokQuotaExhausted(text)) {
+            repository.markQuotaExhausted(account.id, parseGrokModelUsageLimit(text), account)
+        }
+        throw error
     }
 
     // apiKey = the account's own OAuth token, so ResponseAPI's normal "Authorization: Bearer
@@ -201,12 +236,25 @@ class GrokProvider(
      * network round-trip. Also patches a missing Content-Type so OkHttp's SSE factory recognizes
      * the stream - some xAI backend responses omit it.
      */
-    private fun responseApiFor(account: GrokAccount): ResponseAPI {
+    private fun responseApiFor(account: GrokAccount, keepLogin: Boolean = false): ResponseAPI {
         val accountAwareClient = client.newBuilder()
+            .apply {
+                if (keepLogin) {
+                    // v1062: bind only the original Grok POST. Never re-add a login on redirect.
+                    interceptors().add(0, okhttp3.Interceptor { chain ->
+                        chain.proceed(chain.request().forGrokChat(account))
+                    })
+                }
+            }
             .addNetworkInterceptor { chain ->
-                val response = chain.proceed(chain.request())
+                val outbound = chain.request()
+                val ours = outbound.method == "POST" && outbound.url.toString() == "$API_BASE/responses"
+                if (keepLogin && !ours) {
+                    return@addNetworkInterceptor chain.proceed(outbound.newBuilder().removeHeader("Authorization").build())
+                }
+                val response = chain.proceed(outbound)
                 if (response.code == 401) {
-                    scope.launch { repository.markInvalid(account.id) }
+                    scope.launch { repository.markInvalid(account.id, account.takeIf { keepLogin }) }
                 }
                 // v285：额度类失败 → 给这个账号上冷却，并把报错里的用量记下来给面板显示。
                 //
@@ -228,7 +276,7 @@ class GrokProvider(
                         .getOrNull().orEmpty()
                     if (isGrokQuotaExhausted(raw)) {
                         val limit = parseGrokModelUsageLimit(raw)
-                        scope.launch { repository.markQuotaExhausted(account.id, limit) }
+                        scope.launch { repository.markQuotaExhausted(account.id, limit, account.takeIf { keepLogin }) }
                     }
                     return@addNetworkInterceptor response
                 }
@@ -258,7 +306,13 @@ class GrokProvider(
         providerSetting: ProviderSetting,
         params: ImageGenerationParams,
     ): Flow<ImageGenerationItem> = flow {
-        val account = repository.acquireAccount()
+        val route = repository.cacheRoute.begin()
+        val account = repository.acquireFor(route)
+        val images = if (route == null) requestImages(account, params) else route.execute { requestImages(account, params, keepLogin = true) }
+        images.forEach { emit(it) }
+    }
+
+    private suspend fun requestImages(account: GrokAccount, params: ImageGenerationParams, keepLogin: Boolean = false): List<ImageGenerationItem> {
         val body = buildJsonObject {
             put("model", params.model.modelId)
             put("prompt", params.prompt)
@@ -280,12 +334,12 @@ class GrokProvider(
             val response = client.newCall(request).await()
             val bodyStr = response.body.string()
             if (!response.isSuccessful) {
-                if (response.code == 401) repository.markInvalid(account.id)
+                if (response.code == 401) repository.markInvalid(account.id, account.takeIf { keepLogin })
                 error("Failed to generate image: ${response.code} $bodyStr")
             }
             parseGrokImageResponse(bodyStr)
         }
-        items.forEach { emit(it) }
+        return items
     }
 
     @OptIn(ExperimentalEncodingApi::class)

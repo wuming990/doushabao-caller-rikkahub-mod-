@@ -20,6 +20,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.common.http.await
+import me.rerere.rikkahub.data.ai.account.AccountCacheRoute
+import me.rerere.rikkahub.data.ai.account.CacheAttempt
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -28,6 +30,7 @@ class CodexAccountRepository internal constructor(
     private val store: CodexAccountPersistence,
     private val client: OkHttpClient,
     private val json: Json,
+    internal val cacheRoute: AccountCacheRoute = AccountCacheRoute(),
 ) {
     private val mutex = Mutex()
     // v1052: imports serialize with each other, never across the shared account pool network wait.
@@ -155,7 +158,8 @@ class CodexAccountRepository internal constructor(
         updateState(
             state.copy(
                 accounts = state.accounts.filterNot { it.id == account.id } + account
-            )
+            ),
+            beforePublish = { cacheRoute.loginReplaced(account.id) },
         )
         // Record the successful login only after durable save, not an attempted login. A slow
         // import may settle a rotated refresh token but cannot replace this newer interactive login.
@@ -249,7 +253,9 @@ class CodexAccountRepository internal constructor(
                                     val account = bindModelAccessEvidence(live, proposed, retire=false,
                                         verifiedAccess = verified.accessToken)
                                     try {
-                                        updateState(state.copy(accounts = state.accounts.filterNot { it.id == account.id } + account))
+                                        updateState(state.copy(accounts = state.accounts.filterNot { it.id == account.id } + account)) {
+                                            if (live == null || live.accessToken != account.accessToken) cacheRoute.loginReplaced(account.id)
+                                        }
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (_: Exception) {
@@ -310,6 +316,69 @@ class CodexAccountRepository internal constructor(
         }
         pending.firstOrNull()?.let { throw it }
         error("No available Codex account")
+    }
+
+    // v1062: share only the selected login, never an agent's request history, pin or retry budget.
+    // Refresh settlement and the credential lifetime remain scoped to the actual issued login.
+    internal suspend fun acquireCachedLogin(attempt: CacheAttempt): IssuedAgentLogin {
+        // A failed preflight belongs to the login that started it, not to a replacement with the
+        // same local id. The completion callback runs outside the lock; reconcile on re-entry.
+        // An account copy with new quota or a display name is still the same login. Track the
+        // physical exchange, not the row of a later caller that only joined that exchange.
+        val failed = mutableListOf<CodexAccount>()
+        var refreshing: CodexAccount? = null
+        fun CodexAccount.sameLogin(other: CodexAccount): Boolean =
+            id == other.id && chatgptAccountId == other.chatgptAccountId &&
+                accessToken == other.accessToken && refreshToken == other.refreshToken
+        var refreshFailed = false
+        return withCodexAccountStateLock(onFailedAgent = { refreshFailed = true }) { settled ->
+            checkAgentReceiptFenceLocked()
+            if (refreshFailed) {
+                val old = checkNotNull(refreshing)
+                failed += old
+                if (state.accounts.any { it.sameLogin(old) }) attempt.failed()
+                refreshFailed = false
+            }
+            if (state.accounts.isEmpty()) error("No Codex account is signed in")
+            val ids = state.accounts.map { it.id }
+            val now = System.currentTimeMillis()
+            var failure: Exception? = null
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val index = attempt.prepareLive(ids) { i ->
+                    val row = state.accounts[i]
+                    failed.none { row.sameLogin(it) } && !row.modelAccessRejected && row.isAvailable(now)
+                } ?: break
+                val row = state.accounts[index]
+                val fresh = try {
+                    // Never spend one failed refresh twice in this acquisition. A newer valid
+                    // access for the same account may still be used up to its real expiry.
+                    val spent = failed.any { it.refreshToken == row.refreshToken }
+                    if (spent && (row.expiresAt <= now || row.accessToken.isBlank())) {
+                        failed += row
+                        continue
+                    }
+                    if ((spent || settled == row.id) && row.expiresAt > now && row.accessToken.isNotBlank()) row
+                    else ensureFreshLocked(row, protectIssuedExchange = true)
+                } catch (stop: CancellationException) {
+                    throw stop
+                } catch (pending: CodexImportPending) {
+                    // This includes the same-account refresh we just launched. Await it outside the lock.
+                    refreshing = pending.exchange?.account ?: row
+                    throw pending
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    failed += row
+                    attempt.failed()
+                    failure = e
+                    continue
+                }
+                currentCoroutineContext().ensureActive()
+                checkAgentReceiptFenceLocked()
+                return@withCodexAccountStateLock issueChildLogin(fresh).also { attempt.acquired() }
+            }
+            throw failure ?: IllegalStateException("No available Codex account")
+        }
     }
 
     /** v1058: only calls made by an actual Codex subagent enter here. A preferred hit does not
@@ -422,7 +491,11 @@ class CodexAccountRepository internal constructor(
     /** Resolve this physical request's rejected ACCESS credential, not the outcome of some other
      * operation. A successful import may have changed only RT, and a superseded import may fail
      * while the actual account already has a perfectly valid new AT. Never replay a submitted RT. */
-    internal suspend fun refreshAgentCredential(issued: IssuedAgentLogin, rejected: String): IssuedAgentLogin {
+    internal suspend fun refreshAgentCredential(
+        issued: IssuedAgentLogin, rejected: String, catalog: Boolean = false,
+    ): IssuedAgentLogin {
+        // A directory denial is not proof that this login is barred from generating responses.
+        val rejectedByModel = rejected.takeUnless { catalog }
         val owner = issued.account.agentAffinityFingerprint()
         val unusableAccess = mutableSetOf(rejected)
         val spentRefresh = mutableSetOf<String>()
@@ -453,14 +526,14 @@ class CodexAccountRepository internal constructor(
                         if (other != null) throw CodexImportPending(other.finished, exchange=other)
                         pendingJsonImports[current.refreshToken]?.let { throw CodexImportPending(it.finished) }
                         if (hard) error("Codex account no longer available")
-                    } else awaitChangingTicketLocked(current, rejected)
+                    } else awaitChangingTicketLocked(current, rejectedByModel)
                     if (current.tokenStatus != CodexTokenStatus.INVALID && current.accessToken.isNotBlank() &&
                         current.accessToken !in unusableAccess && current.expiresAt > System.currentTimeMillis()) return@withLock issueChildLogin(current)
                     if (observeOnly || generationRefreshSettled || current.refreshToken in spentRefresh) {
                         lastFailure?.let { throw CodexJsonImportException(it.kind, it.httpStatus) }
                         error("No replacement for the rejected Codex access credential")
                     }
-                    issueChildLogin(ensureFreshLocked(current, force=true, protectIssuedExchange=true, rejectedAccess=rejected))
+                    issueChildLogin(ensureFreshLocked(current, force=true, protectIssuedExchange=true, rejectedAccess=rejectedByModel))
                 }
             } catch (fence: AgentReceiptFence) {
                 fence.job.join()
@@ -560,7 +633,10 @@ class CodexAccountRepository internal constructor(
             ),
             beforePublish = {
                 // v1059: retire LoginLifetime after durable write succeeds and BEFORE publishing updated accounts.
-                if (deleted != null) loginLifetimes.remove(deleted.id)?.retire()
+                if (deleted != null) {
+                    cacheRoute.loginReplaced(accountId)
+                    loginLifetimes.remove(deleted.id)?.retire()
+                }
             },
         )
         // v1052: scoped to active imports only; an explicit delete wins even if a new login reuses the ID.
@@ -844,7 +920,11 @@ class CodexAccountRepository internal constructor(
                                 // Keep the new refresh credential, without changing ordinary routing.
                                 val saved=if (flight.accessWasRejected && live.accessToken == old.accessToken &&
                                     retained.accessToken == old.accessToken) retained.copy(modelAccessRejected=true) else retained
-                                updateState(state.copy(accounts=state.accounts.map { if(it.id==live.id)saved else it }))
+                                updateState(state.copy(accounts=state.accounts.map { if(it.id==live.id)saved else it })) {
+                                    if (committingImport != null && saved.accessToken != live.accessToken) {
+                                        cacheRoute.credentialsReplacedInPlace(saved.id)
+                                    }
+                                }
                             }
                             flight.verifiedImportIdentity=same
                             result=JsonImportOutcome.Saved(live.id, installedAccess = live.accessToken == old.accessToken)
@@ -986,6 +1066,7 @@ class CodexAccountRepository internal constructor(
         }.map { it.id }.toSet())
         state = newState
         beforePublish()
+        cacheRoute.rowsChanged(_accounts.value.map { it.id }, newState.accounts.map { it.id })
         _accounts.value = newState.accounts
     }
 

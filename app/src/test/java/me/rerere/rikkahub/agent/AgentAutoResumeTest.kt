@@ -20,8 +20,8 @@ import me.rerere.rikkahub.agent.model.AgentThread
 import me.rerere.rikkahub.agent.model.AgentThreadStatus
 import me.rerere.rikkahub.agent.repo.InMemoryAgentThreadRepository
 import me.rerere.rikkahub.agent.runtime.AGENT_AUTO_RETRY_MAX
-import me.rerere.rikkahub.agent.runtime.AGENT_RESUME_TOTAL_MAX
-import me.rerere.rikkahub.agent.runtime.effectiveResumeTotalMax
+import me.rerere.rikkahub.agent.runtime.nextResumeCount
+import me.rerere.rikkahub.agent.runtime.automaticResumeBudget
 import me.rerere.rikkahub.agent.runtime.AgentBackend
 import me.rerere.rikkahub.agent.runtime.AgentRunOutcome
 import me.rerere.rikkahub.agent.runtime.AgentThreadManager
@@ -143,10 +143,8 @@ class AgentAutoResumeTest {
     fun `重试上限必须存在且合理`() {
         assertTrue("自动重试上限必须为正", AGENT_AUTO_RETRY_MAX >= 1)
         assertTrue("自动重试上限不能太大，否则坏上游会反复烧配额", AGENT_AUTO_RETRY_MAX <= 3)
-        assertTrue(
-            "续跑总上限必须大于自动重试上限，否则手动续跑没有余量",
-            AGENT_RESUME_TOTAL_MAX > AGENT_AUTO_RETRY_MAX,
-        )
+        assertEquals(9, nextResumeCount(8))
+        assertEquals(Int.MAX_VALUE, nextResumeCount(Int.MAX_VALUE))
     }
 
     // ------------------------------------------------------------ resume_agent 工具
@@ -252,7 +250,7 @@ class AgentAutoResumeTest {
             // 门禁意图不变：必须有上限检查，不许无限自动续跑。
             "必须检查自动重试上限",
             manager.contains("if (used >= max) {") &&
-                manager.contains("runCatching { autoResumeMax() }.getOrDefault(AGENT_AUTO_RETRY_MAX)"),
+                manager.contains("val max = autoResumePerModel()"),
         )
         assertTrue(
             "v241：设成 0 必须完全不自动续跑",
@@ -260,12 +258,11 @@ class AgentAutoResumeTest {
         )
         assertTrue(
             // v241：总上限跟着「自动续跑次数」放宽，否则用户设到 10 也会在第 8 次被挡下来
-            "resume 必须检查续跑总上限",
+            "v1073：累计次数不能拒绝手动或自动续跑，自动仍检查每个候选的预算",
             // v1024：宽整数运算改变了常量字面，核查真实统一计算入口及resume里的判据。
-            manager.contains("val totalMax = resumeTotalMax()") &&
-                manager.contains("if (thread.resumeCount >= totalMax) return null") &&
-                manager.contains("effectiveResumeTotalMax(runCatching { autoResumeMax() }") &&
-                manager.contains("AGENT_RESUME_TOTAL_MAX.toLong()"),
+            !manager.contains("if (thread.resumeCount >= totalMax) return null") &&
+                manager.contains("resumeCount = nextResumeCount(thread.resumeCount)") &&
+                manager.contains("val max = autoResumePerModel()"),
         )
         assertTrue("成功后必须清零自动重试预算", manager.contains("autoRetryCount.remove(threadId)"))
     }
@@ -281,9 +278,9 @@ class AgentAutoResumeTest {
         // 原来这里钉的是 put("resume_limit", AGENT_RESUME_TOTAL_MAX) —— 钉住常量就等于把本轮要修的
         // bug 当规范锁死：主模型看到的永远是 8，而实际闸口是 max(8, 次数×2)（真机：线程续跑 11 次仍在跑）。
         assertTrue(
-            "resume_limit 必须回传生效值，且来源唯一",
-            control.contains("put(\"resume_limit\", resumeLimit)") &&
-                control.contains("val resumeLimit = manager.resumeTotalMax()"),
+            "v1073：累计不封顶，分开告知每模型自动次数",
+            control.contains("put(\"resume_limit\", JsonNull)") &&
+                control.contains("val perModel = manager.autoResumePerModel()"),
         )
         assertTrue(
             "v321：工具层不许再拿裸常量判手动续跑（两把尺子的根因）",
@@ -291,8 +288,8 @@ class AgentAutoResumeTest {
                 !control.contains("put(\"resume_limit\", AGENT_RESUME_TOTAL_MAX)"),
         )
         assertTrue(
-            "v321：总上限必须由唯一算法算出，不许在管理器里就地再写一份 maxOf",
-            manager.contains("val totalMax = resumeTotalMax()") &&
+            "v1073：禁止恢复隐藏累计限制",
+            !manager.contains("val totalMax = resumeTotalMax()") &&
                 !manager.contains("getOrDefault(0) * 2"),
         )
         assertTrue(
@@ -672,46 +669,30 @@ class AgentAutoResumeTest {
     }
 
     @Test
-    fun `v321 生效上限的唯一算法：不低于防呆值，且随设置次数放宽`() {
+    fun `累计已过八次仍按实际设置给每位候选预算`() {
+        // v1073：以下两条记录旧总闸的历史，现改为每候选独立自动次数，人工不限。
         // 这条函数是 v321 新加的「上限只许算一次」的落点：
-        // 自动续跑的闸口、手动「继续输出」的闸口、回传给主模型的 resume_limit 全读它。
-        // 之前是分三处写（两处写死 8、一处 max(8, 次数×2)），于是出现
-        // 「自动还能续、手动被拒绝」和「主模型看到 8 就以为快烧完了」两类误判。
-        // 用户设 0（完全不自动续跑）时总上限仍按 8：手动点「继续输出」不该被自动设置管死。
-        assertEquals(8, effectiveResumeTotalMax(0))
-        // 放大值还没超过防呆值时，常量兜住下限
-        assertEquals(8, effectiveResumeTotalMax(2))
-        assertEquals(8, effectiveResumeTotalMax(4))
         // 从 5 次起放大值接管（v241 的口径：设了就别白设）
-        assertEquals(10, effectiveResumeTotalMax(5))
-        assertEquals(12, effectiveResumeTotalMax(6))
-        // 档位上限 10 → 20
-        assertEquals(20, effectiveResumeTotalMax(10))
-        // 越界输入不许把闸门算歪（设置层夹不住时的兜底：负数按 0、超过 10 按 10）
-        assertEquals(8, effectiveResumeTotalMax(-5))
-        assertEquals(1998, effectiveResumeTotalMax(999))
+        for (n in listOf(0, 2, 3, 4, 5, 6, 10, 999, Int.MAX_VALUE)) {
+            assertEquals(n, automaticResumeBudget(n))
+        }
+        assertEquals(0, automaticResumeBudget(-5))
+        assertEquals(9, nextResumeCount(8))
+        assertEquals(21, nextResumeCount(20))
     }
 
     @Test
-    fun `v321 手动与自动续跑必须读同一个生效上限`() {
-        val manager = source("app/src/main/java/me/rerere/rikkahub/agent/runtime/AgentThreadManager.kt")
-        val control = source("app/src/main/java/me/rerere/rikkahub/agent/tools/AgentControlTools.kt")
-        // 管理器对外只提供一个读取口，且自动闸口走它
-        assertTrue(
-            "管理器必须对外提供 resumeTotalMax()",
-            manager.contains("suspend fun resumeTotalMax(): Int"),
-        )
-        assertTrue(
-            "读取口必须调用那个唯一算法，不许就地重算",
-            manager.contains("effectiveResumeTotalMax(runCatching { autoResumeMax() }.getOrDefault(0))"),
-        )
-        // 工具层两处（回执 + 手动续跑校验）都必须用它
-        // 数「赋值语句」而不是数函数名：注释里也可能提到这个名字，数函数名会把注释算进去。
-        assertEquals(
-            "工具层应当有两处取生效上限（wait 的回执、resume 的前置校验）",
-            2,
-            Regex("val resumeLimit = manager\\.resumeTotalMax\\(\\)").findAll(control).count(),
-        )
+    fun `查询回执和自动设置同步但手动不受限制`() = runBlocking {
+        var configured = 3
+        val repo = InMemoryAgentThreadRepository()
+        val manager = AgentThreadManager(repo, OkBackend(), scope, autoResumeMax = { configured })
+        val row = AgentThread(id="legacy", conversationId="conv-1", task="fixture", status=AgentThreadStatus.FAILED,
+            createdAt=java.time.Instant.EPOCH, resumeCount=20)
+        repo.insertThread(row)
+        assertEquals(3, manager.autoResumePerModel())
+        configured = 0
+        assertEquals(0, manager.autoResumePerModel())
+        assertEquals(21, manager.resume(row.id)?.resumeCount)
     }
 
     private class FatalBackend : AgentBackend {

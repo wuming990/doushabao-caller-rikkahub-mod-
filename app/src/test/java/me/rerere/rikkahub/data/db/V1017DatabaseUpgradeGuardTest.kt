@@ -21,9 +21,19 @@ class V1017DatabaseUpgradeGuardTest {
     private fun source(relative: String): String = File(projectRoot(), relative).readText()
 
     @Test
-    fun `database version is the authorized 34`() {
+    fun `database version is the authorized 35`() {
         val database = source("app/src/main/java/me/rerere/rikkahub/data/db/AppDatabase.kt")
-        assertTrue(Regex("version\\s*=\\s*34\\s*,").containsMatchIn(database))
+        assertTrue(Regex("version\\s*=\\s*35\\s*,").containsMatchIn(database))
+    }
+
+    @Test
+    fun `preview migration is registered for an existing v34 database`() {
+        val factory = source("app/src/main/java/me/rerere/rikkahub/data/db/AppDatabaseFactory.kt")
+        val call = factory.substringAfter(".addMigrations(", "").substringBefore(")")
+        assertTrue(call.lineSequence().any { it.trim().removeSuffix(",") == "Migration_34_35" })
+        val schema = File(projectRoot(), "app/schemas/me.rerere.rikkahub.data.db.AppDatabase")
+        assertTrue(File(schema, "34.json").isFile)
+        assertTrue(File(schema, "35.json").readText().contains("\"columnName\": \"preview\""))
     }
 
     @Test

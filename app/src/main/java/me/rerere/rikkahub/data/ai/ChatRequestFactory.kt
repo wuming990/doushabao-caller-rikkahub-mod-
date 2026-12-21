@@ -5,6 +5,9 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import me.rerere.ai.agent.RetryAttempt
 import kotlinx.coroutines.flow.MutableStateFlow
 import me.rerere.ai.agent.AgentHooks
 import me.rerere.ai.agent.AgentRequest
@@ -48,6 +51,9 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MemoryFile
 import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.getChatModelOf
+import me.rerere.rikkahub.service.isSummaryRefusal
+import me.rerere.rikkahub.service.forSmartRequest
+import me.rerere.rikkahub.service.limitedWithSummary
 import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.data.repository.memoryId
@@ -84,6 +90,22 @@ class ChatRequestFactory(
     templateTransformer: TemplateTransformer,
     workspaceRepository: WorkspaceRepository,
 ) {
+    // v1064: a standalone request, without buildStep, memories, assistant tools or a conversation prefix.
+    internal suspend fun summarizeOneReply(
+        conversation: Conversation, target: ReplySummaryTarget, source: String, instructions: String,
+    ): ReplySummaryDraft {
+        val request = replySummaryRequest(source, instructions)
+        if (target.model.contextLength > 0 && CodexCompaction.approxTokenCount(request.single().toText()) >= target.model.contextLength) {
+            throw ReplySummaryIssue("材料预计超过这个模型的上下文，请换大窗口模型或使用本地精简。未发送。")
+        }
+        val result = usageRecorder.wrap(
+            providerManager.getProviderByType(target.provider),
+            UsageTag(UsageSource.COMPRESSION, conversation.assistantId, conversation.id),
+        ).generateText(providerSetting = target.provider, messages = request, params = replySummaryParams(target))
+        val text = result.validatedReplySummary() ?: throw ReplySummaryIssue("模型没有给出完整摘要，已保留原状态。")
+        return ReplySummaryDraft(text, target.label, result.usage)
+    }
+
     private val inputTransformers: List<InputMessageTransformer> = listOf(
         TimeReminderTransformer,
         PromptInjectionTransformer,
@@ -185,11 +207,16 @@ class ChatRequestFactory(
         turn: ChatTurnContext,
         messages: List<UIMessage>,
         compressPrompt: String,
+        exactPosition: Boolean = false,
+        onSummaryResult: ((Throwable?) -> Unit)? = null,
+        validateSelection: (() -> Unit)? = null,
     ): String {
         // 组装请求要把全部历史过一遍输入转换器，长对话要算好几秒：不能放在调用方的主线程上，
         // 这段纯计算里也检查不到取消。放进独立的协程，调用方取消时 await 立刻返回、不用等它算完；
         // 没算完的那份同时被取消，在下一个挂起点停下，最迟在发出请求之前
-        val work = CoroutineScope(Dispatchers.IO).async { requestCompressionSummary(turn, messages, compressPrompt) }
+        val work = CoroutineScope(Dispatchers.IO).async {
+            requestCompressionSummary(turn, messages, compressPrompt, exactPosition, validateSelection, onSummaryResult)
+        }
         return try {
             work.await()
         } finally {
@@ -201,11 +228,18 @@ class ChatRequestFactory(
         turn: ChatTurnContext,
         messages: List<UIMessage>,
         compressPrompt: String,
+        exactPosition: Boolean,
+        validateSelection: (() -> Unit)?,
+        onSummaryResult: ((Throwable?) -> Unit)?,
     ): String {
-        val (requestMessages, params) = buildStep(turn, messages)
+        val acpAccount = if (turn.providerSetting is ProviderSetting.AntigravityAcp)
+            me.rerere.rikkahub.data.acp.AcpTextOnly() else null
+        val (requestMessages, params) = compressionStep(turn, messages, exactPosition)
         // 压缩指令不经过输入转换器，模板转换器会把其中的花括号当成模板语法
-        val result = withRetry(
+        val result = runCompressionAttempts(
             policy = turn.settings.retryPolicy(),
+            validateSelection = validateSelection,
+            onSummaryResult = onSummaryResult,
             onRetry = { Log.w(TAG, "Compression request failed, retrying in ${it.delay}", it.cause) },
         ) {
             usageRecorder.wrap(
@@ -215,7 +249,8 @@ class ChatRequestFactory(
                 providerSetting = turn.providerSetting,
                 messages = requestMessages + UIMessage.user(compressPrompt),
                 // 助手的输出上限是给聊天回复定的，结构化摘要写不完会被截断；max_tokens 不属于请求前缀，改了不影响缓存
-                params = params.copy(maxTokens = null),
+                params = if (acpAccount == null) params.copy(maxTokens = null)
+                    else params.copy(maxTokens = null, tools = acpAccount),
             )
         }
         val summary = result.message.compressionSummaryOrNull()
@@ -223,11 +258,25 @@ class ChatRequestFactory(
         return summary.ifBlank { error("Failed to generate compressed summary") }
     }
 
+    internal suspend fun compressionStep(turn: ChatTurnContext, messages: List<UIMessage>, exactPosition: Boolean): StepRequest {
+        val view = messages.forSmartRequest()
+        if (!exactPosition) return buildStep(turn, view)
+        // Do not expose the archived prefix to a tool's prompt builder for an explicit selection.
+        return assembleStep(turn, view.limitContext(0), MutableStateFlow(null), true)
+    }
+
     /** 一步请求实际发出的消息和参数；正常对话和压缩共用，二者的请求前缀必须一致才能命中提示词缓存 */
     private suspend fun buildStep(
         turn: ChatTurnContext,
         messages: List<UIMessage>,
         processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
+    ): StepRequest = assembleStep(turn, messages, processingStatus, false)
+
+    private suspend fun assembleStep(
+        turn: ChatTurnContext,
+        messages: List<UIMessage>,
+        processingStatus: MutableStateFlow<String?>,
+        exactPosition: Boolean,
     ): StepRequest {
         val assistant = turn.assistant
         val requestMessages = buildList {
@@ -256,7 +305,7 @@ class ChatRequestFactory(
             if (system.isNotBlank()) {
                 add(UIMessage.system(prompt = system).copy(isSynthetic = true))
             }
-            addAll(messages.limitContext(assistant.contextMessageLimit).withContinuationHint())
+            addAll(messages.stepHistory(assistant.contextMessageLimit, exactPosition))
         }.transforms(
             transformers = inputTransformers,
             context = context,
@@ -291,6 +340,33 @@ class ChatRequestFactory(
         )
         return StepRequest(requestMessages, params)
     }
+}
+
+// v1068: normal chat, numeric and automatic compression retain the assistant's original window.
+internal fun List<UIMessage>.stepHistory(limit: Int, exactPosition: Boolean): List<UIMessage> =
+    limitedWithSummary(if (exactPosition) 0 else limit).withContinuationHint()
+
+internal suspend fun <T> runCompressionAttempts(
+    policy: RetryPolicy,
+    validateSelection: (() -> Unit)?,
+    onRetry: suspend (RetryAttempt) -> Unit,
+    onSummaryResult: ((Throwable?) -> Unit)? = null,
+    send: suspend () -> T,
+): T = withRetry(policy.copy(retryOn = { policy.retryOn(it) && !it.isSummaryRefusal() }), onRetry) {
+    // Validate after input conversion and again on every retry, as close as possible to provider I/O.
+    currentCoroutineContext().ensureActive()
+    validateSelection?.invoke()
+    // v1077: preparation/validation did not consume a request. Observe the provider, not the entire task.
+    val value = try {
+        send()
+    } catch (cancel: kotlinx.coroutines.CancellationException) {
+        throw cancel
+    } catch (failure: Exception) {
+        onSummaryResult?.invoke(failure)
+        throw failure
+    }
+    onSummaryResult?.invoke(null)
+    value
 }
 
 private const val CONTINUATION_HINT =

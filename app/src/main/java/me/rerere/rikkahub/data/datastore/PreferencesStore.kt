@@ -61,6 +61,7 @@ import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV1Migration
 import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV2Migration
 import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV3Migration
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.adoptAutoPlans
 import me.rerere.mediagen.provider.MediaGenerationProviderSetting
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.model.Avatar
@@ -223,6 +224,7 @@ class SettingsStore internal constructor(
 
         // 自动压缩
         val ENABLE_AUTO_COMPRESS = booleanPreferencesKey("enable_auto_compress")
+        val PREFER_LOCAL_REPLY_COMPRESSION = booleanPreferencesKey("prefer_local_reply_compression")
         val AUTO_COMPRESS_THRESHOLD = floatPreferencesKey("auto_compress_threshold")
 
         // 子代理（v219）
@@ -507,6 +509,7 @@ class SettingsStore internal constructor(
                 // 与上面的 SETTINGS_FIELDS 是两套；漏写的话导入备份后这两个设置会被抹掉
                 // （v1007 审查位抓过同族问题）。阈值按官方同一区间夹住，不自己发明边界。
                 preferences[ENABLE_AUTO_COMPRESS] = settings.enableAutoCompress
+                preferences[PREFER_LOCAL_REPLY_COMPRESSION] = settings.preferLocalReplyCompression
                 preferences[AUTO_COMPRESS_THRESHOLD] = settings.autoCompressThreshold.coerceIn(AUTO_COMPRESS_THRESHOLD_RANGE)
                 // v316：用户方案列表（数组保序，无需转键）。空列表也照写 ——
                 // 只在「一条都没有」时删掉这个键会让 DataStore 里残留旧数据，反而更糟。
@@ -675,6 +678,7 @@ class SettingsStore internal constructor(
                 // 少读一行 = 用户打开「自动压缩」后，改任何其它设置都会整份落盘把它打回关闭，
                 // 开关变成假的（PROJECT-MANUAL §5.1 记录过同族事故）。缺 key 必须得 false / 0.8f。
                 enableAutoCompress = preferences[ENABLE_AUTO_COMPRESS] == true,
+                preferLocalReplyCompression = preferences[PREFER_LOCAL_REPLY_COMPRESSION] == true,
                 autoCompressThreshold = (preferences[AUTO_COMPRESS_THRESHOLD] ?: 0.8f).coerceIn(AUTO_COMPRESS_THRESHOLD_RANGE),
                 // v316：方案列表。坏 JSON / 坏结构一律退回空表 —— 与 groupChatConfigs 同一理由：
                 // 这份设置坏了绝不能连带把整个 Settings 读崩。条数在读取时夹住上限，
@@ -877,6 +881,10 @@ class SettingsStore internal constructor(
                             models = dropDeniedGeminiOAuthModels(provider.models)
                         )
 
+                        is ProviderSetting.AntigravityAcp -> provider.copy(
+                            models = provider.models.distinctBy { model -> model.id }
+                        )
+
                         // v323：Gemini 网页版（cookie 直连）
                         is ProviderSetting.GeminiWeb -> provider.copy(
                             models = provider.models.distinctBy { model -> model.id }
@@ -971,7 +979,7 @@ class SettingsStore internal constructor(
         // 整份设置的解码很重，不能放在主线程。
         scope.launch(Dispatchers.Default) {
             state.value = try {
-                settingsFlowRaw.first().normalized()
+                settingsFlowRaw.first().normalized().adoptAutoPlans()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {

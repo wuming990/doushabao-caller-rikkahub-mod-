@@ -9,6 +9,8 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
+import me.rerere.rikkahub.agent.runtime.agentImagePath
+import me.rerere.rikkahub.agent.runtime.agentWorkspaceImage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.TOOL_OUTPUT_LIMIT_DEFAULT_KB
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -364,13 +366,17 @@ private fun createReadFileTool(
     limitChars: Int,
 ) = Tool(
     name = "workspace_read_file",
-    description = "Read a text file inside the workspace files area. One call returns a chunk cut at a line boundary (configured limit: ${if (limitChars == Int.MAX_VALUE) "unlimited" else "about ${agentReadBudgetChars(limitChars)} characters"}; payload is cut at safe line boundaries when a finite limit is configured). If the reply contains next_start_line, the file has more content: call again with the same path and start_line set to that number to continue. To jump straight to a known place, search first and pass the line number you got. Read-only.",
+    description = "Read text or view a real image inside the workspace files area. Images (e.g. JPEG, PNG, WebP, GIF) are NOT read as text. Use as_image for unlabelled images (or false for SVG source). For text, one call returns a chunk cut at a line boundary (configured limit: ${if (limitChars == Int.MAX_VALUE) "unlimited" else "about ${agentReadBudgetChars(limitChars)} characters"}; payload is cut at safe line boundaries when a finite limit is configured). If the reply contains next_start_line, the file has more content: call again with the same path and start_line set to that number to continue. To jump straight to a known place, search first and pass the line number you got. Read-only.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
                 put("path", buildJsonObject {
                     put("type", "string")
                     put("description", PATH_DESC)
+                })
+                put("as_image", buildJsonObject {
+                    put("type", "boolean")
+                    put("description", "Optional: true to view an image even without an extension, false to read text. Default: detect by extension.")
                 })
                 put("start_line", buildJsonObject {
                     put("type", "integer")
@@ -388,6 +394,10 @@ private fun createReadFileTool(
         val path = params.stringOrNull("path")?.trim().orEmpty()
         require(path.isNotBlank()) { "path is required" }
         val rel = path.replace('\\', '/').removePrefix("/workspace").trimStart('/')
+        // v1070: operate on the same relative path and bound workspace as the text reader.
+        if ((params.stringOrNull("as_image")?.toBooleanStrictOrNull() ?: agentImagePath(rel))) {
+            return@Tool agentWorkspaceImage(repo,workspaceId,rel)
+        }
         val text = repo.readText(workspaceId, rel)
         val (_, payload) = sliceForToolPayload(
             path = path,

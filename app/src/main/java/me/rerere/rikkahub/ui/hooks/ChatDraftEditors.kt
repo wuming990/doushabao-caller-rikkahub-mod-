@@ -62,7 +62,8 @@ class ChatDraftEditors internal constructor(
                 draftIoBoundary.withLock {
                     store.reconcileDeletion(editor.id, existsInHistory)
                     if (!store.isCurrent(writer)) {
-                        writer = store.open(editor.id)
+                        val owner = writer.assistantId
+                        writer = store.open(editor.id).also { it.assistantId = owner }
                         editor.writer = writer
                     }
                     store.load(writer, findOriginal)
@@ -142,7 +143,7 @@ class ChatDraftEditors internal constructor(
             finally {
                 editor.clearing = false
                 if (editor.views == 0) forget(editor) else {
-                    editor.writer = store.open(id)
+                    editor.writer = store.open(id).also { it.assistantId = editor.writer.assistantId }
                     editor.failed.value = !cleared
                     editor.ready.value = cleared
                     if (cleared) startTask(editor) { observe(editor, editor.writer, ChatDraft(), diskAllowed = true) }

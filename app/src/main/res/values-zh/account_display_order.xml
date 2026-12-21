@@ -3,4 +3,17 @@
     <string name="account_display_order_conflict">暂不能调整显示顺序。全部账号按原顺序显示，内部编号重复的账号只读。</string>
     <string name="account_display_order_read_only">只读</string>
     <string name="account_display_order_unnamed">未命名账号</string>
+    <string name="account_cache_mode_title">多账号保缓存</string>
+    <string name="account_cache_mode_desc">额度不足或报错后，按顺序换号。</string>
+    <string name="account_cache_current">当前使用：%1$s</string>
+    <string name="account_cache_waiting">下次自动选择</string>
+    <string name="account_cache_start">下次从 %1$s 开始</string>
+    <string name="account_cache_transition">当前：%1$s → 下次：%2$s</string>
+    <string name="account_cache_in_use">使用中</string>
+    <string name="account_cache_next">下次起点</string>
+    <string name="account_cache_keep">当前 · 切回</string>
+    <string name="account_cache_advance">当前：%1$s → 下次顺延</string>
+    <string name="account_cache_switch">切换</string>
+    <string name="account_cache_order_hint">长按排序，排序后从首个可用账号开始。</string>
+    <string name="account_cache_grok_import_hint">可一次导入多个账号。导入后首次使用前会先刷新，之前显示为「未检查」。</string>
 </resources>

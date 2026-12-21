@@ -72,4 +72,5 @@ val ProviderSetting.supportsQuota: Boolean
         is ProviderSetting.GeminiOAuth -> false
         // v323：网页版没有官方额度接口
         is ProviderSetting.GeminiWeb -> false
+        is ProviderSetting.AntigravityAcp -> false
     }

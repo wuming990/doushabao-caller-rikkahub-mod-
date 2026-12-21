@@ -44,7 +44,8 @@ import me.rerere.rikkahub.data.db.dao.ConversationTokenStats
 import me.rerere.rikkahub.data.db.dao.ModelTokenStats
 import me.rerere.rikkahub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkahub.data.db.dao.getConversationTokenStats
-import me.rerere.rikkahub.data.db.dao.getConversationTokenStatsByModel
+import me.rerere.rikkahub.data.db.dao.getConversationPricingRows
+import me.rerere.rikkahub.ui.components.ai.pricingReceipts
 import me.rerere.rikkahub.ui.components.ai.ConversationCost
 import me.rerere.rikkahub.ui.components.ai.modelPriceLookup
 import me.rerere.rikkahub.ui.components.ai.ModelUsageSlice
@@ -74,8 +75,13 @@ import me.rerere.rikkahub.data.repository.FavoriteRepository
 import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.BackgroundShellTask
 import me.rerere.rikkahub.service.ChatError
+import me.rerere.rikkahub.service.visibleIn
+import me.rerere.rikkahub.service.SmartDeletePlan
+import me.rerere.rikkahub.service.ClassicBoundary
 import me.rerere.rikkahub.service.CompressionModelSource
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.selectReplyBranch
+import me.rerere.rikkahub.service.mergeReplyOptions
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.service.GroupPickOutcome
 import me.rerere.rikkahub.service.GroupRunState
@@ -94,6 +100,7 @@ private const val TAG = "ChatVM"
 
 class ChatVM(
     id: String,
+    private val assistantId: String?,
     private val context: Application,
     private val backgroundShellManager: BackgroundShellManager,
     private val settingsStore: SettingsStore,
@@ -206,7 +213,8 @@ class ChatVM(
             failedToOpenConversation.value = false
             try {
                 // Each VM needs this even if a previous VM left an active attachment and shared input.
-                chatService.initializeConversation(_conversationId)
+                chatService.initializeConversation(_conversationId, assistantId?.let(Uuid::parseOrNull))
+                draftEditor.writer.assistantId = conversation.value.assistantId
                 conversationReadyForInput.value = true
                 val loaded = conversation
                 draftEditors.prepare(draftEditor, conversationRepo::existsConversationById) { mid ->
@@ -240,6 +248,7 @@ class ChatVM(
             .getProcessingStatusFlow(_conversationId)
 
     // v1024：页面只观察应用级任务，不拥有它的生命周期。
+    internal val forkTransfers get() = chatService.forkTransfers
     val manualCompressionJob: StateFlow<Job?> = chatService.getManualCompressionJobFlow(_conversationId)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
@@ -277,8 +286,12 @@ class ChatVM(
         const val TOKEN_STATS_REFRESH_DEBOUNCE_MS = 800L
     }
 
+    // v1061: serialize reads, so a slower refresh can't restore a price from before a settings edit.
+    private val priceReadLock = kotlinx.coroutines.sync.Mutex()
+
     fun refreshConversationTokenStats() {
         viewModelScope.launch(Dispatchers.IO) {
+            priceReadLock.lock()
             try {
                 _conversationTokenStats.value =
                     messageNodeDAO.getConversationTokenStats(_conversationId.toString())
@@ -287,7 +300,9 @@ class ChatVM(
                 // 会把「未计入」条数报得很难看，属于自己吓自己。
                 val settings = settingsStore.settingsFlow.value
                 if (!settings.init) {
-                    val slices = messageNodeDAO.getConversationTokenStatsByModel(_conversationId.toString())
+                    // v1061: even flat fees may differ across an approval boundary inside a single reply.
+                    val slices = messageNodeDAO.getConversationPricingRows(_conversationId.toString())
+                        .filter { it.messageCount > 0 || it.requestCount > 0 }
                     // v1032：查价改成与子代理明细共用同一份实现（modelPriceLookup），
                     // 逐字搬移，取值顺序与兜底规则一个字都没变 —— 两处算出同一个数才有意义。
                     _conversationTokenCost.value = computeConversationCost(
@@ -300,12 +315,20 @@ class ChatVM(
             } catch (e: Exception) {
                 // 查不到就保留上一次的值，不显示成 0 骗人；错误原文进日志便于定性
                 Log.w(TAG, "读取本对话 token 累计失败: ${e.message}")
+            } finally {
+                priceReadLock.unlock()
             }
         }
     }
 
     init {
         refreshConversationTokenStats()
+        viewModelScope.launch {
+            settingsStore.settingsFlow.map { if (it.init) null else it.providers }
+                .distinctUntilChanged().collect { providers ->
+                    if (providers != null) refreshConversationTokenStats()
+                }
+        }
         // 生成结束（job 变 null）后刷一次：这一趟的工具轮与续跑轮都已计入 cumulativeUsage
         viewModelScope.launch {
             conversationJob.collect { job -> if (job == null) refreshConversationTokenStats() }
@@ -323,7 +346,7 @@ class ChatVM(
                 .map { conv ->
                     val msgs = conv.currentMessages
                     val lastAssistant = msgs.lastOrNull { it.role == me.rerere.ai.core.MessageRole.ASSISTANT }
-                    "${msgs.size}|${lastAssistant?.usage}|${lastAssistant?.cumulativeUsage}"
+                    "${msgs.size}|${lastAssistant?.usage}|${lastAssistant?.cumulativeUsage}|${lastAssistant?.billingRequests?.size}"
                 }
                 .distinctUntilChanged()
                 .collectLatest {
@@ -440,10 +463,12 @@ class ChatVM(
 
     // 错误状态
     val errors: StateFlow<List<ChatError>> = chatService.errors
+        .map { items -> items.filter { it.visibleIn(_conversationId) } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     fun dismissError(id: Uuid) = chatService.dismissError(id)
 
-    fun clearAllErrors() = chatService.clearAllErrors()
+    fun clearAllErrors() = chatService.clearAllErrors(_conversationId)
 
     val messageQueue = chatService.getInboxFlow(_conversationId)
 
@@ -549,6 +574,30 @@ class ChatVM(
 
         chatService.sendMessage(_conversationId, content, answer)
     }
+
+    internal val replyDraft = chatService.replyDrafts.items.map { it[_conversationId] }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, chatService.replyDrafts.items.value[_conversationId])
+
+    internal fun startReplyDraft(
+        node: MessageNode, fixed: Boolean, target: me.rerere.rikkahub.data.ai.ReplySummaryTarget,
+        includeBody: Boolean, instructions: String,
+    ): Boolean {
+        val id = _conversationId
+        val service = chatService
+        return service.replyDrafts.start(id, node.id, node.currentMessage, includeBody, fixed) {
+            service.summarizeReply(id, node, fixed, target, includeBody, instructions)
+        }
+    }
+
+    internal fun dismissReplyDraft(key: Uuid) = chatService.replyDrafts.dismiss(_conversationId, key)
+
+    internal suspend fun applyReplyBrief(node: MessageNode, brief: me.rerere.ai.ui.ReplyBrief) =
+        chatService.setReplyBrief(_conversationId, node, brief)
+
+    internal fun submitWithBriefCheck(content: List<UIMessagePart>) = chatService.submitWithBriefCheck(
+        _conversationId, content, settings.value.assistants.firstOrNull { it.id == conversation.value.assistantId }
+            ?: settings.value.getCurrentAssistant(),
+    )
 
     fun shouldAutoCompressBeforeSend(): Boolean {
         val assistant = settings.value.assistants.firstOrNull { it.id == conversation.value.assistantId }
@@ -888,6 +937,7 @@ class ChatVM(
         keepRecentMessages: Int,
         // v1032：经典压缩的「用户发言保护」，由压缩弹窗里的开关带进来。
         protectUserMessages: Boolean,
+        boundary: ClassicBoundary? = null,
     ): Job {
         // v1024：下面保留旧流程备注；任务与写设置已迁到服务，统计由任务状态订阅刷新。
         // v268：记住用户选择了经典模式，下次打开对话框默认停在经典。
@@ -898,6 +948,7 @@ class ChatVM(
         // v1019：经典已改为保留原节点，真实累计花费仍保留；上下文占用由检查点重新估算。
         return chatService.startManualClassicCompression(
             _conversationId, additionalPrompt, keepRecentMessages, protectUserMessages,
+            boundary = boundary,
         )
     }
 
@@ -905,9 +956,15 @@ class ChatVM(
         return chatService.forkConversationAtMessage(_conversationId, message.id)
     }
 
+    internal fun confirmSmartAction(action: SmartDeletePlan) {
+        viewModelScope.launch { chatService.applySmartAction(_conversationId, action) }
+    }
+
     fun deleteMessage(message: UIMessage) {
         viewModelScope.launch {
-            chatService.deleteMessage(_conversationId, message)
+            try { chatService.deleteMessage(_conversationId, message) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (e: Exception) { chatService.addError(e, _conversationId, title="删除未完成，请检查当前对话。") }
         }
     }
 
@@ -927,15 +984,15 @@ class ChatVM(
     fun handleToolApproval(
         toolCallId: String,
         approved: Boolean,
-        reason: String = ""
+        reason: String = "", node: MessageNode? = null,
     ) {
         analytics.logEvent("ai_tool_approval", null)
-        chatService.handleToolApproval(_conversationId, toolCallId, approved, reason)
+        chatService.handleToolApproval(_conversationId, toolCallId, approved, reason, selected = node)
     }
 
     fun handleToolAnswer(
         toolCallId: String,
-        answer: String,
+        answer: String, node: MessageNode? = null,
     ) {
         analytics.logEvent("ai_tool_answer", null)
         // v313：群里成员提问时，必须由**提问的那位成员**接着说。
@@ -943,7 +1000,8 @@ class ChatVM(
         // answerGroupQuestion 只在「群引擎确实停在等回答」时返回 true，
         // 普通对话与圆桌永远走下面那句 —— 主对话行为一个字节都没变。
         if (chatService.answerGroupQuestion(_conversationId, toolCallId, answer)) return
-        chatService.handleToolApproval(_conversationId, toolCallId, approved = true, answer = answer)
+        if (node != null) chatService.handleToolApproval(_conversationId, toolCallId, approved = true, answer = answer, selected = node)
+        else chatService.handleToolApproval(_conversationId, toolCallId, approved = true, answer = answer)
     }
 
     fun stopGeneration() {
@@ -1017,13 +1075,15 @@ class ChatVM(
     }
 
     /** v323：页面上的整份会话更新（内部走 ChatService 的会话状态通道）。 */
-    fun updateConversation(conversation: Conversation) {
-        chatService.updateConversationState(_conversationId) { conversation }
+    // v1075: no whole-page snapshots. Resolve by identity even if the branch index has moved.
+    fun selectReplyBranch(node: MessageNode) {
+        val selected = node.messages.getOrNull(node.selectIndex)?.id ?: return
+        chatService.applyReplyPageEdit(_conversationId) { latest -> latest.selectReplyBranch(node.id, selected) }
     }
 
     /** v323：页面用的异步落盘。 */
-    fun saveConversationAsync() {
-        viewModelScope.launch { chatService.saveConversation(_conversationId, conversation.value) }
+    fun updateReplyOptions(page: Conversation, change: Conversation) {
+        chatService.applyReplyPageEdit(_conversationId) { latest -> latest.mergeReplyOptions(page, change) }
     }
 
     fun updateConversationSystemPrompt(systemPrompt: String?) {
@@ -1068,4 +1128,5 @@ private fun ModelTokenStats.toCostSlice(): ModelUsageSlice = ModelUsageSlice(
     cachedTokens = cachedTokens,
     messageCount = messageCount,
     requestCount = requestCount,
+    billingRequests = pricingReceipts(),
 )

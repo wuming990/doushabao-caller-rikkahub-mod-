@@ -351,6 +351,53 @@ class ConversationSessionTest {
     }
 
     @Test
+    fun `restoring a deleted conversation while its empty session is retained preserves history on send`() = runBlocking {
+        val id = Uuid.random()
+        val restored = Conversation.ofId(id).updateCurrentMessages(listOf(UIMessage.user("restored")))
+        val store = FakeConversationStore(restored)
+        val session = ConversationSession(id, Conversation.ofId(id), this, store, {})
+        try {
+            session.initialize(load = { restored })
+            session.replace(Conversation.ofId(id, newConversation = true), existsInDatabase = false) { store.persisted = null }
+            session.replace(restored, existsInDatabase = true) { store.persisted = restored }
+            session.initialize(load = { error("must reuse the restored session") })
+            session.update { it.updateCurrentMessages(it.currentMessages + UIMessage.user("next")) }
+            session.flush()
+            assertEquals(listOf("restored", "next"), store.persisted!!.currentMessages.map { it.toText() })
+        } finally { session.cleanup() }
+    }
+
+    @Test
+    fun `failed stop leaves the original conversation intact and a later delete works`() = runTest {
+        val id = Uuid.random()
+        val original = Conversation.ofId(id).updateCurrentMessages(listOf(UIMessage.user("do not erase")))
+        val store = FakeConversationStore(original)
+        val session = ConversationSession(id, Conversation.ofId(id), this, store, {})
+        val release = CompletableDeferred<Unit>()
+        session.initialize(load = { original })
+        val job = launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { withContext(NonCancellable) { release.await() } }
+        }
+        session.setJob(job)
+        var wrote = false
+        try {
+            val failure = runCatching {
+                session.replace(Conversation.ofId(id), existsInDatabase = false, stopTimeoutMillis = 50) { wrote = true }
+            }.exceptionOrNull()
+            assertTrue(failure is IllegalStateException)
+            assertFalse(wrote)
+            assertEquals(original, session.state.value)
+            release.complete(Unit)
+            job.join()
+            session.replace(Conversation.ofId(id), existsInDatabase = false, stopTimeoutMillis = 50) { wrote = true }
+            assertTrue(wrote)
+        } finally {
+            release.complete(Unit)
+            session.cleanup()
+        }
+    }
+
+    @Test
     fun `metadata from before a replace is dropped even if it was waiting for the write lock`() = runBlocking {
         val id = Uuid.random()
         val store = FakeConversationStore(Conversation.ofId(id).updateCurrentMessages(listOf(UIMessage.user("a"))))

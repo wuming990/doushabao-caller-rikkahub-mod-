@@ -17,15 +17,17 @@ fun navigateToChatPage(
     initFiles: List<Uri> = emptyList(),
     nodeId: Uuid? = null,
     submittedAfter: Uuid? = null,
+    assistantId: Uuid? = null,
 ) {
     Log.i(TAG, "navigateToChatPage: navigate to $chatId")
-    navigator.clearAndNavigate(
+    navigator.navigateToChat(
         Screen.Chat(
             id = chatId.toString(),
             text = initText,
             files = initFiles.map { it.toString() },
             nodeId = nodeId?.toString(),
             submittedAfter = submittedAfter?.toString(),
+            assistantId = assistantId?.toString(),
         )
     )
 }

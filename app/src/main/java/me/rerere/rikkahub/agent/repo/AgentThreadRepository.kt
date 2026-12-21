@@ -62,6 +62,7 @@ interface AgentThreadRepository {
     suspend fun resumeCheckpoint(threadId: String): String?
 
     suspend fun codexBinding(threadId: String): String?
+    suspend fun pictureReads(threadId: String, eventId: String): String?
     suspend fun followUpTurnCount(threadId: String): Int
     suspend fun followUpMcpPaused(threadId: String, eventId: String): Boolean
     suspend fun collectThread(thread: AgentThread)
@@ -87,6 +88,7 @@ class RoomAgentThreadRepository(
     override suspend fun insertThread(thread: AgentThread): Unit = database.withTransaction {
         dao.insertThread(thread.toEntity())
         if (thread.fileOrigin != null) saveCursor(thread)
+        if (thread.imageIds.isNotEmpty() || thread.imageScope != null) savePictures(thread)
     }
 
     override suspend fun updateThread(thread: AgentThread) =
@@ -157,6 +159,12 @@ class RoomAgentThreadRepository(
     override suspend fun resumeCheckpoint(threadId: String): String? =
         dao.resumeCheckpoint(threadId)
 
+    // v1070: private event, committed/rolled back alongside the corresponding question.
+    private suspend fun savePictures(thread: AgentThread) {
+        dao.insertEvent(AgentEvent(id = "v1070:images:${thread.id}", threadId = thread.id,
+            type = "AGENT_PICTURES", detail = thread.imageIds.joinToString(",") + (thread.imageScope?.joinToString(",",prefix="|") ?: "")).toEntity())
+    }
+
     private suspend fun saveCursor(thread: AgentThread) {
         dao.insertEvent(AgentEvent(id = "v1055:cursor:${thread.id}", threadId = thread.id, type = "LOCAL_THREAD_CURSOR",
             detail = "${thread.observedTurn}:${thread.collectedFrom?.name.orEmpty()}:${thread.fileOrigin.orEmpty()}").toEntity())
@@ -166,6 +174,8 @@ class RoomAgentThreadRepository(
         val collected = thread.copy(status = AgentThreadStatus.CLOSED, collectedFrom = thread.status)
         dao.updateThread(collected.toEntity()); saveCursor(collected)
     }
+
+    override suspend fun pictureReads(threadId: String, eventId: String) = dao.pictureReads(threadId,eventId)
 
     override suspend fun codexBinding(threadId: String) = dao.codexBinding(threadId, "v1058:account:$threadId")
 
@@ -187,6 +197,7 @@ class RoomAgentThreadRepository(
         if (dao.followUpTurnCount(previous.id) != turn.number - 1) return@withTransaction false
         if (dao.insertFollowUpTurn(turn.toEvent(previous.id).toEntity()) == -1L) return@withTransaction false
         dao.updateThread(next.toEntity()); saveCursor(next.copy(observedTurn = turn.number, collectedFrom = null))
+        if (previous.imageIds != next.imageIds || previous.imageScope != next.imageScope) savePictures(next)
         true
     }
 
@@ -202,6 +213,7 @@ class RoomAgentThreadRepository(
         val eventId = followUpTurnEventId(next.id, turn.number)
         if (dao.deleteFollowUpTurn(next.id, eventId, followUpTurnJson.encodeToString(turn)) != 1) return@withTransaction
         dao.updateThread(previous.toEntity()); saveCursor(previous)
+        if (previous.imageIds != next.imageIds || previous.imageScope != next.imageScope) savePictures(previous)
     }
 
     override suspend fun followUpCheckpoint(threadId: String, checkpointId: String): String? =
@@ -270,6 +282,10 @@ class InMemoryAgentThreadRepository : AgentThreadRepository {
     override suspend fun messages(threadId: String): List<AgentMessage> =
         messages.value.filter { it.threadId == threadId }
 
+    override suspend fun pictureReads(threadId: String, eventId: String) = state.value.events.firstOrNull {
+        it.threadId == threadId && it.id == eventId && it.type == "AGENT_PICTURE_READS"
+    }?.detail
+
     override suspend fun markInterruptedOnBoot() {
         // 内存实现不跨进程，无需处理
     }
@@ -291,7 +307,7 @@ class InMemoryAgentThreadRepository : AgentThreadRepository {
                 it.threadId == threadId &&
                     it.type != AGENT_EVENT_TYPE_RESUME_CHECKPOINT &&
                     it.type != AGENT_EVENT_TYPE_TOKEN_USAGE &&
-                    it.type != AGENT_EVENT_TYPE_FOLLOW_UP_TURN && it.type != "CODEX_AGENT_BINDING"
+                    it.type != AGENT_EVENT_TYPE_FOLLOW_UP_TURN && it.type != "CODEX_AGENT_BINDING" && it.type != "AGENT_PICTURES" && it.type != "AGENT_PICTURE_READS"
             }
         }
 
@@ -427,6 +443,8 @@ private fun AgentObservedRow.model(): AgentThread {
     val turn = parts.firstOrNull()?.toIntOrNull() ?: 0
     val from = parts.getOrNull(1)?.let { name -> AgentThreadStatus.entries.firstOrNull { it.name == name } }
     return entry.toModel().copy(observedTurn = turn, collectedFrom = from.takeIf { entry.status == "CLOSED" },
+        imageIds = pictures?.substringBefore('|')?.takeIf { it.isNotBlank() }?.split(',').orEmpty(),
+        imageScope = pictures?.takeIf { '|' in it }?.substringAfter('|')?.let { if (it.isEmpty()) emptyList() else it.split(',') },
         fileOrigin = parts.getOrNull(2)?.takeIf { it.isNotBlank() })
 }
 

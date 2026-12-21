@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.ui.components.ai
 
 import java.util.Locale
+import me.rerere.ai.core.BillingRequest
+import me.rerere.ai.provider.LongContextRates
 import kotlin.uuid.Uuid
 import me.rerere.rikkahub.data.datastore.Settings
 
@@ -36,6 +38,7 @@ fun modelPriceLookup(settings: Settings): (String?) -> ModelPrice? {
                     outputPerMillion = model.outputPricePerMillion,
                     cachedPerMillion = model.cachedPricePerMillion,
                     perRequest = model.requestPrice,
+                    longContextRates = model.longContextRates,
                 )
             }
     }
@@ -48,6 +51,7 @@ data class ModelPrice(
     val cachedPerMillion: Double? = null,
     /** v304：按次价格 —— 每一次模型请求多少钱。 */
     val perRequest: Double? = null,
+    val longContextRates: LongContextRates? = null,
 ) {
     /** 三档单价全都没填 = 这个模型没法定价（只有缓存价没有意义）。 */
     val isUsable: Boolean get() =
@@ -63,6 +67,7 @@ data class ModelUsageSlice(
     val messageCount: Int = 0,
     /** v304：这一组消息一共发出去多少次模型请求。 */
     val requestCount: Int = 0,
+    val billingRequests: List<BillingRequest> = emptyList(),
 )
 
 /**
@@ -78,6 +83,8 @@ data class ConversationCost(
     val pricedMessages: Int = 0,
     val unpricedMessages: Int = 0,
     val pricedModels: Int = 0,
+    val higherRateRequests: Int = 0,
+    val incompleteRates: Boolean = false,
 ) {
     /** 一条有用量的消息都没定上价 —— 界面不该显示「≈ 0」骗人。 */
     val hasAnyPrice: Boolean get() = pricedMessages > 0
@@ -108,9 +115,14 @@ fun computeConversationCost(
     var cost = 0.0
     var pricedMessages = 0
     var unpricedMessages = 0
-    var pricedModels = 0
+    val pricedModels = mutableSetOf<String?>()
+    var higherRateRequests = 0
+    var incompleteRates = false
 
-    slices.forEach { slice ->
+    // v1061: a single message can have multiple prices, but is counted only once per category.
+    val pricedRows = mutableSetOf<Int>()
+    val unpricedRows = mutableSetOf<Int>()
+    slices.flatMapIndexed { index, original -> original.byReceiptOwner().map { index to it } }.forEach { (index, slice) ->
         // v304：只报了请求次数、没报 token 的消息（按次计费的中转站可能整趟都不报用量）
         // 也要算成「这条消息有消耗」—— 否则整行花费会被「一条都没定价」的判据藏起来，
         // 明明按次算出了钱却看不到（审查位指出的连带问题）。
@@ -118,7 +130,7 @@ fun computeConversationCost(
             .coerceAtLeast(if (slice.requestCount > 0) 1 else 0)
         val price = priceOf(slice.modelId)
         if (price == null || !price.isUsable) {
-            unpricedMessages += countedMessages
+            if (unpricedRows.add(index)) unpricedMessages += countedMessages
             return@forEach
         }
         val prompt = slice.promptTokens.coerceAtLeast(0L)
@@ -130,20 +142,78 @@ fun computeConversationCost(
         val outputPrice = price.outputPerMillion ?: 0.0
         val cachedPrice = price.cachedPerMillion ?: inputPrice
 
-        cost += plainInput / 1_000_000.0 * inputPrice
-        cost += cached / 1_000_000.0 * cachedPrice
-        cost += completion / 1_000_000.0 * outputPrice
+        // v1061: only individual input counts can qualify. Keep any unclassified remainder at base rates.
+        val rates = price.longContextRates
+        if (prompt == 0L && completion == 0L && slice.requestCount > 0 &&
+            (price.perRequest == null) && (inputPrice > 0.0 || outputPrice > 0.0 || cachedPrice > 0.0)) {
+            if (unpricedRows.add(index)) unpricedMessages += countedMessages
+            return@forEach
+        }
+        val threshold = rates?.threshold
+        var tierInput = 0L
+        var tierCached = 0L
+        var tierOutput = 0L
+        if (rates != null && threshold != null && threshold > 0 && countedMessages > 0 &&
+            (inputPrice > 0.0 || cachedPrice > 0.0 || outputPrice > 0.0)
+        ) {
+            val rows = slice.billingRequests
+            var knownInput = 0L
+            var knownCached = 0L
+            var knownOutput = 0L
+            var hits = 0
+            var missing = rows.isEmpty() || rows.size < slice.requestCount
+            for (row in rows) {
+                if (row.input <= 0 || row.output < 0 || row.cached !in 0..row.input) {
+                    missing = true
+                    continue
+                }
+                knownInput += row.input
+                knownCached += row.cached
+                knownOutput += row.output
+                if (row.input > threshold) {
+                    hits++
+                    tierInput += row.input - row.cached
+                    tierCached += row.cached
+                    tierOutput += row.output
+                }
+            }
+            // Inconsistent imported data must not produce negative balances or double-price the same tokens.
+            if (knownInput - knownCached > plainInput || knownCached > cached || knownOutput > completion ||
+                (slice.requestCount > 0 && rows.size > slice.requestCount)
+            ) {
+                missing = true
+                tierInput = 0L
+                tierCached = 0L
+                tierOutput = 0L
+            } else {
+                higherRateRequests += hits
+            }
+            if (missing || knownInput != prompt || knownCached != cached || knownOutput != completion) {
+                incompleteRates = true
+            }
+        }
+        cost += (plainInput - tierInput) / 1_000_000.0 * inputPrice
+        cost += (cached - tierCached) / 1_000_000.0 * cachedPrice
+        cost += (completion - tierOutput) / 1_000_000.0 * outputPrice
+        if (rates != null && tierInput + tierCached > 0) {
+            fun safe(value: Double) = value.takeIf { it.isFinite() && it >= 0.0 } ?: 2.0
+            cost += tierInput / 1_000_000.0 * inputPrice * safe(rates.input)
+            cost += tierCached / 1_000_000.0 * cachedPrice * safe(rates.cached)
+            cost += tierOutput / 1_000_000.0 * outputPrice * safe(rates.output)
+        }
         // v304：按次计费 —— 单价是「每一次请求多少钱」，不除以 1,000,000。
         cost += (price.perRequest ?: 0.0) * slice.requestCount.coerceAtLeast(0)
-        pricedMessages += countedMessages
-        pricedModels++
+        if (pricedRows.add(index)) pricedMessages += countedMessages
+        pricedModels += slice.modelId
     }
 
     return ConversationCost(
         cost = cost,
         pricedMessages = pricedMessages,
         unpricedMessages = unpricedMessages,
-        pricedModels = pricedModels,
+        pricedModels = pricedModels.size,
+        higherRateRequests = higherRateRequests,
+        incompleteRates = incompleteRates,
     )
 }
 
@@ -160,4 +230,30 @@ fun formatCost(value: Double): String {
     }
     val trimmed = text.trimEnd('0').trimEnd('.')
     return trimmed.ifEmpty { "0" }
+}
+
+
+/** v1061: a tool approval can continue the same reply on a different model.
+ * Account the known calls under their own tariffs and leave only the legacy remainder on the message.
+ */
+internal fun ModelUsageSlice.byReceiptOwner(): List<ModelUsageSlice> {
+    if (billingRequests.none { it.modelId != null && it.modelId != modelId }) return listOf(this)
+    val rows = billingRequests
+    val knownInput = rows.sumOf { it.input.toLong() }
+    val knownOutput = rows.sumOf { it.output.toLong() }
+    val knownCached = rows.sumOf { it.cached.toLong() }
+    if (rows.any { it.input < 0 || it.output < 0 || it.cached !in 0..it.input } ||
+        knownInput > promptTokens || knownOutput > completionTokens || knownCached > cachedTokens ||
+        knownInput - knownCached > promptTokens - cachedTokens || rows.size > requestCount
+    ) return listOf(copy(billingRequests = emptyList()))
+    return buildList {
+        rows.groupBy { it.modelId ?: modelId }.forEach { (owner, group) ->
+            add(ModelUsageSlice(owner, group.sumOf { it.input.toLong() }, group.sumOf { it.output.toLong() },
+                group.sumOf { it.cached.toLong() }, 1, group.size, group))
+        }
+        if (knownInput < promptTokens || knownOutput < completionTokens || requestCount > rows.size) {
+            add(ModelUsageSlice(modelId, promptTokens - knownInput, completionTokens - knownOutput,
+                cachedTokens - knownCached, 1, requestCount - rows.size))
+        }
+    }
 }

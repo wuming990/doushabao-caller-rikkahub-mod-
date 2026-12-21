@@ -9,9 +9,10 @@ import kotlinx.coroutines.flow.Flow
 
 // The local cursor is an internal event keyed by thread. Old installations have no cursor.
 // Joining by primary key avoids scanning historical messages/usage on an ordinary row read.
-data class AgentObservedRow(@androidx.room.Embedded val entry: AgentThreadEntity, val cursor: String?)
-private const val OBSERVED_ROW = "SELECT t.*, c.detail AS cursor FROM agent_threads t LEFT JOIN agent_events c " +
-    "ON c.id = 'v1055:cursor:' || t.id AND c.thread_id = t.id AND c.type = 'LOCAL_THREAD_CURSOR' "
+data class AgentObservedRow(@androidx.room.Embedded val entry: AgentThreadEntity, val cursor: String?, val pictures: String? = null)
+private const val OBSERVED_ROW = "SELECT t.*, c.detail AS cursor, p.detail AS pictures FROM agent_threads t LEFT JOIN agent_events c " +
+    "ON c.id = 'v1055:cursor:' || t.id AND c.thread_id = t.id AND c.type = 'LOCAL_THREAD_CURSOR' " +
+    "LEFT JOIN agent_events p ON p.id = 'v1070:images:' || t.id AND p.thread_id = t.id AND p.type = 'AGENT_PICTURES' "
 
 @Dao
 interface AgentThreadDao {
@@ -81,9 +82,12 @@ interface AgentThreadDao {
     @Query(
         "SELECT * FROM agent_events WHERE thread_id = :threadId " +
             "AND type NOT IN ('RESUME_CHECKPOINT', 'TOKEN_USAGE') " +
-            "AND type != 'FOLLOW_UP_TURN' AND type != 'LOCAL_THREAD_CURSOR' AND type != 'CODEX_AGENT_BINDING' ORDER BY created_at ASC"
+            "AND type != 'FOLLOW_UP_TURN' AND type != 'LOCAL_THREAD_CURSOR' AND type != 'CODEX_AGENT_BINDING' AND type != 'AGENT_PICTURES' AND type != 'AGENT_PICTURE_READS' ORDER BY created_at ASC"
     )
     fun eventsFlow(threadId: String): Flow<List<AgentEventEntity>>
+
+    @Query("SELECT detail FROM agent_events WHERE id = :eventId AND thread_id = :threadId AND type = 'AGENT_PICTURE_READS'")
+    suspend fun pictureReads(threadId: String, eventId: String): String?
 
     @Query("SELECT detail FROM agent_events WHERE id = :eventId AND thread_id = :threadId AND type = 'CODEX_AGENT_BINDING'")
     suspend fun codexBinding(threadId: String, eventId: String): String?

@@ -58,6 +58,8 @@ fun GeminiProviderConfigure(
     val oauthManager = koinInject<GeminiOAuthManager>()
     val providerManager = koinInject<ProviderManager>()
     val accounts by repository.accounts.collectAsStateWithLifecycle()
+    val cachePosition by repository.cacheRoute.position.collectAsStateWithLifecycle()
+    val cacheMode = cachePosition.enabled
     val oauthStatus by oauthManager.status.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
@@ -172,7 +174,7 @@ fun GeminiProviderConfigure(
                     stringResource(R.string.gemini_enable),
                     style = MaterialTheme.typography.titleMedium,
                 )
-                Text(
+                if (!cacheMode || !canEnable) Text(
                     text = if (canEnable) {
                         stringResource(R.string.gemini_round_robin_description)
                     } else {
@@ -188,6 +190,8 @@ fun GeminiProviderConfigure(
                 enabled = provider.enabled || canEnable,
             )
         }
+
+        AccountCacheToggle(cacheMode, repository.cacheRoute::setEnabled)
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -222,9 +226,12 @@ fun GeminiProviderConfigure(
         } else {
             AccountDisplayList(
                 pool = DisplayPool.Gemini,
+                cacheRoute = repository.cacheRoute,
+                selectable = { it.enabled && it.tokenStatus != GeminiTokenStatus.INVALID },
                 accounts = accounts,
                 id = { it.id },
                 currentAccounts = { repository.accounts.value },
+                label = { it.name },
             ) { account, uniquelyIdentified ->
                 GeminiAccountCard(
                     uniquelyIdentified = uniquelyIdentified,
@@ -327,6 +334,7 @@ private fun GeminiAccountCard(
                         )
                     }
                 }
+                AccountCacheAction()
                 Switch(
                     modifier = Modifier.accountDragAction(),
                     enabled = uniquelyIdentified,

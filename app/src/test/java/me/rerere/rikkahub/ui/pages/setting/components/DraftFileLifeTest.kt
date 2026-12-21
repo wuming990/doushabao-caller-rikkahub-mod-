@@ -14,6 +14,25 @@ import org.junit.rules.TemporaryFolder
 class DraftFileLifeTest {
     @get:Rule val temp = TemporaryFolder()
     private val id = Uuid.parse("11111111-1111-4111-8111-111111111111")
+    @Test fun homeDraftSurvivesReopenWithOwnerAndIsNotDuplicatedInHistory() = runBlocking {
+        val dir = temp.newFolder("home-drafts")
+        val store = ChatDraftStore(dir)
+        val assistant = Uuid.random()
+        val writer = store.open(id).apply { assistantId = assistant }
+        val value = ChatDraft("draft", listOf(UIMessagePart.Image("file:///test.png")))
+        store.persist(store.stage(writer, value)!!, closing = true)
+        val other = Uuid.random()
+        val second = store.open(other)
+        store.persist(store.stage(second, ChatDraft("next draft"))!!, closing = true)
+        val fresh = ChatDraftStore(dir)
+        val drafts = fresh.unsentDrafts { it == other }
+        assertEquals(id, drafts.single().id)
+        assertEquals(assistant, drafts.single().assistantId)
+        assertEquals(value, fresh.load(fresh.open(id)) { null })
+        fresh.markDeleting(id)
+        assertTrue(fresh.unsentDrafts { it == other }.isEmpty())
+    }
+
     @Test fun discardingRecordNeverDeletesAttachmentsAndLateFlushCannotReviveIt() = runBlocking {
         val photo = temp.newFile("shared.png").apply { writeText("example") }; val dir = temp.newFolder("drafts")
         val store = ChatDraftStore(dir); val w=store.open(id)

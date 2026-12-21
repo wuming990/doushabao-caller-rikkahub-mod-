@@ -61,7 +61,7 @@ internal const val AGENT_AUTO_RETRY_MAX = 2
  *
  * 纯粹是防呆：一个彻底坏掉的上游配上自动重试，可能把线程拖进无限循环。
  */
-internal const val AGENT_RESUME_TOTAL_MAX = 8
+// v1073: 以上是历史设计；累计次数只用于显示，不限制人工接回。
 
 /**
  * v321：真正生效的续跑总上限 —— **全局只允许这一处算法**，别的文件一律调它。
@@ -77,10 +77,13 @@ internal const val AGENT_RESUME_TOTAL_MAX = 8
  * 总上限就是 max(8, N × 2) —— 乘 2 是因为一次中断可能要「同模型重试 + 换模型再试」各占一跳。
  * 设成 0（完全不自动续跑）时总上限仍按 8 算：手动点「继续输出」不该被自己的设置管死。
  */
-internal fun effectiveResumeTotalMax(autoResumeMax: Int): Int =
+// v1073: replaces the historical total limit above. One count per candidate, never multiplied.
+internal fun automaticResumeBudget(autoResumeMax: Int): Int =
     // v1024：用户自填次数没有10次封顶；宽中间值保证不会溢出变成更小预算。
-    maxOf(AGENT_RESUME_TOTAL_MAX.toLong(), autoResumeMax.coerceAtLeast(0).toLong() * 2L)
-        .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    autoResumeMax.coerceAtLeast(0)
+
+internal fun nextResumeCount(previous: Int): Int =
+    (previous.toLong() + 1L).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
 
 /**
  * v241：中途换模型时，最多等这么久让当前那次生成停下来。
@@ -494,8 +497,15 @@ class AgentThreadManager(
      * 必须读这里，不许再各自引用裸常量 AGENT_RESUME_TOTAL_MAX ——
      * 「自动那条路按 max(8, 次数×2)、手动那条路按 8」就是 v321 要修的两把尺子。
      */
-    suspend fun resumeTotalMax(): Int =
-        effectiveResumeTotalMax(runCatching { autoResumeMax() }.getOrDefault(0))
+    // v1073: supersedes v321. This is an automatic per-candidate setting only.
+    suspend fun autoResumePerModel(): Int = try {
+        automaticResumeBudget(autoResumeMax())
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        // Unknown setting: do not authorize extra automatic work. Manual remains available.
+        0
+    }
 
     /**
      * v222：状态写入串行锁。
@@ -536,6 +546,8 @@ class AgentThreadManager(
                 workspaceId = request.workspaceId,
                 fileOrigin = request.workspaceId?.let { (backend as? me.rerere.rikkahub.agent.model.FollowUpWorkspaceBinding)?.fileTarget(it) ?: "unknown" },
                 contextSummary = request.contextSummary,
+                imageIds = request.imageIds,
+                imageScope = request.imageScope,
                 // v236：写白名单必须跟着线程走。漏了这一行，编程位会永远拿不到写工具
                 // （白名单为空 → createAgentWritableTools 返回空列表 → 退回纯只读）。
                 writablePaths = request.writablePaths,
@@ -667,7 +679,8 @@ class AgentThreadManager(
     }
 
     /** Explicit new work only. Read/open/close do not schedule it; a stale double-submit cannot run twice. */
-    suspend fun followUp(conversationId: String, threadId: String, instruction: String, expectedTurn: Int): AgentThread? {
+    suspend fun followUp(conversationId: String, threadId: String, instruction: String, expectedTurn: Int,
+                         imageIds: List<String>? = null, imageScope: List<String>? = null): AgentThread? {
         val ask = instruction.trim()
         if (ask.isEmpty() || expectedTurn < 0 || expectedTurn == Int.MAX_VALUE) return null
         val stop = stopEpoch(threadId)
@@ -696,6 +709,8 @@ class AgentThreadManager(
                 mcpWorkspaceMatched = allowedWorkspace != null || ((expectedTurn == 0 || first != null) &&
                     grantId == null && binding?.workspaceMatches(old, null, null) == true))
             val next = old.copy(fileOrigin = expectedTarget, workspaceId = allowedWorkspace, writablePaths = if (allowedWorkspace == null) emptyList() else grantPaths,
+                imageIds = imageIds ?: old.imageIds,
+                imageScope = imageScope ?: old.imageScope,
                 observedTurn = turn.number, collectedFrom = null, task = ask, status = AgentThreadStatus.QUEUED, reportJson = null, resumeCount = 0,
                 truncated = false, error = null, finishReason = null, startedAt = null, finishedAt = null, activeModelId = null)
             val started = statusMutex.withLock status@{
@@ -783,8 +798,7 @@ class AgentThreadManager(
             // 否则设了也白设（会在第 8 次被这里挡下来）。
             // v321：改成调用唯一的算法（见 effectiveResumeTotalMax）。语义与 v241 完全一致，
             // 只是不再有两份写法 —— 闸口与回执显示从此读的是同一个数。
-            val totalMax = resumeTotalMax()
-            if (thread.resumeCount >= totalMax) return null
+            // v1073: no cumulative ceiling. Automatic scheduling alone checks the user's budget.
             if (jobs.containsKey(threadId)) return null
             if (!agentHasCapacity(repository.activeCount(), maxConcurrent)) {
                 throw AgentLimitReachedException(maxConcurrent)
@@ -799,7 +813,7 @@ class AgentThreadManager(
                 finishedAt = null,
                 finishReason = null,
                 truncated = false,
-                resumeCount = thread.resumeCount + 1,
+                resumeCount = nextResumeCount(thread.resumeCount),
             )
             // Room writes may suspend. Stop/close cannot act on the staged row before we
             // either publish its job or restore the old row, without ever holding launchOrder across I/O.
@@ -851,7 +865,7 @@ class AgentThreadManager(
         // v242：新一代运行 —— 旧那一代醒过来时不许再写状态（详见 runEpoch 注释）
         val epoch = nextRunEpoch(threadId)
         val job = scope.launch(start = CoroutineStart.LAZY) {
-            runThread(threadId, resume = !freshTurn, epoch = epoch, resumeInstruction = instruction)
+            runThread(threadId, resume = !freshTurn, epoch = epoch, resumeInstruction = instruction, manualRestart = !automatic)
         }
         jobs[threadId] = job
         // Stop can observe either no committed launch, or the already started job to cancel.
@@ -1124,8 +1138,9 @@ class AgentThreadManager(
      *
      * CLOSED 例外：它表示「关闭这条记录」，是用户/主模型的显式动作，不是运行结果。
      */
-    private suspend fun finalize(threadId: String, transform: (AgentThread) -> AgentThread) {
+    private suspend fun finalize(threadId: String, transform: (AgentThread) -> AgentThread): Boolean =
         withContext(NonCancellable) {
+            var committed = false
             runCatching {
                 var rejected: Pair<AgentThreadStatus, AgentThreadStatus>? = null
                 statusMutex.withLock {
@@ -1136,6 +1151,7 @@ class AgentThreadManager(
                         return@withLock
                     }
                     repository.updateThread(next)
+                    committed = true
                 }
                 rejected?.let { (from, to) ->
                     emitEvent(
@@ -1146,8 +1162,8 @@ class AgentThreadManager(
                     )
                 }
             }
+            committed
         }
-    }
 
     /** v222：写入「正在停止」过渡态（条件写，绝不覆盖终态） */
     private suspend fun markStopping(threadId: String, expectedRun: Long?) {
@@ -1384,7 +1400,7 @@ class AgentThreadManager(
         val job = scope.launch(TimerOrigin(threadId,originTurn,scheduledRun), start = CoroutineStart.LAZY) {
           try {
             // v241：次数上限改由用户在设置里定。0 = 完全不自动续跑。
-            val max = runCatching { autoResumeMax() }.getOrDefault(AGENT_AUTO_RETRY_MAX)
+            val max = autoResumePerModel()
             val used = autoRetryCount[threadId] ?: 0
             if (max <= 0) {
                 emitEvent(
@@ -1431,6 +1447,12 @@ class AgentThreadManager(
                 emitEvent(threadId, "AUTO_RETRY_SKIPPED", "线程状态已改变（被停止/关闭/已在重跑），放弃自动续跑")
                 return@launch
             }
+            // v1073: a user may disable or lower the budget while the countdown is visible.
+            // Recheck after restoring the underlying status, before telling the backend to switch.
+            if (attempt > autoResumePerModel()) {
+                emitEvent(threadId, "AUTO_RETRY_SKIPPED", "自动续跑设置已更改，本次未启动")
+                return@launch
+            }
             // v304：若本轮已经换过模型，让这一趟从那个候选开始（后端读完即清）
             applyResumeModelRound(threadId)
             val revived = runCatching {
@@ -1442,13 +1464,14 @@ class AgentThreadManager(
                         "AUTO_RETRY_FAILED",
                         (it.message ?: it.toString()).take(200),
                     )
+                    return@launch
                 }
                 .getOrNull()
             if (revived == null) {
                 emitEvent(
                     threadId,
                     "AUTO_RETRY_SKIPPED",
-                    "自动续跑未启动（可能已被停止/关闭、正在重跑，或已达续跑上限）",
+                    "任务状态已改变或正在收尾，本次未自动续跑",
                 )
             }
           } finally {
@@ -1472,6 +1495,7 @@ class AgentThreadManager(
      * 两者共用同一份 [AGENT_AUTO_RETRY_MAX] 预算，所以最多自动接两次就停下等人，
      * 不会无限续写把钱烧完。硬上限还有 [AGENT_RESUME_TOTAL_MAX] 兜着。
      */
+    // v1073: as with failures, only the per-model automatic limit and candidate exhaustion apply.
     private fun scheduleTruncationResume(threadId: String, originTurn: Int) {
         // 用户已经喊过停就不要自己又跑起来（和自动重试同一道闸）
         if (threadId in stopLatched || threadId in stopRequested) {
@@ -1486,7 +1510,7 @@ class AgentThreadManager(
         val job = scope.launch(TimerOrigin(threadId,originTurn,scheduledRun), start = CoroutineStart.LAZY) {
           try {
             // v241：与自动重试共用「自动续跑次数」这一个设置项，0 = 完全不自动接
-            val max = runCatching { autoResumeMax() }.getOrDefault(AGENT_AUTO_RETRY_MAX)
+            val max = autoResumePerModel()
             val used = autoRetryCount[threadId] ?: 0
             if (max <= 0) {
                 emitEvent(
@@ -1535,6 +1559,12 @@ class AgentThreadManager(
                 )
                 return@launch
             }
+            // v1073: a user may disable or lower the budget while the countdown is visible.
+            // Recheck after restoring the underlying status, before telling the backend to switch.
+            if (attempt > autoResumePerModel()) {
+                emitEvent(threadId, "AUTO_CONTINUE_SKIPPED", "自动续跑设置已更改，本次未启动")
+                return@launch
+            }
             // v304：若本轮已经换过模型，让这一趟从那个候选开始（后端读完即清）
             applyResumeModelRound(threadId)
             val revived = runCatching {
@@ -1546,13 +1576,14 @@ class AgentThreadManager(
                         "AUTO_CONTINUE_FAILED",
                         (it.message ?: it.toString()).take(200),
                     )
+                    return@launch
                 }
                 .getOrNull()
             if (revived == null) {
                 emitEvent(
                     threadId,
                     "AUTO_CONTINUE_SKIPPED",
-                    "自动接着写未启动（可能已被停止/关闭，或已达续跑上限）",
+                    "任务状态已改变或正在收尾，本次未自动接着写",
                 )
             }
           } finally {
@@ -1616,6 +1647,8 @@ class AgentThreadManager(
                         modelId = stage.modelId,
                         workspaceId = workspaceId,
                         contextSummary = mergeStageContext(stage.contextSummary, carry),
+                        imageIds = stage.imageIds,
+                        imageScope = stage.imageScope,
                         writablePaths = stage.writablePaths,
                     )
                 )
@@ -1696,6 +1729,8 @@ class AgentThreadManager(
                                 modelId = stage.modelId,
                                 workspaceId = workspaceId,
                                 contextSummary = mergeStageContext(stage.contextSummary, carry),
+                                imageIds = stage.imageIds,
+                                imageScope = stage.imageScope,
                                 writablePaths = emptyList(),
                             )
                         )
@@ -1830,9 +1865,11 @@ class AgentThreadManager(
         }
     }.let { if (it.length > AGENT_PIPELINE_CARRY_MAX_CHARS) it.take(AGENT_PIPELINE_CARRY_MAX_CHARS) else it }
 
-    private suspend fun runThread(threadId: String, resume: Boolean = false, epoch: Long, resumeInstruction: String? = null) {
+    private suspend fun runThread(threadId: String, resume: Boolean = false, epoch: Long, resumeInstruction: String? = null, manualRestart: Boolean = false) {
         var runningTurnForTimer = 0
         try {
+            // v1073: only a committed user-initiated run starts a fresh automatic budget.
+            if (manualRestart && !isStaleRun(threadId, epoch)) autoRetryCount.remove(threadId)
             // v236：整个函数体都包进 try。
             //
             // v235 把下面这几行放在 try **之外**，这是「点了停止一直显示正在停止」的根因：
@@ -2030,7 +2067,7 @@ class AgentThreadManager(
 
                 // v251：完整（COMPLETE / REPLACE_COMPLETE）→ 成功收尾
                 else -> {
-                    finalize(threadId) { current ->
+                    val committed = finalize(threadId) { current ->
                         current.copy(
                             status = AgentThreadStatus.SUCCEEDED,
                             reportJson = AgentReport.encode(outcome.report),
@@ -2039,6 +2076,10 @@ class AgentThreadManager(
                             activeModelId = outcome.modelId ?: current.activeModelId,
                             finishedAt = Instant.now(),
                         )
+                    }
+                    // v1071: only a committed, complete and current turn retires its ACP operation keys.
+                    if (committed && !isStaleRun(threadId, epoch)) {
+                        me.rerere.rikkahub.data.acp.AcpChildTurns.done(threadId, runningTurnForTimer)
                     }
                     // v235：成功收尾就把自动重试预算清零，下一段运行重新获得完整额度
                     autoRetryCount.remove(threadId)

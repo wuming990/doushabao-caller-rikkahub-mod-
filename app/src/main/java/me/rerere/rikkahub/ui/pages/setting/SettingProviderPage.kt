@@ -85,6 +85,7 @@ import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.RECOMMENDED_PROVIDERS
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
+import me.rerere.rikkahub.utils.providerIconName
 import me.rerere.rikkahub.ui.components.ui.ItemAction
 import me.rerere.rikkahub.ui.components.ui.ItemActionMenu
 import me.rerere.rikkahub.ui.components.ui.Tag
@@ -198,7 +199,7 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
                         IconButton(onClick = { searchQuery = "" }) {
-                            Icon(HugeIcons.Cancel01, contentDescription = "Clear")
+                            Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.clear))
                         }
                     }
                 },
@@ -351,7 +352,7 @@ private fun RecommendProviderItem(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     AutoAIIcon(
-                        name = provider.name,
+                        name = provider.providerIconName(),
                         modifier = Modifier.size(24.dp)
                     )
                     Text(
@@ -591,7 +592,7 @@ private fun AddButton(onAdd: (ProviderSetting) -> Unit) {
     IconButton(
         onClick = { showSheet = true }
     ) {
-        Icon(HugeIcons.Add01, "Add")
+        Icon(HugeIcons.Add01, stringResource(R.string.add))
     }
 
     if (showSheet) {
@@ -675,7 +676,7 @@ private fun ProviderItem(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             AutoAIIcon(
-                name = provider.name,
+                name = provider.providerIconName(),
                 modifier = Modifier.size(40.dp)
             )
             Column(

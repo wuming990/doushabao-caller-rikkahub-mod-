@@ -54,7 +54,19 @@ class ChatInputState {
     fun isEditing() = editingMessage != null
 
     /** 退出编辑，保留输入的文字和新加的附件；原消息的附件仍归原消息 */
+    // v1067: pending selections belong to the composer that launched the picker.
+    private fun releaseVideoPicks() {
+        if (hasPendingCodexVideo()) pendingAttachments = pendingAttachments.filterValues {
+            it.copyRequest !is me.rerere.rikkahub.data.codex.CodexVideoPick
+        }
+    }
+
+    internal fun hasPendingCodexVideo() = pendingAttachments.values.any {
+        it.copyRequest is me.rerere.rikkahub.data.codex.CodexVideoPick
+    }
+
     fun exitEditing() {
+        if (isEditing()) releaseVideoPicks()
         val original = editingParts.orEmpty()
         messageContent = messageContent.filter { it !in original }
         editingMessage = null
@@ -72,6 +84,7 @@ class ChatInputState {
     )
 
     fun restoreDraft(draft: ChatDraft) {
+        releaseVideoPicks()
         textContent.setTextAndPlaceCursorAtEnd(draft.text)
         messageContent = draft.parts
         editingMessage = draft.editingMessageId
@@ -96,6 +109,7 @@ class ChatInputState {
     }
 
     fun setContents(contents: List<UIMessagePart>) {
+        releaseVideoPicks()
         val lastTextIndex = contents.indexOfLast { it is UIMessagePart.Text }
         val text = if (lastTextIndex >= 0) {
             (contents[lastTextIndex] as UIMessagePart.Text).text

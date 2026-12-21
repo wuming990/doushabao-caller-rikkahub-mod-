@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.agent.tools
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -80,19 +82,20 @@ fun createAgentControlTools(
      * 由 ChatService 按当前 Settings 组装；agent 包不反向依赖设置层。
      */
     agentModelCatalog: List<AgentModelChoice> = emptyList(),
+    pictures: AgentPictures? = null,
 ): List<Tool> = listOf(
-    createSpawnTool(conversationId, manager, workspaceId, fullContextProvider, agentModelCatalog),
+    createSpawnTool(conversationId, manager, workspaceId, fullContextProvider, agentModelCatalog, pictures),
     createListAgentModelsTool(agentModelCatalog),
     createWaitTool(conversationId, manager),
     // v1055：在原线程基于已保存的回答提新问题，按回执轮次取新答复。
-    createFollowUpTool(conversationId, manager),
+    createFollowUpTool(conversationId, manager, pictures),
     createListTool(conversationId, manager),
     createSendMessageTool(conversationId, manager),
     createStopTool(conversationId, manager),
     createCloseTool(conversationId, manager),
     createResumeTool(conversationId, manager, agentModelCatalog),
-    createPipelineTool(conversationId, manager, workspaceId, fullContextProvider, agentModelCatalog),
-)
+    createPipelineTool(conversationId, manager, workspaceId, fullContextProvider, agentModelCatalog, pictures),
+) + listOfNotNull(pictures?.indexTool())
 
 /** v239：没给 `full_context_max_chars` 时用的默认字符上限 */
 const val AGENT_FULL_CONTEXT_DEFAULT_MAX_CHARS = 120_000
@@ -140,7 +143,7 @@ private fun kotlinx.serialization.json.JsonObjectBuilder.putFullContextParams() 
             "Set true to attach the FULL main conversation transcript (verbatim, including " +
                 "your own tool calls and the digests of subagents already spawned in this " +
                 "conversation) as the subagent's context. Default false, which keeps the old " +
-                "behaviour of passing only context_summary. Costs input tokens on every spawn, " +
+                "behaviour of passing only context_summary. Picture IDs can be read on demand; image_ids sends actual images. Costs input tokens on every spawn, " +
                 "so use it when the subagent genuinely needs the background.",
         )
     })
@@ -252,11 +255,12 @@ private fun createSpawnTool(
     workspaceId: String?,
     fullContextProvider: (suspend (Int) -> String?)?,
     agentModelCatalog: List<AgentModelChoice>,
+    pictures: AgentPictures?,
 ) = Tool(
     name = "spawn_agent",
     description = "Create a new subagent thread for an independent task and return its thread_id immediately. " +
         "The subagent runs in its own thread with read-only workspace tools (list/find/search/read); " +
-        "it cannot see the full main conversation or other agents. Use wait_agents to collect the report. " +
+        "it can view current conversation pictures on demand without full text. Use image_ids to attach selected pictures or all now. Use wait_agents to collect the report. " +
         "Do not exceed the configured concurrency limit (currently ${agentConcurrencyLabel(manager.maxConcurrent)}); " +
         "spawn_agent returns an error with max_concurrent when the limit is reached." +
         agentModelCatalogHint(agentModelCatalog) +
@@ -314,6 +318,7 @@ private fun createSpawnTool(
                     })
                 })
                 putFullContextParams()
+                agentImageSelection()
             },
             required = listOf("task"),
         )
@@ -354,6 +359,12 @@ private fun createSpawnTool(
                     )
                 )
             }
+        val source = try { pictures?.snapshotForDispatch() }
+        catch (e:kotlinx.coroutines.CancellationException) { throw e }
+        catch (_:Exception) { return@Tool pictureError("本次图片目录读取失败或已变化，未派发。请重新列图后再试。") }
+        val imageIds = source.requestedImageIds(params).getOrElse {
+            return@Tool pictureError(it.message ?: "未能选取对话图片，未派发。")
+        }
         val request = AgentSpawnRequest(
             conversationId = conversationId,
             task = task,
@@ -364,6 +375,8 @@ private fun createSpawnTool(
             // 子代理将完全读不到任何文件（v219 的真实缺陷）。
             workspaceId = workspaceId,
             contextSummary = contextSummary,
+            imageIds = imageIds.orEmpty(),
+            imageScope = source?.scope,
             writablePaths = params.stringList("writable_paths"),
         )
         try {
@@ -437,7 +450,8 @@ private fun createWaitTool(conversationId: String, manager: AgentThreadManager) 
         // v321：真实生效的续跑上限。必须在 buildJsonObject **之前**取好 ——
         // 那是个非挂起 lambda，挂起函数进不去；而且只有这里取对了，主模型看到的
         // 才是真数（回传裸常量的话永远是 8，会误判「快烧穿了」而提前接手）。
-        val resumeLimit = manager.resumeTotalMax()
+        // v1073: no total limit. Report the real per-candidate setting separately.
+        val perModel = manager.autoResumePerModel()
         listOf(
             UIMessagePart.Text(
                 buildJsonObject {
@@ -488,7 +502,9 @@ private fun createWaitTool(conversationId: String, manager: AgentThreadManager) 
                             // FATAL 表示再试也没用（Key 无效 / 模型不存在 / 参数非法）。
                             put("resume_count", t.resumeCount)
                             // v321：回传**生效值**而不是常量（见 AgentThreadManager.effectiveResumeTotalMax）
-                            put("resume_limit", resumeLimit)
+                            // v1073: null means unlimited manual continuation, not zero attempts.
+                            put("resume_limit", JsonNull)
+                            put("auto_resume_per_model", perModel)
                             put("error_kind", AgentErrorKind.classify(t.error).name)
                             // v245：「多久没有新内容」是区分「还在稳定产出」和「已经卡住」的
                             // 唯一硬指标。此前主模型只能看到 status=RUNNING，于是要么白等到
@@ -649,7 +665,7 @@ private fun createResumeTool(
         // v321：手动「继续输出」与自动续跑必须同一把尺子。此前手动这条路拿裸常量 8 判，
         // 自动那条走 max(8, 次数×2) —— 用户设 10 次时自动还能续、按钮却回他
         // 「resume limit reached (8/8)」，明明有额度却不给点。
-        val resumeLimit = manager.resumeTotalMax()
+        // v1073: manual tool requests follow the same eligibility rules as the screen, no cap.
         val failure = when {
             target == null -> if (currentNumber == null) "thread not found in this conversation" else "stale or missing expected_turn: refresh list_agents"
             // v243：换模型时先确认这个模型真的存在，并把原因说清楚。
@@ -663,9 +679,6 @@ private fun createResumeTool(
             // 换模型会先把当前那次生成停下来，所以不要求线程已经是终态
             !switching && !target.canResume ->
                 "thread is not resumable (status=${target.status.name}, truncated=${target.truncated})"
-
-            target.resumeCount >= resumeLimit ->
-                "resume limit reached (${target.resumeCount}/$resumeLimit)"
 
             else -> null
         }
@@ -686,6 +699,7 @@ private fun createResumeTool(
                 manager.resume(threadId, extra, expectedTurn = capturedTurn)
             }
         }
+        revived.exceptionOrNull()?.let { if (it is CancellationException) throw it }
         listOf(
             UIMessagePart.Text(
                 buildJsonObject {
@@ -771,10 +785,11 @@ private fun pinnedWaitArguments(threadId: String, turn: Int) = buildJsonObject {
     put("expected_turn", turn)
 }
 
-private fun createFollowUpTool(conversationId: String, manager: AgentThreadManager) = Tool(
+private fun createFollowUpTool(conversationId: String, manager: AgentThreadManager, pictures: AgentPictures?) = Tool(
     name = "follow_up_agent",
     description = "Ask the same agent a new question using its saved answer in this conversation. A legacy CLOSED answer with saved_completion=unknown is background, not a verified completion or verdict. Use can_follow_up and turn_number from wait_agents or list_agents. After success pass wait_arguments to wait_agents to collect this reply. Only this explicit call starts new work; earlier reports are kept. Not for a truncated report; use resume_agent for that.",
     parameters = { InputSchema.Obj(properties = buildJsonObject {
+        agentImageSelection()
         put("thread_id", buildJsonObject { put("type", "string") });put("instruction",buildJsonObject { put("type","string") })
         put("expected_turn", buildJsonObject { put("type", "integer");put("description", "Current turn_number from wait_agents or list_agents; prevents duplicate submission.") })
     }, required = listOf("thread_id","instruction","expected_turn")) },
@@ -783,7 +798,13 @@ private fun createFollowUpTool(conversationId: String, manager: AgentThreadManag
         val id = (args["thread_id"] as? JsonPrimitive)?.contentOrNull.orEmpty()
         val ask = (args["instruction"] as? JsonPrimitive)?.contentOrNull.orEmpty()
         val turn = (args["expected_turn"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
-        val result = if (id.isBlank() || ask.isBlank() || turn == null || turn < 0) null else manager.followUp(conversationId, id, ask, turn)
+        val source = try { pictures?.snapshotForDispatch() }
+        catch (e:kotlinx.coroutines.CancellationException) { throw e }
+        catch (_:Exception) { return@Tool pictureError("本次图片目录读取失败或已变化，未派发。请重新列图后再试。") }
+        val imageIds = source.requestedImageIds(args).getOrElse {
+            return@Tool pictureError(it.message ?: "未能选取对话图片，未派发。")
+        }
+        val result = if (id.isBlank() || ask.isBlank() || turn == null || turn < 0) null else manager.followUp(conversationId, id, ask, turn, imageIds, source?.scope)
         listOf(UIMessagePart.Text(buildJsonObject {
             if (result == null) { put("ok",false);put("error","No new task started. Check the original turn and whether another call already asked this question. Do not replay it against a newer turn.") }
             else {
@@ -928,6 +949,7 @@ private fun createPipelineTool(
     workspaceId: String?,
     fullContextProvider: (suspend (Int) -> String?)?,
     agentModelCatalog: List<AgentModelChoice>,
+    pictures: AgentPictures?,
 ) = Tool(
     name = "run_agent_pipeline",
     description = "Run a sequential subagent pipeline in one call and return only the summary. " +
@@ -952,7 +974,7 @@ private fun createPipelineTool(
                     put(
                         "description",
                         "Ordered stages. Each item: {task (required), role, model_ref, model_id, " +
-                            "writable_paths (array), gate (boolean)}. " +
+                            "writable_paths (array), image_ids (optional override of the shared selection), gate (boolean)}. " +
                             "Prefer model_ref (default, fallback_1, fallback_2, fallback_3) over model_id. " +
                             "Set gate=true on a reviewer stage so its verdict decides whether to continue.",
                     )
@@ -974,6 +996,7 @@ private fun createPipelineTool(
                     )
                 })
                 putFullContextParams()
+                agentImageSelection()
             },
             required = listOf("stages"),
         )
@@ -993,6 +1016,12 @@ private fun createPipelineTool(
                     )
                 )
             }
+        val source = try { pictures?.snapshotForDispatch() }
+        catch (e:kotlinx.coroutines.CancellationException) { throw e }
+        catch (_:Exception) { return@Tool pictureError("本次图片目录读取失败或已变化，未派发。请重新列图后再试。") }
+        val imageIds = source.requestedImageIds(params).getOrElse {
+            return@Tool pictureError(it.message ?: "未能选取对话图片，未派发。")
+        }
         val stageErrors = mutableListOf<String>()
         val stages = rawStages.mapIndexedNotNull { index, element ->
             val obj = element.jsonObject
@@ -1008,6 +1037,10 @@ private fun createPipelineTool(
                 stageErrors += "stage ${index + 1}: ${resolvedModel.exceptionOrNull()?.message}"
                 return@mapIndexedNotNull null
             }
+            val stageImages = source.requestedImageIds(obj).getOrElse {
+                stageErrors += "stage ${index + 1}: invalid image selection, no work started"
+                return@mapIndexedNotNull null
+            }
             AgentPipelineStage(
                 task = task,
                 role = obj["role"]?.jsonPrimitive?.contentOrNull
@@ -1017,6 +1050,8 @@ private fun createPipelineTool(
                 writablePaths = obj.stringList("writable_paths"),
                 gate = obj["gate"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
                 contextSummary = sharedContext,
+                imageIds = stageImages ?: imageIds.orEmpty(),
+                imageScope = source?.scope,
             )
         }
         if (stageErrors.isNotEmpty()) {

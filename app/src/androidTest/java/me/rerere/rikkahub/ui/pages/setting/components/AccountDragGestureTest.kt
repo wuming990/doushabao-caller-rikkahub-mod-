@@ -41,6 +41,7 @@ import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.Dp
@@ -65,6 +66,7 @@ class AccountDragGestureTest {
     private val prefs = DisplayOrderPreferences()
     private val bodies = mutableMapOf<String, LayoutCoordinates>()
     private var buttonClicks = 0
+    private var growB by mutableStateOf(false)
     private val dragStarted = AtomicBoolean()
     private val haptics = object : HapticFeedback {
         override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
@@ -73,10 +75,48 @@ class AccountDragGestureTest {
     }
 
     @Test
-    fun bodyDragMovesSourceAndMakesRoomBeforeSavingOnRelease() {
+    fun bodyDragMovesOnlyTheSmallPreviewBeforeSavingOnRelease() {
         showAccounts()
         dragAOverB()
 
+        assertBodyOrder("B", "A", "C")
+        assertSavedOrder("B", "A", "C")
+    }
+
+    @Test
+    fun releasingAboveTheMiddleOfBLeavesAFirstAndDoesNotWrite() {
+        showAccounts()
+        duringHeldMove(pointInViewport(bodyTag("A")), pointInViewport(bodyTag("B"))) {
+            compose.onNodeWithText("1 / 3").assertIsDisplayed()
+            assertUnchangedOrder()
+        }
+        compose.onNodeWithText("Name A").assertDoesNotExist()
+        assertUnchangedOrder()
+    }
+
+    @Test
+    fun draggingBackFromSecondToFirstCancelsTheReorder() {
+        showAccounts()
+        val start = pointInViewport(bodyTag("A"))
+        duringHeldMove(start, belowMiddleOfB()) {
+            compose.onNodeWithText("2 / 3").assertIsDisplayed()
+            tagged(ViewportTag).performTouchInput { updatePointerTo(0, start); move() }
+            settlePreview()
+            compose.onNodeWithText("1 / 3").assertIsDisplayed()
+            assertUnchangedOrder()
+        }
+        assertUnchangedOrder()
+    }
+
+    @Test
+    fun lightSideOvershootDoesNotLoseAValidTarget() {
+        showAccounts()
+        val start = pointInViewport(bodyTag("A"))
+        val end = belowMiddleOfB().copy(x = with(compose.density) { -5.dp.toPx() })
+        duringHeldMove(start, end) {
+            compose.onNodeWithText("2 / 3").assertIsDisplayed()
+            assertNull(savedOrder())
+        }
         assertBodyOrder("B", "A", "C")
         assertSavedOrder("B", "A", "C")
     }
@@ -93,6 +133,7 @@ class AccountDragGestureTest {
             // The pointer remains stationary at the edge; no swipe scrolls the page.
             compose.mainClock.advanceTimeBy(1_000L)
             assertTrue("The held drag should scroll over a viewport", compose.runOnIdle { scroll.value } > height)
+            compose.onNodeWithText("3 / 3").assertIsDisplayed()
             assertNull(savedOrder())
         }
 
@@ -168,10 +209,48 @@ class AccountDragGestureTest {
     fun newQuotaWithSameAccountIdsCancelsHeldDragWithoutSaving() {
         showAccounts()
         val from = pointInViewport(bodyTag("A"))
-        val to = pointInViewport(bodyTag("B"))
+        val to = belowMiddleOfB()
         duringHeldMove(from, to) {
+            compose.onNodeWithText("2 / 3").assertIsDisplayed()
             compose.runOnIdle { latestCards = fakeStrings.map { TestAccount(it, if (it == "B") 2 else 0) } }
             settlePreview()
+            assertUnchangedOrder()
+        }
+        assertUnchangedOrder()
+    }
+
+    @Test
+    fun anotherDownDuringLandingCannotReorderTheCardBehindTheAnimation() {
+        showAccounts()
+        val first = pointInViewport(bodyTag("A"))
+        duringHeldMove(first, belowMiddleOfB(), settleAfter = false) {
+            compose.onNodeWithText("2 / 3").assertIsDisplayed()
+        }
+        compose.mainClock.advanceTimeBy(32L)
+        dragStarted.set(false)
+        // A still appears near the top but B owns the new top slot. Don't pick B underneath A.
+        tagged(ViewportTag).performTouchInput { down(0, first) }
+        val hold = 1_200L
+        compose.mainClock.advanceTimeBy(hold)
+        tagged(ViewportTag).performTouchInput {
+            move(delayMillis = hold)
+            updatePointerTo(0, first + Offset(0f, with(compose.density) { 255.dp.toPx() }))
+            move()
+            up(0)
+        }
+        settlePreview()
+        assertFalse(dragStarted.get())
+        assertSavedOrder("B", "A", "C")
+    }
+
+    @Test
+    fun resizingARowCancelsAnExistingPreviewAndDoesNotWrite() {
+        showAccounts()
+        duringHeldMove(pointInViewport(bodyTag("A")), belowMiddleOfB()) {
+            compose.onNodeWithText("2 / 3").assertIsDisplayed()
+            compose.runOnIdle { growB = true }
+            settlePreview()
+            compose.onNodeWithText("Name A").assertDoesNotExist()
             assertUnchangedOrder()
         }
         assertUnchangedOrder()
@@ -180,7 +259,9 @@ class AccountDragGestureTest {
     private data class TestAccount(val id: String, val quota: Int = 0)
     private var latestCards = fakeStrings.map { TestAccount(it) }
 
-    private fun showAccounts(viewportHeight: Dp = 360.dp) {
+    private fun belowMiddleOfB() = pointInViewport(bodyTag("B")) + Offset(0f, with(compose.density) { 90.dp.toPx() })
+
+    private fun showAccounts(viewportHeight: Dp = 420.dp) {
         compose.setContent {
             val base = LocalContext.current
             // The list resolves applicationContext before it opens its preference file.
@@ -208,6 +289,7 @@ class AccountDragGestureTest {
                                     accounts = fakeStrings.map { TestAccount(it) },
                                     id = { it.id },
                                     currentAccounts = { latestCards },
+                                    label = { "Name ${it.id}" },
                                 ) { account, _ -> TestAccountCard(account.id) }
                             }
                         }
@@ -224,7 +306,7 @@ class AccountDragGestureTest {
         var checked by remember { mutableStateOf(false) }
         val height = when (id) {
             "A" -> 112.dp
-            "B" -> 168.dp
+            "B" -> if (growB) 202.dp else 168.dp
             else -> 232.dp
         }
         Surface(Modifier.fillMaxWidth().height(height)) {
@@ -251,15 +333,21 @@ class AccountDragGestureTest {
     private fun dragAOverB(cancelOnExit: Boolean = false): Map<String, Float> {
         val before = bodyTops()
         val from = pointInViewport(bodyTag("A"))
-        val to = pointInViewport(bodyTag("B"))
+        val to = belowMiddleOfB()
         duringHeldMove(from, to, cancelOnExit = cancelOnExit) {
             val during = bodyTops()
-            assertEquals("A should follow the pointer", before.getValue("A") + to.y - from.y, during.getValue("A"), 2f)
-            assertEquals("B should yield into A's slot", before.getValue("A"), during.getValue("B"), 2f)
+            val preview = compose.onNodeWithText("Name A").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val host = tagged(ViewportTag).fetchSemanticsNode().boundsInRoot
+            assertTrue("The small preview must clear the finger", preview.bottom < host.top + to.y)
+            assertTrue("The name must stay on screen", preview.left >= host.left && preview.right <= host.right)
+            compose.onNodeWithText("2 / 3").assertIsDisplayed()
+            assertEquals("A's slot stays in place", before.getValue("A"), during.getValue("A"), 2f)
+            assertEquals("B must stay readable", before.getValue("B"), during.getValue("B"), 2f)
             assertEquals("Uncrossed C should stay put", before.getValue("C"), during.getValue("C"), 2f)
             assertEquals(0, compose.runOnIdle { scroll.value })
             assertNull(savedOrder())
         }
+        compose.onNodeWithText("Name A").assertDoesNotExist()
         return before
     }
 
@@ -268,6 +356,7 @@ class AccountDragGestureTest {
         to: Offset,
         expectDrag: Boolean = true,
         cancelOnExit: Boolean = false,
+        settleAfter: Boolean = true,
         whileDown: () -> Unit,
     ) {
         var holdMillis = 0L
@@ -291,11 +380,11 @@ class AccountDragGestureTest {
             release = !cancelOnExit
         } finally {
             tagged(ViewportTag).performTouchInput { if (release) up(0) else cancel() }
-            settlePreview()
+            if (settleAfter) settlePreview()
         }
     }
 
-    private fun settlePreview() = compose.mainClock.advanceTimeBy(192L)
+    private fun settlePreview() = compose.mainClock.advanceTimeBy(240L)
 
     private fun tagged(tag: String) = compose.onNodeWithTag(tag, useUnmergedTree = true)
 
@@ -314,11 +403,13 @@ class AccountDragGestureTest {
     private fun assertUnchangedOrder() {
         assertBodyOrder("A", "B", "C")
         assertNull(savedOrder())
+        assertEquals(0, compose.runOnIdle { prefs.writes })
     }
 
     private fun savedOrder(): String? = compose.runOnIdle { prefs.order }
 
     private fun assertSavedOrder(vararg ids: String) {
+        assertEquals(1, compose.runOnIdle { prefs.writes })
         assertEquals(ids.joinToString("\n") { displayKey(TestSalt, DisplayPool.Codex, it) }, savedOrder())
     }
 
@@ -330,6 +421,8 @@ class AccountDragGestureTest {
     private class DisplayOrderPreferences : SharedPreferences {
         private val poolKey = DisplayPool.Codex.name
         private val listeners = mutableSetOf<SharedPreferences.OnSharedPreferenceChangeListener>()
+        var writes = 0
+            private set
         var order: String? = null
             private set
 
@@ -367,6 +460,7 @@ class AccountDragGestureTest {
             }
 
             override fun apply() {
+                writes++
                 if (nextOrder == order) return
                 order = nextOrder
                 listeners.toList().forEach { it.onSharedPreferenceChanged(this@DisplayOrderPreferences, poolKey) }

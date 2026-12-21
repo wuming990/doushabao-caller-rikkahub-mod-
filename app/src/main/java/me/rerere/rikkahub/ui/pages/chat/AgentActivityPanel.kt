@@ -488,6 +488,8 @@ private val AGENT_ERROR_EVENT_TYPES = setOf(
     // v1044：这三条是自动续跑/换候选时落库的原因说明（带「上游错误（分类）」原文），
     // 漏掉它们就等于看不出「中间失败过几次、为什么换了下个模型」。
     "AUTO_RETRY", "AUTO_CONTINUE", "MODEL_ROTATE",
+    // v1073: an earlier countdown is not a promise when a later attempt was skipped.
+    "AUTO_RETRY_SKIPPED", "AUTO_CONTINUE_SKIPPED",
 )
 
 private val failureClassification = Regex("^\\[(RECOVERABLE|FATAL|UNKNOWN)]\\s*")
@@ -495,8 +497,12 @@ private val failureClassification = Regex("^\\[(RECOVERABLE|FATAL|UNKNOWN)]\\s*"
 internal fun agentErrorDetails(thread: AgentThread?, events: List<AgentEvent>): List<String> {
     if (thread == null) return emptyList()
     val details = linkedMapOf<String, String>()
-    for (event in events.sortedBy { it.createdAt }) {
-        if (event.threadId != thread.id || event.type !in AGENT_ERROR_EVENT_TYPES) continue
+    val history = events.filter { it.threadId == thread.id }.sortedBy { it.createdAt }
+    val lastResume = history.indexOfLast { it.type == "RESUMED" }
+    for ((index, event) in history.withIndex()) {
+        if (event.type !in AGENT_ERROR_EVENT_TYPES) continue
+        // The original countdown is still in the event trace, not the current failure.
+        if (index < lastResume && (event.type == "AUTO_RETRY" || event.type == "AUTO_CONTINUE")) continue
         val original = event.detail.trim()
         val reason = if (event.type == "FAILED") failureClassification.replaceFirst(original, "") else original
         if (reason.isNotBlank()) {
@@ -608,9 +614,11 @@ internal fun agentTotalsHeader(
         "预估 —"
     } else {
         "预估 ${formatCost(pricedCosts.sumOf { it.cost })}" +
-            if (hasUnpriced) "（部分未计）" else ""
+            (if (hasUnpriced) "（部分未计）" else "") +
+            (if (pricedCosts.any { it.incompleteRates }) "（部分按原价）" else "")
     }
-    return "合计 ${formatTokenTotal(totalTokens)} token · $estimate"
+    val tokenLabel = if (totalTokens > 0) formatTokenTotal(totalTokens) else "—"
+    return "合计 $tokenLabel token · $estimate"
 }
 
 /**
@@ -624,8 +632,12 @@ internal fun agentUsageSummaryText(usage: AgentThreadUsage, cost: ConversationCo
         append("无计费用量记录 · 缓存命中率 ${agentCacheRateLabel(usage)}")
         return@buildString
     }
-    append("已用 ↑${formatTokenTotal(usage.promptTokens)} ↓${formatTokenTotal(usage.completionTokens)}")
-    append(" Σ${formatTokenTotal(usage.totalTokens)}")
+    if (usage.totalTokens == 0L && usage.requests > 0) {
+        append("已用 ${usage.requests} 次请求 · token —")
+    } else {
+        append("已用 ↑${formatTokenTotal(usage.promptTokens)} ↓${formatTokenTotal(usage.completionTokens)}")
+        append(" Σ${formatTokenTotal(usage.totalTokens)}")
+    }
     if (usage.attempts > 1) append(" · ${usage.attempts} 次尝试")
     val hitRate = agentCacheRateLabel(usage) ?: if (usage.promptTokens > 0 && usage.cachedTokens > 0) {
         formatCacheHitRate(usage.cachedTokens, usage.promptTokens)
@@ -639,6 +651,7 @@ internal fun agentUsageSummaryText(usage: AgentThreadUsage, cost: ConversationCo
         else -> {
             append("预估消耗 ${formatCost(cost.cost)}")
             if (cost.unpricedMessages > 0) append("（部分未计）")
+            if (cost.incompleteRates) append("（部分按原价）")
         }
     }
 }

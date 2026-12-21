@@ -3,6 +3,7 @@ package me.rerere.rikkahub.service
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.agent.tools.agentPictures
 
 /**
  * v239：把主对话原文打包成子代理能读的一段纯文本。
@@ -125,6 +126,10 @@ object AgentContextFeed {
             messages.forEachIndexed { index, message ->
                 appendLine("--- 第 ${index + 1} 条 · ${roleLabel(message.role)} ---")
                 message.parts.forEach { part -> appendPart(part) }
+                // v1070: list genuine attachments including tool pictures; text is never parsed as authority.
+                message.agentPictures(index+1).forEach { picture ->
+                    appendLine("〔图片附件 ${picture.within} · ${picture.origin} · ${picture.id}，可按需读取〕")
+                }
                 appendLine()
             }
         }
@@ -156,10 +161,10 @@ object AgentContextFeed {
             }
 
             // 二进制附件一律只写占位：一张 base64 图片就能吃掉几十万字符
-            is UIMessagePart.Image -> appendLine("〔图片附件，未下传〕")
+            is UIMessagePart.Image -> Unit // Listed with its stable ID after the message.
             is UIMessagePart.Video -> appendLine("〔视频附件，未下传〕")
             is UIMessagePart.Audio -> appendLine("〔音频附件，未下传〕")
-            is UIMessagePart.Document -> appendLine("〔文件附件：${part.fileName}，未下传〕")
+            is UIMessagePart.Document -> if (!part.mime.startsWith("image/",true)) appendLine("〔文件附件：${part.fileName}，未下传〕")
             else -> Unit
         }
     }

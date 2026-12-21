@@ -317,12 +317,14 @@ class FloatingReplyBindingTest {
         val messageBranchEnd = collector.indexOf("\n                    }\n                }", messageBranchStart)
         assertTrue("Messages chunk branch end must be found", messageBranchEnd > messageBranchStart)
         val messagesBranch = collector.substring(messageBranchStart, messageBranchEnd)
-        val updateIndex = messagesBranch.indexOf("updateConversation(conversationId, updatedConversation)")
+        val updateIndex = messagesBranch.indexOf("progress.publish(chunk.messages, ::checkFilesDelete)")
         val trackIndex = messagesBranch.indexOf("session.trackFloatingReply(chunk.messages)")
-        val firstSaveIndex = messagesBranch.indexOf("saveConversation(")
+        val firstSaveIndex = messagesBranch.indexOf("progress.requestSave()")
+        assertFalse("The collector must not block on a full snapshot write", messagesBranch.contains("saveConversation("))
+        assertTrue("Final progress must be joined before compression", method.substring(generateStart, collectStart).contains("progress.bind(updates)"))
         assertTrue("Messages branch must update the conversation before tracking", updateIndex >= 0)
         assertTrue("Messages branch must track the actual chunk after the session update", trackIndex > updateIndex)
-        assertTrue("Messages branch must track before any suspending save", firstSaveIndex > trackIndex)
+        assertTrue("Messages branch must track before queuing any background save", firstSaveIndex > trackIndex)
 
         // The real regeneration entry must pass the earlier input slice, not the later history tail.
         val cleanSource = withoutComments(source)

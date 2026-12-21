@@ -149,5 +149,5 @@ val repositoryModule = module {
     single {
         SkillManager(get(), get())
     }
-    single { DeepSeekMigrator(get(), get(), get(), get(), get()) }
+    single { DeepSeekMigrator(get(), get(), get(), get(), get(), get()) }
 }

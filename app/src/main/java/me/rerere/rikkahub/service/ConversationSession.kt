@@ -60,6 +60,11 @@ class ConversationSession(
     // 上次落库、加载或新建时的状态，内存还是这个实例就说明没有要落库的修改；只在 writeMutex 内修改
     private var lastWritten: Conversation = initial
 
+    // v1075: newConversation is a transient UI hint and may outlive the initial INSERT.
+    // A replacement or a successful write closes this one-shot draft path permanently.
+    @Volatile private var firstPresetWrite = false
+    internal fun markReplyStored() { firstPresetWrite = false }
+
     @Volatile
     var existsInDatabase = false
         private set
@@ -87,6 +92,7 @@ class ConversationSession(
             writeMutex.withLock {
                 lastWritten = conversation
                 existsInDatabase = loaded != null
+                firstPresetWrite = conversation.newConversation
             }
             synchronized(this) {
                 _state.value = conversation
@@ -125,8 +131,112 @@ class ConversationSession(
             store.write(previous = lastWritten.takeIf { existsInDatabase }, current = current)
             lastWritten = current
             existsInDatabase = true
+            markReplyStored()
             current
         }
+    }
+
+    // v1075：进度写入也走同一把锁。只存最新内存，不把写入前抓的会话重新推给界面。
+    // 普通生成的用户消息已经存过；这里永远是更新，不能把已删对话当成新对话插回。
+    @Volatile internal var streamingReply: StreamingReply? = null
+    @Volatile internal var generationRevision: Long = 0L
+        private set
+
+    internal suspend fun persistReply(
+        expectedIncarnation: Int,
+        settle: Boolean = false,
+        allowed: suspend () -> Boolean,
+    ) = writeMutex.withLock {
+        do {
+            if (!isInitialized || incarnation != expectedIncarnation || !allowed()) return@withLock
+            if (state.value === lastWritten && existsInDatabase) return@withLock
+            // Apply the same conversation-binding and model snapshot rules as flush(), to the live state.
+            val current = update(store.prepareWrite())
+            store.write(previous = lastWritten, current = current)
+            lastWritten = current
+            existsInDatabase = true
+            markReplyStored()
+            // Only the final barrier catches concurrent changes immediately. The progress writer coalesces.
+        } while (settle && state.value !== lastWritten)
+    }
+
+    // Only the short insert/delete commits share this gate. A slow model must not block user edits.
+    private val smartCommitMutex = Mutex()
+    internal suspend fun <T> smartCommit(action: suspend () -> T): T = smartCommitMutex.withLock { action() }
+
+    // v1076: never remove attachments before the history change has actually been saved.
+    internal suspend fun commitSmartDelete(
+        action: SmartDeletePlan,
+        allowed: suspend () -> Boolean,
+        checkFiles: (Conversation, Conversation) -> Unit,
+    ) = smartCommit {
+        val revision = incarnation
+        writeMutex.withLock {
+            check(isInitialized && existsInDatabase && revision == incarnation && allowed())
+            val prepare = store.prepareWrite()
+            val before = state.value
+            check(incarnation == revision && getJob() == null)
+            val changed = before.applySmartDelete(action)?.let(prepare) ?: error("对话内容已变化，请重新选择。")
+            withContext(NonCancellable) {
+                // Nothing is published on a write failure. A concurrent option/branch change must survive.
+                store.write(lastWritten, changed)
+                lastWritten = changed
+                markReplyStored()
+                val latest = update { live ->
+                    if (live === before) changed else {
+                        val removed = action.dependent.toSet() + action.target.id
+                        val kept = live.messageNodes.mapNotNull { n ->
+                            val versions = n.messages.filterNot { it.id in removed }
+                            when {
+                                versions.isEmpty() -> null
+                                versions.size == n.messages.size -> n
+                                else -> n.copy(messages=versions, selectIndex=versions.indexOfFirst { it.id == n.currentMessage.id }
+                                    .takeIf { it >= 0 } ?: n.selectIndex.coerceAtMost(versions.lastIndex))
+                            }
+                        }
+                        prepare(live.copy(messageNodes=kept))
+                    }
+                }
+                checkFiles(latest, before)
+            }
+        }
+    }
+
+    // v1075: a preset answer can be regenerated before any send. Only an explicit action on
+    // a fresh draft can create a row; the background progress writer above can never insert.
+    internal suspend fun preparePresetReply(missing: suspend () -> Boolean) {
+        if (!firstPresetWrite) return
+        val revision = incarnation
+        writeMutex.withLock {
+            if (!isInitialized || incarnation != revision || !firstPresetWrite) return@withLock
+            if (!missing()) { markReplyStored(); return@withLock }
+            if (!firstPresetWrite) return@withLock
+            if (state.value.messageNodes.isEmpty() && state.value.title.isBlank()) return@withLock
+            val current = update(store.prepareWrite())
+            store.write(previous = null, current = current)
+            lastWritten = current
+            existsInDatabase = true
+            markReplyStored()
+        }
+    }
+
+    // Apply only the requested edit to the live nodes, before looking up the database. Never
+    // install the pre-suspension conversation again, even when a new stream arrived meanwhile.
+    internal suspend fun changeReplyHistory(
+        allowed: suspend () -> Boolean,
+        checkFiles: (Conversation, Conversation) -> Unit,
+        change: (Conversation) -> Conversation?,
+    ): Boolean {
+        val revision = incarnation
+        var before: Conversation? = null
+        val after = tryUpdate { current ->
+            if (incarnation != revision) return@tryUpdate null
+            before = current
+            change(current)
+        } ?: return false
+        checkFiles(after, checkNotNull(before))
+        persistReply(revision, allowed = allowed)
+        return true
     }
 
     /**
@@ -176,10 +286,19 @@ class ConversationSession(
     internal suspend fun replace(
         conversation: Conversation,
         existsInDatabase: Boolean,
+        stopTimeoutMillis: Long? = null,
         write: suspend (previous: Conversation?) -> Unit,
     ) {
         require(conversation.id == id)
-        cancelJobs().forEach { it.join() }
+        if (stopTimeoutMillis == null) {
+            cancelJobs().forEach { it.join() }
+        } else {
+            val stopped = kotlinx.coroutines.withTimeoutOrNull(stopTimeoutMillis) {
+                cancelJobs().forEach { it.join() }
+                true
+            } ?: false
+            check(stopped) { "Could not stop the conversation; nothing deleted" }
+        }
         // 正在进行的加载结束后才替换，否则加载结果会盖掉替换后的状态
         initializationMutex.withLock {
             writeMutex.withLock {
@@ -188,6 +307,8 @@ class ConversationSession(
                     _state.value = conversation
                     isInitialized = true
                     incarnation++
+                    streamingReply = null
+                    markReplyStored()
                 }
                 lastWritten = conversation
                 this.existsInDatabase = existsInDatabase
@@ -246,9 +367,16 @@ class ConversationSession(
     val canStartNextTurn: Boolean
         get() = _generationJob.value == null && !state.value.isAwaitingToolApproval
 
-    // 自动压缩已经为哪条回复试过；压缩失败后不再为同一条回复反复重试
+    // v1077: a failed provider request is not a saved checkpoint.
+    internal val compressionFailures = CompressionFailures()
+    // 已成功中途压缩或已提交回复结束后的最后一次检查。
     @Volatile
     var autoCompressedReplyId: Uuid? = null
+    @Volatile internal var midTurnSummaryRevision: Long? = null
+    internal val compressionSlot = Mutex()
+    @Volatile internal var approvalJob: Pair<Job, ApprovalReply>? = null
+    @Volatile internal var finishedRetry: FinishedRetry? = null
+    @Volatile internal var retryQuestion: FinishedRetry? = null
 
     val isInUse: Boolean
         get() = refCount.get() > 0 || _generationJob.value != null ||
@@ -268,7 +396,18 @@ class ConversationSession(
     @Synchronized
     fun setJob(job: Job?, cancelPrevious: Boolean = true, activity: SessionActivity = SessionActivity.Generating) {
         val previous = _generationJob.value
-        if (job != null) generationStartedAt.value = System.currentTimeMillis()
+        if (cancelPrevious && approvalJob?.first !== job) approvalJob = null
+        // cancelPrevious=false is the continuation of a pending approval, not a new send.
+        val prior = retryQuestion ?: finishedRetry
+        retryQuestion = prior?.takeIf {
+            !cancelPrevious && job != null && it.generation == generationRevision &&
+                it.matches(state.value, incarnation) && state.value.isAwaitingToolApproval
+        }?.copy(generation = generationRevision + 1)
+        finishedRetry = null
+        if (job != null) {
+            generationRevision++
+            generationStartedAt.value = System.currentTimeMillis()
+        }
         // 先于任务槽更新，界面看到新任务时类型已经对了
         _activity.value = activity.takeIf { job != null }
         _generationJob.value = job
@@ -277,6 +416,7 @@ class ConversationSession(
         job?.invokeOnCompletion { cause ->
             synchronized(this) {
                 activeJobs.remove(job)
+                if (approvalJob?.first === job) approvalJob = null
                 // Also propagate cancellation when a queued coroutine never entered its body.
                 if (!cancelPrevious && cause is CancellationException) previous?.cancel()
                 // A replaced job must not clear or advance its successor.

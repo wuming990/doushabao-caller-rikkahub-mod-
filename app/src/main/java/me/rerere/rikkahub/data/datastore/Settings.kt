@@ -58,6 +58,7 @@ data class Settings(
     val suggestionPrompt: String = DEFAULT_SUGGESTION_PROMPT,
     // 回复结束后上下文占用达到聊天模型上下文窗口的 autoCompressThreshold 时自动压缩历史
     val enableAutoCompress: Boolean = false,
+    val preferLocalReplyCompression: Boolean = false,
     val autoCompressThreshold: Float = 0.8f,
     val ocrModelId: Uuid = Uuid.random(),
     val ocrPrompt: String = DEFAULT_OCR_PROMPT,
@@ -287,6 +288,17 @@ enum class ConversationSortOrder {
 }
 
 @Serializable
+enum class ChainOfThoughtStyle {
+    // 卡片包裹，步骤之间用时间线串起来
+    @SerialName("card")
+    CARD,
+
+    // 无容器，步骤以图标 + 文字平铺在消息流里
+    @SerialName("text")
+    TEXT,
+}
+
+@Serializable
 data class DisplaySetting(
     val userAvatar: Avatar = Avatar.Dummy,
     val userNickname: String = "",
@@ -296,6 +308,7 @@ data class DisplaySetting(
     val bubbleOpacity: Float = 1.0f,
     val showModelIcon: Boolean = true,
     val showModelName: Boolean = true,
+    val chainOfThoughtStyle: ChainOfThoughtStyle = ChainOfThoughtStyle.CARD,
     val showDateTimeInMessage: Boolean = false,
     val showTokenUsage: Boolean = true,
     val showThinkingContent: Boolean = true,
@@ -322,6 +335,7 @@ data class DisplaySetting(
     // v1057: preserve the old scroll master switch in existing settings and backups.
     val enableAutoScroll: Boolean = true,
     val chatScrollMode: ChatScrollMode = ChatScrollMode.FOLLOW_REPLY,
+    val swipeToConversationMap: Boolean = true,
     val enableLatexRendering: Boolean = true,
     val enableQuoteHighlight: Boolean = false,
     val enableBlurEffect: Boolean = false,

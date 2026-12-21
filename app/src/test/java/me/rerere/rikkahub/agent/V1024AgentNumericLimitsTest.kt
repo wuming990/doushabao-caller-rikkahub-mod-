@@ -2,7 +2,8 @@ package me.rerere.rikkahub.agent
 
 import me.rerere.rikkahub.agent.runtime.agentIdleTimeoutMillis
 import me.rerere.rikkahub.agent.runtime.agentToolWaitCeilingMillis
-import me.rerere.rikkahub.agent.runtime.effectiveResumeTotalMax
+import me.rerere.rikkahub.agent.runtime.automaticResumeBudget
+import me.rerere.rikkahub.agent.runtime.nextResumeCount
 import me.rerere.rikkahub.agent.tools.agentReadBudgetChars
 import me.rerere.rikkahub.data.datastore.Settings
 import org.junit.Assert.*
@@ -79,12 +80,14 @@ class V1024AgentNumericLimitsTest {
         assertEquals(1610612735, agentReadBudgetChars(Int.MAX_VALUE))
         assertEquals(786432, agentReadBudgetChars(1048576))
     }
-    @Test fun `续跑设500时总预算不再被10的夹值压回20`() {
-        assertEquals(1000, effectiveResumeTotalMax(500))
-        assertEquals(Int.MAX_VALUE, effectiveResumeTotalMax(Int.MAX_VALUE))
+    @Test fun `续跑设500时每模型不夹回10也不擅自翻倍`() {
+        assertEquals(500, automaticResumeBudget(500))
+        assertEquals(Int.MAX_VALUE, automaticResumeBudget(Int.MAX_VALUE))
     }
-    @Test fun `续跑0仍关闭自动但保留原手动续跑余量`() {
-        assertEquals(8, effectiveResumeTotalMax(0))
+    @Test fun `续跑0仍关闭自动但手动不被历史累计挡住`() {
+        assertEquals(0, automaticResumeBudget(0))
+        assertEquals(9, nextResumeCount(8))
+        assertEquals(1000, nextResumeCount(999))
     }
     @Test fun `无产出判定不再把300分钟压成120分钟`() {
         assertEquals(18000000L, agentIdleTimeoutMillis(300))

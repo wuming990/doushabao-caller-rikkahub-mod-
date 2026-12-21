@@ -196,10 +196,25 @@ class RoundTableSpeechBodyTest {
             1,
             reassignments.size,
         )
-        assertTrue(
-            "续写时必须从会话当前消息整体重新取，不许换成裁剪过的列表",
-            reassignments.single().contains("getConversationFlow(conversationId).value.currentMessages"),
-        )
+        // v1077: continue with every current node of the executing branch, not some other
+        // visible branch. Check the producer as well as the call; never permit a filtered list.
+        val resumeStart = chatService.indexOf("val current = getConversationFlow(conversationId).value", callEnd)
+        assertTrue("续写必须读取当前会话", resumeStart > callEnd)
+        val resumeEnd = chatService.indexOf("generationMessages =", resumeStart)
+        assertTrue("只允许在读取当前会话之后续写", resumeEnd > resumeStart)
+        assertEquals("续写不得裁剪完整消息或替换目标分支",
+            "generationMessages = current.resumeToolHistory(generationMessages, checkNotNull(batchReply), compressed)",
+            reassignments.single())
+        val history = source("service/LiveCompression.kt").substringAfter("internal fun Conversation.resumeToolHistory(")
+            .substringBefore("\n}")
+        assertTrue("原文、正在运行的分支和新检查点都必须完整保留",
+            history.contains("messageNodes.size != prefix + (if (compressed) 2 else 1)") &&
+                history.contains("for (i in 0..prefix)") && history.contains("result.add(current)") &&
+                history.contains("if (compressed) result.add(messageNodes.last().currentMessage") &&
+                history.contains("return result"))
+        for (op in listOf(".take(", ".drop(", ".filter(", ".filterIndexed(", ".subList(", "withoutRoundTableToolParts", "limitContext")) {
+            assertFalse("恢复历史的实现不许裁剪消息：$op", history.contains(op))
+        }
         listOf(".take(", ".drop(", ".filter(", ".filterIndexed(", ".subList(", "withoutRoundTableToolParts", "limitContext")
             .forEach { op ->
                 assertFalse("messages 入参链路上出现了裁剪算子 $op（会被永久写回对话记录）", reassignments.single().contains(op))

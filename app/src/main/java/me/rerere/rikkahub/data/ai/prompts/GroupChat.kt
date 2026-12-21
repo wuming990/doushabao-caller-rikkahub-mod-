@@ -101,8 +101,77 @@ fun buildGroupTranscript(
      */
     cleanGroupUtterances: Boolean = false,
 ): List<UIMessage> {
-    val mapped = messages.map { message ->
-        when (message.role) {
+    return buildGroupTranscript(messages, speakingModelId, nameOf, charLimit, cleanGroupUtterances) { it }
+}
+
+// v1079: a brief belongs to the original selected message. Once quoted as a peer's USER
+// message it can no longer be identified or safely replaced. Do this before attribution.
+internal fun buildGroupTranscript(
+    messages: List<UIMessage>,
+    speakingModelId: Uuid,
+    nameOf: (Uuid?) -> String?,
+    charLimit: Int,
+    cleanGroupUtterances: Boolean,
+    viewers: Set<Uuid>? = null,
+    workingId: Uuid? = null,
+    summaryThrough: Int = -1,
+    projectReply: (UIMessage) -> UIMessage,
+): List<UIMessage> {
+    val rows = messages.map { stored ->
+        val message = projectReply(stored)
+        val projected = message !== stored
+        // The live ask is the write-back baseline, not a historical excerpt. Dropping parts
+        // here would permanently erase prior tools when the question is answered.
+        val working = message.id == workingId
+        val own = if (!working && cleanGroupUtterances && message.fromGroupChat) message.onlyGroupUtteranceText() else message
+        fun asPeer(): UIMessage? {
+            // A confirmed brief may end in a long protected user answer or a user-edited summary.
+            // Do not clip that off at the legacy member-speech boundary.
+            val text = if (projected) message.toText().trim().takeIf { it.isNotEmpty() } else groupUtteranceText(message)
+
+            // v318：他人发言里的「向用户提的问题 + 用户的回答」必须带进上文。
+            // 成员提问时那条消息常常只有提问卡片、没有正文，用户的回答也存在卡片内部
+            // （approvalState），旧实现只看正文文字 → 整条被丢掉，下一位成员既不知道
+            // 有人问过、也不知道用户答过，会当场否认用户给过的条件（真机实锤）。
+            val askDigest = groupAskUserDigest(message)
+            // v319：**只有「开群之前的历史」才带工具调用与结果**。
+            // 用户口径：「打开时候获取全部上文」+「群组聊天过程中每个 ai 的搜索和工具
+            // 上文不会参杂进群组聊天中，只有给出的方案/对话内容」——
+            // 两句话合起来正好按 fromGroupChat 这条线分开：
+            //   fromGroupChat = false（开群前的原对话）→ 干活产出整份带进来
+            //   fromGroupChat = true （群里别人说的）  → 仍然只带正文，防幻觉那条设计不动
+            val toolDigest =
+                if (message.fromGroupChat) null else groupToolDigest(message)
+            return if (text.isNullOrBlank() && askDigest == null && toolDigest == null) {
+                // 没有正文（只有工具调用/图片）的他人发言不进上文，
+                // 否则会出现一条只有署名的空消息，模型会照着空话接。
+                // v319：带上了工具产出的那条不再算「空发言」，所以判定里加了 toolDigest。
+                null
+            } else {
+                val speakerName = nameOf(message.modelId) ?: "其他成员"
+                val body = buildString {
+                    if (!text.isNullOrBlank()) append(text)
+                    if (askDigest != null) {
+                        if (isNotEmpty()) append('\n')
+                        append(askDigest)
+                    }
+                    if (toolDigest != null) {
+                        if (isNotEmpty()) append('\n')
+                        append(toolDigest)
+                    }
+                }
+                UIMessage(
+                    role = MessageRole.USER,
+                    parts = listOf(
+                        UIMessagePart.Text("[$speakerName 说]：$body")
+                    ),
+                )
+            }
+        }
+        val isAssistant = message.role == MessageRole.ASSISTANT
+        val speaking = isAssistant && message.modelId == speakingModelId
+        val peer = if (isAssistant && (!speaking || charLimit > 0)) asPeer() else null
+        val visible = when (message.role) {
             // 用户的话原样保留 —— 这是群成员共同的需求来源
             MessageRole.USER -> message
 
@@ -112,66 +181,23 @@ fun buildGroupTranscript(
             // 换给另一个模型只会让它以为"我调过一个并不存在的工具"。
             MessageRole.TOOL -> null
 
-            MessageRole.ASSISTANT -> when {
+            MessageRole.ASSISTANT -> if (speaking) {
                 // 自己以前的发言：保持助手角色，模型才知道"我之前说过这个"
                 // v321：开关打开时角色不变、正文照留，但把「**在群里**说的那几次」当时想的
                 // 过程与查回的原文摘掉 —— 那才是用户要清的「群聊过程中产生的上文」。
                 // 为什么必须再加 fromGroupChat 这条线：成员模型完全可能和主对话当前模型
                 // 是同一个（v319 注释里写死过这个坑），只按 modelId 判会把**开群之前**
                 // 主对话自己的经历一起摘掉，那是用户 v319 要的「全部上文」，动不得。
-                message.modelId == speakingModelId ->
-                    if (cleanGroupUtterances && message.fromGroupChat) {
-                        message.onlyGroupUtteranceText()
-                    } else {
-                        message
-                    }
-
-                else -> {
-                    val text = groupUtteranceText(message)
-                    // v318：他人发言里的「向用户提的问题 + 用户的回答」必须带进上文。
-                    // 成员提问时那条消息常常只有提问卡片、没有正文，用户的回答也存在卡片内部
-                    // （approvalState），旧实现只看正文文字 → 整条被丢掉，下一位成员既不知道
-                    // 有人问过、也不知道用户答过，会当场否认用户给过的条件（真机实锤）。
-                    val askDigest = groupAskUserDigest(message)
-                    // v319：**只有「开群之前的历史」才带工具调用与结果**。
-                    // 用户口径：「打开时候获取全部上文」+「群组聊天过程中每个 ai 的搜索和工具
-                    // 上文不会参杂进群组聊天中，只有给出的方案/对话内容」——
-                    // 两句话合起来正好按 fromGroupChat 这条线分开：
-                    //   fromGroupChat = false（开群前的原对话）→ 干活产出整份带进来
-                    //   fromGroupChat = true （群里别人说的）  → 仍然只带正文，防幻觉那条设计不动
-                    val toolDigest =
-                        if (message.fromGroupChat) null else groupToolDigest(message)
-                    if (text.isNullOrBlank() && askDigest == null && toolDigest == null) {
-                        // 没有正文（只有工具调用/图片）的他人发言不进上文，
-                        // 否则会出现一条只有署名的空消息，模型会照着空话接。
-                        // v319：带上了工具产出的那条不再算「空发言」，所以判定里加了 toolDigest。
-                        null
-                    } else {
-                        val speakerName = nameOf(message.modelId) ?: "其他成员"
-                        val body = buildString {
-                            if (!text.isNullOrBlank()) append(text)
-                            if (askDigest != null) {
-                                if (isNotEmpty()) append('\n')
-                                append(askDigest)
-                            }
-                            if (toolDigest != null) {
-                                if (isNotEmpty()) append('\n')
-                                append(toolDigest)
-                            }
-                        }
-                        UIMessage(
-                            role = MessageRole.USER,
-                            parts = listOf(
-                                UIMessagePart.Text("[$speakerName 说]：$body")
-                            ),
-                        )
-                    }
-                }
-            }
+                own
+            } else peer
         }
-    }.filterNotNull()
-
-    return trimGroupTranscript(mapped, charLimit)
+        // One common budget for the same source, before choosing which speaker sees which role.
+        val ownVisible = !isAssistant || speaking || viewers == null || message.modelId in viewers
+        val cost = if (charLimit <= 0 || message.role == MessageRole.TOOL) 0L else
+            maxOf(if (ownVisible) own.historyChars() else 0L, peer?.historyChars() ?: 0L)
+        GroupHistoryRow(message, visible, cost)
+    }
+    return trimGroupTranscript(rows, charLimit, workingId, summaryThrough)
 }
 
 /**
@@ -368,21 +394,53 @@ fun moveGroupMessageToEnd(messages: List<UIMessage>, messageId: Uuid?): List<UIM
  * 因为群讨论里越新的内容越关键，截尾会把用户刚补充的条件丢掉。
  */
 private fun trimGroupTranscript(
-    messages: List<UIMessage>,
+    rows: List<GroupHistoryRow>,
     charLimit: Int,
+    workingId: Uuid?,
+    summaryThrough: Int,
 ): List<UIMessage> {
     // v319：<= 0 = 不限，整份原样返回（默认走这条，用户要的「获取全部上文」）
-    if (charLimit <= 0) return messages
-    var total = messages.sumOf { it.toText().length }
-    if (total <= charLimit) return messages
-    var index = 0
-    while (index < messages.lastIndex &&
-        total > charLimit
-    ) {
-        total -= messages[index].toText().length
-        index++
+    if (charLimit <= 0 || rows.sumOf { it.cost } <= charLimit.toLong()) return rows.mapNotNull { it.visible }
+    // v1079: a member quote is not a fresh user request. Protect the real latest input and
+    // the pending answer that will be moved to the tail; never cut an executable tool in half.
+    // Quotes before a compression marker are old history, never this turn's user input.
+    val latest = rows.indexOfLast { it.source.role == MessageRole.USER && !it.source.isSynthetic &&
+        !it.source.isContextCheckpoint && !it.source.isNoticeOnly && !it.source.isSmartCompressionSummary }
+        .takeIf { it > summaryThrough } ?: -1
+    val pending = if (workingId == null) -1 else rows.indexOfLast { it.source.id == workingId }
+    val keep = BooleanArray(rows.size)
+    var left = charLimit.toLong()
+    for (i in listOf(latest,pending)) if (i >= 0 && !keep[i]) {
+        keep[i] = true
+        left -= rows[i].cost
     }
-    return messages.drop(index)
+    for (i in rows.indices.reversed()) {
+        if (keep[i]) continue
+        if (rows[i].cost > left) break
+        keep[i] = true
+        left -= rows[i].cost
+    }
+    return rows.mapIndexedNotNull { i, row -> if (keep[i]) row.visible else null }
+}
+
+private data class GroupHistoryRow(val source: UIMessage, val visible: UIMessage?, val cost: Long)
+
+// The setting is a character budget, not a token estimate or the size of a file URL.
+@Suppress("DEPRECATION")
+private fun UIMessage.historyChars(): Long {
+    fun cost(p: UIMessagePart): Long = when (p) {
+        is UIMessagePart.Text -> p.text.length.toLong()
+        is UIMessagePart.Reasoning -> p.reasoning.length.toLong()
+        is UIMessagePart.Notice -> p.text.length.toLong()
+        is UIMessagePart.Tool -> p.toolName.length.toLong() + p.input.length + p.output.sumOf(::cost) +
+            if (p.isExecuted) 0 else (p.approvalState as? ToolApprovalState.Answered)?.answer?.length ?: 0
+        is UIMessagePart.ServerTool -> p.toolName.length.toLong() + (p.input?.toString()?.length ?: 0) +
+            (p.output?.toString()?.length ?: 0)
+        is UIMessagePart.ToolCall -> p.toolName.length.toLong() + p.arguments.length
+        is UIMessagePart.ToolResult -> p.toolName.length.toLong() + p.content.toString().length + p.arguments.toString().length
+        else -> 0L
+    }
+    return parts.sumOf(::cost) + (parts.size - 1).coerceAtLeast(0)
 }
 
 /**

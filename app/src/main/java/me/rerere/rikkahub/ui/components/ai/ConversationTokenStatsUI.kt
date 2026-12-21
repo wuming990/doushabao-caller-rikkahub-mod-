@@ -73,8 +73,10 @@ fun ConversationTokenStatsLine(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (stats.usageMessages <= 0) return
-    val summary = stringResource(
+    if (stats.usageMessages <= 0 && stats.requestCount <= 0) return
+    val summary = if (stats.usageMessages <= 0) {
+        stringResource(R.string.chat_conversation_token_requests) + ": " + stats.requestCount + " · token —"
+    } else stringResource(
         R.string.chat_conversation_token_summary,
         formatTokenTotal(stats.promptTokens),
         formatTokenTotal(stats.completionTokens),
@@ -106,6 +108,7 @@ fun ConversationTokenStatsDialog(
     note: String = stringResource(R.string.chat_conversation_token_note),
     cacheRateOverride: String? = null,
 ) {
+    val tokensKnown = stats.promptTokens > 0 || stats.completionTokens > 0 || stats.cachedTokens > 0
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
@@ -113,11 +116,11 @@ fun ConversationTokenStatsDialog(
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 StatsRow(
                     label = stringResource(R.string.stats_page_input_tokens),
-                    value = formatTokenTotal(stats.promptTokens),
+                    value = if (tokensKnown) formatTokenTotal(stats.promptTokens) else "—",
                 )
                 StatsRow(
                     label = stringResource(R.string.stats_page_output_tokens),
-                    value = formatTokenTotal(stats.completionTokens),
+                    value = if (tokensKnown) formatTokenTotal(stats.completionTokens) else "—",
                 )
                 // 服务商没报思考量时整行不出现 —— 显示成 0 会让人以为「思考没花钱」
                 if (stats.reasoningTokens > 0) {
@@ -144,7 +147,7 @@ fun ConversationTokenStatsDialog(
                 )
                 StatsRow(
                     label = stringResource(R.string.chat_conversation_token_total),
-                    value = formatTokenTotal(stats.promptTokens + stats.completionTokens),
+                    value = if (tokensKnown) formatTokenTotal(stats.promptTokens + stats.completionTokens) else "—",
                 )
                 // v304：请求次数（按次计价用）。为 0 时整行不出现 —— 显示 0 没有意义。
                 if (stats.requestCount > 0) {
@@ -160,6 +163,12 @@ fun ConversationTokenStatsDialog(
                         label = stringResource(R.string.chat_conversation_token_cost),
                         value = "≈ ${formatCost(cost.cost)}",
                     )
+                    if (cost.higherRateRequests > 0) {
+                        Text(stringResource(R.string.long_context_triggered, cost.higherRateRequests), style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (cost.incompleteRates) {
+                        Text(stringResource(R.string.long_context_partial), style = MaterialTheme.typography.bodySmall)
+                    }
                     Text(
                         text = stringResource(R.string.chat_conversation_token_cost_note),
                         style = MaterialTheme.typography.bodySmall,

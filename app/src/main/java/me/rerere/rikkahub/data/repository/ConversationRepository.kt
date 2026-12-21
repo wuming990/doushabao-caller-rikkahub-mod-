@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.repository
 
 import android.database.sqlite.SQLiteBlobTooBigException
+import android.util.Log
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.PagingData
@@ -11,6 +12,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.SerializationException
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.db.AppDatabase
@@ -24,9 +26,14 @@ import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.data.model.computePreview
 import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.rikkahub.utils.replaceLoneSurrogates
+import me.rerere.rikkahub.utils.splitSqliteMergedSurrogates
 import java.time.Instant
 import kotlin.uuid.Uuid
+
+private const val TAG = "ConversationRepository"
 
 class ConversationRepository(
     private val conversationDAO: ConversationDAO,
@@ -39,6 +46,18 @@ class ConversationRepository(
     companion object {
         private const val PAGE_SIZE = 20
         private const val INITIAL_LOAD_SIZE = 40
+    }
+
+    // v1061: retain only IDs and positions, never plaintext, of rows that could not be decoded.
+    // Reads and replacements are serialized by the same database transaction. The normal path is unchanged.
+    private val skippedNodes = java.util.concurrent.ConcurrentHashMap<String, Map<String, Int>>()
+    // v1061: a best-effort decoded view is not a license to replace the original bytes.
+    private val recoveredNodes = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
+
+    private fun recoveryDigest(messages: List<UIMessage>): String {
+        val payload = JsonInstant.encodeToString(messages)
+        return java.security.MessageDigest.getInstance("SHA-256").digest(payload.toByteArray())
+            .joinToString("") { "%02x".format(it) }
     }
 
     suspend fun hasFileReference(fileUrl: String): Boolean =
@@ -75,6 +94,24 @@ class ConversationRepository(
             enablePlaceholders = false
         ),
         pagingSourceFactory = { conversationDAO.getConversationsOfAssistantPaging(assistantId.toString()) }
+    ).flow.map { pagingData ->
+        pagingData.map { entity ->
+            conversationSummaryToConversation(entity)
+        }
+    }
+
+    /** 不分助手、不分文件夹的全部会话，IM 模式的会话列表用 */
+    fun getAllConversationsPaging(
+        sortOrder: ConversationSortOrder = ConversationSortOrder.UPDATE_TIME,
+    ): Flow<PagingData<Conversation>> = Pager(
+        config = PagingConfig(
+            pageSize = PAGE_SIZE,
+            initialLoadSize = INITIAL_LOAD_SIZE,
+            enablePlaceholders = false
+        ),
+        pagingSourceFactory = {
+            conversationDAO.getAllPaging(sortByCreateTime = sortOrder == ConversationSortOrder.CREATE_TIME)
+        }
     ).flow.map { pagingData ->
         pagingData.map { entity ->
             conversationSummaryToConversation(entity)
@@ -331,26 +368,89 @@ class ConversationRepository(
         }.toMap()
     }
 
-    suspend fun insertConversation(conversation: Conversation) {
+    // v1061: only an explicitly confirmed IM deletion blocks late upserts during this process.
+    private val removedFromHome = java.util.concurrent.ConcurrentHashMap.newKeySet<Uuid>()
+    internal fun wasRemovedFromHome(id: Uuid): Boolean = id in removedFromHome
+
+    internal suspend fun deleteFromHome(conversation: Conversation) {
+        removedFromHome.add(conversation.id)
+        try { deleteConversation(conversation) }
+        catch (error: Throwable) {
+            if (existsConversationById(conversation.id)) removedFromHome.remove(conversation.id)
+            throw error
+        }
+    }
+
+    suspend fun insertConversation(conversation: Conversation) = writeNewConversation(conversation, restoring = false)
+
+    // v1061: restoring an intentional import is different from a late autosave. Lift the marker only after commit.
+    internal suspend fun importConversation(conversation: Conversation) = writeNewConversation(conversation, restoring = true)
+
+    private suspend fun writeNewConversation(conversation: Conversation, restoring: Boolean) {
         database.withTransaction {
+            if (!restoring && wasRemovedFromHome(conversation.id)) return@withTransaction
             conversationDAO.insert(
                 conversationToConversationEntity(conversation)
             )
             saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
         }
-        messageFtsManager.indexConversation(conversation)
+        if (restoring) removedFromHome.remove(conversation.id)
+        if (!wasRemovedFromHome(conversation.id)) messageFtsManager.indexConversation(conversation)
     }
 
     suspend fun updateConversation(conversation: Conversation) {
-        database.withTransaction {
+        val retainedForSearch = database.withTransaction {
+            if (wasRemovedFromHome(conversation.id)) return@withTransaction null
             conversationDAO.update(
                 conversationToConversationEntity(conversation)
             )
-            // 删除旧的节点，插入新的节点
-            messageNodeDAO.deleteByConversation(conversation.id.toString())
-            saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
-        }
-        messageFtsManager.indexConversation(conversation)
+            val id = conversation.id.toString()
+            val skipped = skippedNodes[id].orEmpty()
+            val retained = if (skipped.isEmpty()) emptyMap() else {
+                val rewritten = conversation.messageNodes.mapTo(hashSetOf()) { it.id.toString() }
+                skipped.filterKeys { it !in rewritten }
+            }
+            val recovered = recoveredNodes[id].orEmpty()
+            val unchanged = if (recovered.isEmpty()) emptyMap() else conversation.messageNodes.mapNotNull { node ->
+                val key = node.id.toString()
+                val stored = recovered[key] ?: return@mapNotNull null
+                if (recoveryDigest(node.messages) == stored) key to stored else null
+            }.toMap()
+            // Only the few recovered rows with changed metadata need a raw-body overlay.
+            val merged = mutableMapOf<String, String>()
+            if (recovered.isNotEmpty()) conversation.messageNodes.forEach { node ->
+                val key = node.id.toString()
+                if (key in recovered && key !in unchanged) {
+                    val original = database.openHelper.readableDatabase.query(
+                        "SELECT messages FROM message_node WHERE conversation_id = ? AND id = ?",
+                        arrayOf(id, key),
+                    ).use { cursor -> check(cursor.moveToFirst()); cursor.getString(0) }
+                    merged[key] = mergeRecoveredContent(original, node.messages)
+                }
+            }
+            val keep = retained.keys + unchanged.keys
+            if (keep.isEmpty()) {
+                messageNodeDAO.deleteByConversation(id)
+            } else {
+                // v1061: keep unreadable records byte-for-byte in SQLite when the user continues a chat.
+                database.openHelper.writableDatabase.execSQL(
+                    "DELETE FROM message_node WHERE conversation_id = ? AND id NOT IN (SELECT value FROM json_each(?))",
+                    arrayOf(id, JsonInstant.encodeToString(keep.toList())),
+                )
+            }
+            saveMessageNodes(id, conversation.messageNodes, retained.values.toSet(), unchanged.keys, merged)
+            // Retire recovered skip tickets only after the write above succeeded. A later explicit delete must stick.
+            if (retained.isEmpty()) skippedNodes.remove(id) else skippedNodes[id] = retained
+            val protected = if (merged.isEmpty()) unchanged else unchanged + conversation.messageNodes.mapNotNull { node ->
+                val key = node.id.toString()
+                if (key in merged && merged.getValue(key) != JsonInstant.encodeToString(node.messages).replaceLoneSurrogates()) {
+                    key to recoveryDigest(node.messages)
+                } else null
+            }.toMap()
+            if (protected.isEmpty()) recoveredNodes.remove(id) else recoveredNodes[id] = protected
+            retained.keys
+        } ?: return
+        if (!wasRemovedFromHome(conversation.id)) messageFtsManager.indexConversation(conversation, retainedForSearch)
     }
 
     suspend fun deleteConversation(conversation: Conversation) {
@@ -370,6 +470,8 @@ class ConversationRepository(
                 conversationToConversationEntity(conversation)
             )
         }
+        skippedNodes.remove(conversationId)
+        recoveredNodes.remove(conversationId)
         filesManager.deleteChatFiles(fullConversation.files)
     }
 
@@ -413,14 +515,15 @@ class ConversationRepository(
             createAt = conversation.createAt.toEpochMilli(),
             updateAt = conversation.updateAt.toEpochMilli(),
             assistantId = conversation.assistantId.toString(),
-            chatSuggestions = JsonInstant.encodeToString(conversation.chatSuggestions),
+            chatSuggestions = JsonInstant.encodeToString(conversation.chatSuggestions).replaceLoneSurrogates(),
             isPinned = conversation.isPinned,
             customSystemPrompt = conversation.customSystemPrompt ?: "",
             modeInjectionIds = JsonInstant.encodeToString(conversation.modeInjectionIds),
             lorebookIds = JsonInstant.encodeToString(conversation.lorebookIds),
             workspaceCwd = conversation.workspaceCwd ?: "",
             folderId = conversation.folderId?.toString() ?: "",
-            config = conversation.config?.let { JsonInstant.encodeToString(it) } ?: "",
+            config = conversation.config?.let { JsonInstant.encodeToString(it).replaceLoneSurrogates() } ?: "",
+            preview = conversation.computePreview().replaceLoneSurrogates(),
         )
     }
 
@@ -443,6 +546,7 @@ class ConversationRepository(
             workspaceCwd = conversationEntity.workspaceCwd.ifEmpty { null },
             folderId = conversationEntity.folderId.ifEmpty { null }?.let { Uuid.parse(it) },
             config = conversationEntity.config.ifEmpty { null }?.let { JsonInstant.decodeFromString(it) },
+            preview = conversationEntity.preview,
         )
     }
 
@@ -473,7 +577,7 @@ class ConversationRepository(
     suspend fun updateConversationConfig(conversation: Conversation) {
         conversationDAO.updateConfig(
             id = conversation.id.toString(),
-            config = conversation.config?.let { JsonInstant.encodeToString(it) } ?: "",
+            config = conversation.config?.let { JsonInstant.encodeToString(it).replaceLoneSurrogates() } ?: "",
             modeInjectionIds = JsonInstant.encodeToString(conversation.modeInjectionIds),
             lorebookIds = JsonInstant.encodeToString(conversation.lorebookIds),
             workspaceCwd = conversation.workspaceCwd ?: "",
@@ -491,7 +595,7 @@ class ConversationRepository(
     suspend fun updateChatSuggestions(conversationId: Uuid, chatSuggestions: List<String>) {
         conversationDAO.updateChatSuggestions(
             id = conversationId.toString(),
-            chatSuggestions = JsonInstant.encodeToString(chatSuggestions),
+            chatSuggestions = JsonInstant.encodeToString(chatSuggestions).replaceLoneSurrogates(),
         )
     }
 
@@ -515,6 +619,7 @@ class ConversationRepository(
             updateAt = Instant.ofEpochMilli(entity.updateAt),
             messageNodes = emptyList(),
             folderId = entity.folderId.ifEmpty { null }?.let { Uuid.parse(it) },
+            preview = entity.preview,
         )
     }
 
@@ -526,27 +631,53 @@ class ConversationRepository(
 
         return database.withTransaction {
             val nodes = mutableListOf<MessageNode>()
+            val skipped = mutableMapOf<String, Int>()
+            val recoveredDigests = mutableMapOf<String, String>()
             var offset = 0
             val pageSize = 64
             while (true) {
                 val page = try {
                     messageNodeDAO.getNodesOfConversationPaged(conversationId, pageSize, offset)
-                } catch (e: SQLiteBlobTooBigException) {
-                    e.printStackTrace()
-                    offset += pageSize
-                    continue
                 } catch (e: CancellationException) {
                     // CancellationException 是 IllegalStateException 的子类，必须先重新抛出，否则取消后会在事务内无限循环
                     throw e
-                } catch (e: IllegalStateException) {
-                    e.printStackTrace()
-                    offset += pageSize
-                    continue
+                } catch (e: Exception) {
+                    if (e !is SQLiteBlobTooBigException && e !is IllegalStateException) throw e
+                    // v1061: use the lightweight index to recover readable neighbours rather than dropping 64 rows.
+                    val keys = database.openHelper.readableDatabase.query(
+                        "SELECT id, node_index FROM message_node WHERE conversation_id = ? ORDER BY node_index ASC LIMIT ? OFFSET ?",
+                        arrayOf<Any>(conversationId, pageSize, offset),
+                    ).use { cursor ->
+                        buildList { while (cursor.moveToNext()) add(cursor.getString(0) to cursor.getInt(1)) }
+                    }
+                    if (keys.isEmpty()) break
+                    val recovered = mutableListOf<MessageNodeEntity>()
+                    keys.forEachIndexed { index, (id, position) ->
+                        val row = try {
+                            messageNodeDAO.getNodesOfConversationPaged(conversationId, 1, offset + index)
+                                .singleOrNull()?.takeIf { it.id == id }
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (failure: Exception) {
+                            if (failure !is SQLiteBlobTooBigException && failure !is IllegalStateException) throw failure
+                            null
+                        }
+                        if (row == null) skipped[id] = position else recovered.add(row)
+                    }
+                    offset += keys.size - recovered.size
+                    if (recovered.isEmpty()) continue
+                    recovered
                 }
                 if (page.isEmpty()) break
                 page.forEach { entity ->
-                    val messages = JsonInstant.decodeFromString<List<UIMessage>>(entity.messages)
-                    val nodeId = Uuid.parse(entity.id)
+                    val messages = decodeNodeMessages(entity) { displayed ->
+                        recoveredDigests[entity.id] = recoveryDigest(displayed)
+                    }
+                    val nodeId = Uuid.parseOrNull(entity.id)
+                    if (messages == null || nodeId == null || entity.selectIndex !in messages.indices) {
+                        skipped[entity.id] = entity.nodeIndex
+                        return@forEach
+                    }
                     nodes.add(
                         MessageNode(
                             id = nodeId,
@@ -558,17 +689,58 @@ class ConversationRepository(
                 }
                 offset += page.size
             }
+            // Do not forget a previously skipped page until those rows are explicitly included in a save.
+            if (skipped.isNotEmpty()) skippedNodes[conversationId] = skippedNodes[conversationId].orEmpty() + skipped
+            if (recoveredDigests.isNotEmpty()) recoveredNodes[conversationId] = recoveredNodes[conversationId].orEmpty() + recoveredDigests
             nodes
         }
     }
 
-    private suspend fun saveMessageNodes(conversationId: String, nodes: List<MessageNode>) {
-        val entities = nodes.mapIndexed { index, node ->
+    private fun decodeNodeMessages(
+        entity: MessageNodeEntity,
+        recovered: (List<UIMessage>) -> Unit,
+    ): List<UIMessage>? {
+        try {
+            return JsonInstant.decodeFromString<List<UIMessage>>(entity.messages)
+        } catch (e: SerializationException) {
+            // 旧版本写入的落单代理字符可能吞掉了 JSON 里的引号或反斜杠，先尝试还原
+            val repaired = entity.messages.splitSqliteMergedSurrogates()
+            if (repaired != entity.messages) {
+                try {
+                    return JsonInstant.decodeFromString<List<UIMessage>>(repaired).also {
+                        recovered(it)
+                        Log.w(TAG, "decodeNodeMessages: recovered one message node")
+                    }
+                } catch (_: SerializationException) {
+                }
+            }
+            Log.w(TAG, "decodeNodeMessages: preserved one unreadable message node")
+            return null
+        }
+    }
+
+    private suspend fun saveMessageNodes(
+        conversationId: String,
+        nodes: List<MessageNode>,
+        retainedSlots: Set<Int> = emptySet(),
+        keepOriginal: Set<String> = emptySet(),
+        merged: Map<String, String> = emptyMap(),
+    ) {
+        val slots = RetainedNodeSlots(retainedSlots)
+        val entities = nodes.mapNotNull { node ->
+            val position = slots.next()
+            if (node.id.toString() in keepOriginal) {
+                database.openHelper.writableDatabase.execSQL(
+                    "UPDATE message_node SET node_index = ?, select_index = ? WHERE conversation_id = ? AND id = ?",
+                    arrayOf<Any>(position, node.selectIndex, conversationId, node.id.toString()),
+                )
+                return@mapNotNull null
+            }
             MessageNodeEntity(
                 id = node.id.toString(),
                 conversationId = conversationId,
-                nodeIndex = index,
-                messages = JsonInstant.encodeToString(node.messages),
+                nodeIndex = position,
+                messages = merged[node.id.toString()] ?: JsonInstant.encodeToString(node.messages).replaceLoneSurrogates(),
                 selectIndex = node.selectIndex
             )
         }
@@ -587,6 +759,7 @@ data class LightConversationEntity(
     val createAt: Long,
     val updateAt: Long,
     val folderId: String = "",
+    val preview: String = "",
 )
 
 data class ConversationPageResult(

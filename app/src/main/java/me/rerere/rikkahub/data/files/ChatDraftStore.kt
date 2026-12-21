@@ -9,6 +9,14 @@ import java.nio.file.FileAlreadyExistsException
 import java.nio.file.StandardCopyOption
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -17,13 +25,43 @@ import me.rerere.rikkahub.data.model.ChatDraft
 
 private const val UNSAVED_DRAFT_TTL_MS = 7L * 24 * 60 * 60 * 1000
 
+internal data class UnsentDraft(val id: Uuid, val assistantId: Uuid?, val label: String)
+
 // v1057: user chose private, unbacked-up drafts. This store never owns the referenced attachments.
 class ChatDraftStore internal constructor(private val directory: File) {
     constructor(context: Context) : this(context.noBackupFilesDir.resolve(FileFolders.CHAT_DRAFTS))
     private val io = Mutex()
     private val owners = mutableMapOf<Uuid, Writer>()
     private val liveDeletes = mutableSetOf<Uuid>()
-    internal class Writer(val id: Uuid, var last: ChatDraft?) { var revision = 0L }
+    private val homeVersion = MutableStateFlow(0L)
+    internal val homeUpdates = homeVersion.asStateFlow()
+    internal class Writer(val id: Uuid, var last: ChatDraft?) {
+        var revision = 0L
+        @Volatile var assistantId: Uuid? = null
+    }
+
+    // v1061: read existing private drafts only. Never put a duplicate of the message or attachment in Room.
+    internal suspend fun unsentDrafts(exists: suspend (Uuid) -> Boolean): List<UnsentDraft> = withContext(Dispatchers.IO) {
+        val candidates = directory.listFiles().orEmpty().filter { it.name.endsWith(".json") }
+            .sortedByDescending { it.lastModified() }
+        val result = mutableListOf<UnsentDraft>()
+        for (file in candidates) {
+            val id = Uuid.parseOrNull(file.name.removeSuffix(".json")) ?: continue
+            if (file != fileOf(id) || exists(id)) continue
+            val item = io.withLock {
+                if (deletionOf(id).exists() || !file.isFile) return@withLock null
+                try {
+                    val data = Json.parseToJsonElement(file.readText()).jsonObject
+                    val owner = data["assistant"]?.jsonPrimitive?.content?.let(Uuid::parseOrNull)
+                    val label = data["text"]?.jsonPrimitive?.content.orEmpty().trim().lineSequence().first().take(64)
+                    UnsentDraft(id, owner, label)
+                } catch (_: java.io.IOException) { null }
+                catch (_: IllegalArgumentException) { null }
+            }
+            if (item != null && !exists(id)) result.add(item)
+        }
+        result
+    }
     internal class Edit(val by: Writer, val revision: Long, val value: ChatDraft)
 
     internal fun open(id: Uuid): Writer = synchronized(owners) { Writer(id, owners[id]?.last).also { owners[id] = it } }
@@ -104,7 +142,7 @@ class ChatDraftStore internal constructor(private val directory: File) {
             if (edit.value.isEmpty()) {
                 return@withLock synchronized(owners) {
                     if (!current()) return@synchronized false
-                    Files.deleteIfExists(dest.toPath())
+                    if (Files.deleteIfExists(dest.toPath())) homeVersion.update { it + 1 }
                     if (closing) owners.remove(w.id)
                     true
                 }
@@ -112,11 +150,17 @@ class ChatDraftStore internal constructor(private val directory: File) {
             Files.createDirectories(directory.toPath())
             val temp = tempOf(w.id).toPath()
             try {
-                temp.toFile().writeText(packChatDraft(edit.value))
+                val packed = packChatDraft(edit.value)
+                val owner = w.assistantId
+                val record = if (owner == null) packed else JsonObject(
+                    Json.parseToJsonElement(packed).jsonObject + ("assistant" to JsonPrimitive(owner.toString()))
+                ).toString()
+                temp.toFile().writeText(record)
                 synchronized(owners) {
                     if (!current()) return@synchronized false
                     try { Files.move(temp, dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING) }
                     catch (_: AtomicMoveNotSupportedException) { Files.move(temp, dest.toPath(), StandardCopyOption.REPLACE_EXISTING) }
+                    homeVersion.update { it + 1 }
                     if (closing) owners.remove(w.id)
                     true
                 }
@@ -133,6 +177,7 @@ class ChatDraftStore internal constructor(private val directory: File) {
             // Don't remove the marker before its protected record has gone.
             for (record in listOf(fileOf(id), tempOf(id), corruptOf(id), deletionOf(id))) Files.deleteIfExists(record.toPath())
             liveDeletes.remove(id)
+            homeVersion.update { it + 1 }
         }
     }
 

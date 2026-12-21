@@ -167,6 +167,7 @@ internal class GroupChatEngine(
                     conversation,
                     // v321：全局设置，每次开新批次都现读（用户中途改了立刻生效，不缓存进 run）
                     settings.groupChatCleanContext,
+                    config.historyViewers(settings, members),
                 )
             } catch (e: CancellationException) {
                 // 用户主动停止：原样上抛，绝不当成「这个成员失败了，换下一个」
@@ -234,12 +235,14 @@ internal class GroupChatEngine(
         conversation: Conversation,
         /** v321：「群讨论只保留发言正文」全局设置，由 advanceTurns 传下来 */
         cleanContext: Boolean,
+        viewers: Set<Uuid>,
     ): TurnOutcome {
         val messages = transcriptFor(
             speaker.id,
             conversation,
             config.transcriptCharLimit,
             cleanContext,
+            viewers,
         ) + turnInstruction(
             speakerId = speaker.id,
             speakerName = speakerName,
@@ -286,6 +289,14 @@ internal class GroupChatEngine(
         ),
     )
 
+    // v1079: removed members' private tool results cannot consume the remaining members' budget.
+    private fun GroupChatConfig.historyViewers(settings: Settings, members: List<Uuid>): Set<Uuid> = buildSet {
+        addAll(members)
+        if (speakerMode == GroupSpeakerMode.MODERATED) {
+            moderatorModelId?.takeIf { settings.findModelById(it) != null }?.let { add(it) }
+        }
+    }
+
     /** 某个成员眼中的讨论记录（别人的话带署名） */
     private fun transcriptFor(
         speakerId: Uuid,
@@ -300,13 +311,23 @@ internal class GroupChatEngine(
          * 判定本身在 buildGroupTranscript 里，这里只负责把设置传下去。
          */
         cleanGroupUtterances: Boolean,
-    ): List<UIMessage> = buildGroupTranscript(
-        messages = conversation.currentMessages,
-        speakingModelId = speakerId,
-        nameOf = { id -> host.displayName(id) },
-        charLimit = charLimit,
-        cleanGroupUtterances = cleanGroupUtterances,
-    )
+        viewers: Set<Uuid>,
+        workingId: Uuid? = null,
+    ): List<UIMessage> {
+        // v1079: all three routes (turn, moderator, answered question) share the selected view.
+        val history = conversation.currentMessages.discussionSource()
+        return buildGroupTranscript(
+            messages = history,
+            speakingModelId = speakerId,
+            nameOf = { id -> host.displayName(id) },
+            charLimit = charLimit,
+            cleanGroupUtterances = cleanGroupUtterances,
+            viewers = viewers,
+            workingId = workingId,
+            summaryThrough = history.indexOfLast { it.isContextCheckpoint || it.isSmartCompressionSummary || it.isForkSummary() },
+            projectReply = { it.forRequest() },
+        )
+    }
 
     /**
      * 决定下一个发言的人。
@@ -354,6 +375,7 @@ internal class GroupChatEngine(
                     // v321：主持人挑人同样只看正文（开着「只保留发言正文」时）。
                     // 它只需要知道谁说过什么就够挑人了，多塞工具原文反而更容易撞窗口上限。
                     settings.groupChatCleanContext,
+                    config.historyViewers(settings, members),
                 ) + UIMessage(
                     role = MessageRole.USER,
                     parts = listOf(
@@ -440,11 +462,19 @@ internal class GroupChatEngine(
                 // v321：答完提问接着说，用的也是同一份上文 —— 口径必须一致，
                 // 否则「第一次发言」和「续写」看到的干净程度会不一样（两处漂移的老毛病）。
                 settings.groupChatCleanContext,
+                config.historyViewers(settings, sanitizeGroupMembers(config.memberModelIds,
+                    settings.providers.flatMap { provider -> provider.models.map { it.id } }.toSet())),
+                workingId = continuingId,
             ),
             messageId = continuingId,
         )
 
         try {
+            val tail = transcript.lastOrNull()
+            check(continuingId != null && tail?.id == continuingId && tail.modelId == asked &&
+                tail.getTools().any { it.toolName == GROUP_ASK_USER_TOOL_NAME && it.canResumeExecution }) {
+                "提问已变更，未覆盖原来的回答。"
+            }
             val produced = host.speak(
                 model = speaker,
                 assistant = host.assistantFor(conversation),

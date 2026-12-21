@@ -1,5 +1,13 @@
 package me.rerere.rikkahub.ui.components.message
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,16 +27,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
-import androidx.compose.material3.RichTooltip
 import androidx.compose.material3.Text
-import androidx.compose.material3.TooltipAnchorPosition
-import androidx.compose.material3.TooltipBox
-import androidx.compose.material3.TooltipDefaults
-import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,8 +41,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.launch
 import kotlinx.datetime.toJavaLocalDateTime
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.ui.UIMessage
 import me.rerere.hugeicons.HugeIcons
@@ -55,6 +57,7 @@ import me.rerere.rikkahub.data.ai.displayedGenerationSteps
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.ui.components.ai.modelPriceLookup
 import me.rerere.rikkahub.ui.context.LocalSettings
+import me.rerere.rikkahub.data.model.precisePercent
 import me.rerere.rikkahub.utils.formatNumber
 import me.rerere.rikkahub.utils.toFixed
 import java.text.NumberFormat
@@ -74,62 +77,99 @@ fun ChatMessageNerdLine(
     color: Color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f),
 ) {
     val settings = LocalSettings.current
+    val resumeCount = message.visibleResumeCount(settings.displaySetting.showResumeCount)
+    // v1061: request-only records have a bill but no context reading. Never use the aggregate as the gauge.
     val usage = message.usage
-    if (!settings.displaySetting.showTokenUsage || usage == null) return
+        ?: message.lastUsage
+        ?: if ((message.cumulativeRequestCount ?: 0) > 0) TokenUsage() else null
+    // v1062: no usage detail target in this case. Do not create a clickable blank footer.
+    if (!settings.displaySetting.showTokenUsage || usage == null) return ResumeOnlyFooter(resumeCount, modifier, color)
 
     val stats = remember(message) { message.nerdStats(usage) }
     // 消息里的模型快照不带上下文窗口，只能从设置里按 ID 找；模型被删了就不显示窗口大小
     val contextLength = remember(settings.providers, message.modelId) {
         settings.findModelById(message.modelId)?.contextLength?.takeIf { it > 0 }
     }
-    val tooltipState = rememberTooltipState(isPersistent = true)
-    val scope = rememberCoroutineScope()
+    var showDetails by rememberSaveable { mutableStateOf(false) }
 
-    TooltipBox(
-        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
-        tooltip = {
-            RichTooltip(
-                title = { Text(stringResource(R.string.chat_message_usage_title)) },
+    ProvideTextStyle(MaterialTheme.typography.labelSmall.copy(color = color)) {
+        CompositionLocalProvider(LocalContentColor provides color) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+                modifier = modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { showDetails = true }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
             ) {
-                UsageDetails(stats, contextLength, message)
-            }
-        },
-        state = tooltipState,
-        enableUserInput = false,
-        modifier = modifier,
-    ) {
-        ProvideTextStyle(MaterialTheme.typography.labelSmall.copy(color = color)) {
-            CompositionLocalProvider(LocalContentColor provides color) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    itemVerticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { scope.launch { tooltipState.show() } }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                ) {
-                    if (stats.steps > 1) {
-                        StatsItem(
-                            icon = { StatsIcon(HugeIcons.Repeat, stringResource(R.string.chat_message_usage_step_count)) },
-                            content = { Text(text = stringResource(R.string.chat_message_usage_steps, stats.steps)) }
-                        )
-                    }
-                    if (stats.tps != null) {
-                        StatsItem(
-                            icon = { StatsIcon(HugeIcons.Zap, stringResource(R.string.chat_message_usage_response_speed)) },
-                            content = { Text(text = "${stats.tps.toFixed(1)} tok/s") }
-                        )
-                    }
+                resumeCount?.let { ResumeCountItem(it) }
+                if (stats.steps > 1) {
                     StatsItem(
-                        icon = { StatsIcon(HugeIcons.Layers01, stringResource(R.string.chat_message_usage_context)) },
-                        content = {
-                            Text(text = stringResource(R.string.chat_message_usage_context_short, stats.contextTokens.formatNumber()))
-                            val cached = stats.lastUsage.cachedTokens
-                            if (cached > 0) {
-                                Text(text = stringResource(R.string.chat_message_usage_cached_short, cached.formatNumber()))
-                            }
-                        }
+                        icon = { StatsIcon(HugeIcons.Repeat, stringResource(R.string.chat_message_usage_step_count)) },
+                        content = { Text(text = stringResource(R.string.chat_message_usage_steps, stats.steps)) }
                     )
+                }
+                if (stats.tps != null) {
+                    StatsItem(
+                        icon = { StatsIcon(HugeIcons.Zap, stringResource(R.string.chat_message_usage_response_speed)) },
+                        content = { Text(text = "${stats.tps.toFixed(1)} tok/s") }
+                    )
+                }
+                StatsItem(
+                    icon = { StatsIcon(HugeIcons.Layers01, stringResource(R.string.chat_message_usage_context)) },
+                    content = {
+                        Text(text = if (stats.contextTokens > 0) stringResource(R.string.chat_message_usage_context_short, stats.contextTokens.formatNumber()) else "token —")
+                        val cached = stats.lastUsage.cachedTokens
+                        if (cached > 0) {
+                            Text(text = stringResource(R.string.chat_message_usage_cached_short, cached.formatNumber()))
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    if (showDetails) {
+        UsageSheet(
+            message = message,
+            stats = stats,
+            contextLength = contextLength,
+            onDismiss = { showDetails = false },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun UsageSheet(
+    message: UIMessage,
+    stats: NerdStats,
+    contextLength: Int?,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.chat_message_usage_title),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            // v1061: the sheet hosts the complete per-reply totals, not just the final API call.
+            androidx.compose.material3.Surface(
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Box(Modifier.fillMaxWidth().padding(16.dp)) {
+                    UsageDetails(stats, contextLength, message)
                 }
             }
         }
@@ -143,23 +183,29 @@ private fun UsageDetails(stats: NerdStats, contextLength: Int?, message: UIMessa
         modifier = Modifier.padding(vertical = 4.dp),
     ) {
         val total = stats.total
-        ContextUsageBar(
+        if (stats.contextTokens > 0) ContextUsageBar(
             lastUsage = stats.lastUsage,
             contextLength = contextLength,
             message = message,
             modifier = Modifier.padding(bottom = 8.dp),
-        )
+        ) else {
+            message.visibleResumeCount(LocalSettings.current.displaySetting.showResumeCount)?.let { ResumeCountItem(it) }
+        }
         // v1014：按用户口径对齐官方用量面板。这几行以前被 `steps > 1` 整块挡住 ——
         // 单步对话（没调工具、没续跑）时面板里一行明细都没有，这就是两张截图的差别。
         // 现在无条件显示；只有「缓存总量」保留 >0 的判断（不支持缓存的供应商那行永远是 0，
         // 是噪音不是信息）。速度与时长按官方那样做成「行」，**数值仍用我们自己的算法**。
         UsageDetailRow(stringResource(R.string.chat_message_usage_step_count), stats.steps.toString())
-        UsageDetailRow(stringResource(R.string.chat_message_usage_total_input), total.promptTokens.exact())
-        if (total.cachedTokens > 0) UsageDetailRow(stringResource(R.string.chat_message_usage_total_cached), total.cachedTokens.exact())
-        UsageDetailRow(stringResource(R.string.chat_message_usage_total_output), total.completionTokens.exact())
+        if (total.promptTokens > 0 || total.completionTokens > 0) {
+            UsageDetailRow(stringResource(R.string.chat_message_usage_total_input), total.promptTokens.exact())
+            if (total.cachedTokens > 0) UsageDetailRow(stringResource(R.string.chat_message_usage_total_cached), total.cachedTokens.exact())
+            UsageDetailRow(stringResource(R.string.chat_message_usage_total_output), total.completionTokens.exact())
+        } else {
+            UsageDetailRow("Token", "—")
+        }
         val settings = LocalSettings.current
         val priceOf = remember(settings.providers) { modelPriceLookup(settings) }
-        val billing = remember(message.modelId, message.cumulativeRequestCount, message.stepCount, total, priceOf) {
+        val billing = remember(message.modelId, message.cumulativeRequestCount, message.stepCount, message.billingRequests, total, priceOf) {
             replyUsageReadout(message, total, priceOf)
         }
         UsageDetailRow(stringResource(R.string.chat_conversation_token_cache_hit_rate), billing.cacheRate)
@@ -167,6 +213,14 @@ private fun UsageDetails(stats: NerdStats, contextLength: Int?, message: UIMessa
             stringResource(R.string.chat_message_usage_reply_cost),
             billing.cost ?: if (billing.noPrice) stringResource(R.string.chat_message_usage_price_missing) else "—",
         )
+        if (billing.higherRateRequests > 0) {
+            Text(stringResource(R.string.long_context_triggered, billing.higherRateRequests), style = MaterialTheme.typography.bodySmall)
+        }
+        if (billing.unpriced) {
+            Text(stringResource(R.string.long_context_unpriced), style = MaterialTheme.typography.bodySmall)
+        } else if (billing.incompleteRates) {
+            Text(stringResource(R.string.long_context_partial), style = MaterialTheme.typography.bodySmall)
+        }
         val readout = SpeedReadout.of(message, total)
         // 三审 P2：「速度」这一行只放纯吐字口径。上一版这里挂的是 headlineTps，
         // 而它会兜到响应速度 —— 于是行标签写着「速度」、印出来的却是含首字等待的数，
@@ -261,7 +315,6 @@ private fun ContextUsageBar(
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val settings = LocalSettings.current
-    val color = colorScheme.secondary.copy(alpha = 0.5f)
     val segments = listOf(
         UsageSegment(stringResource(R.string.chat_message_usage_cached), lastUsage.cachedTokens, colorScheme.primary),
         UsageSegment(
@@ -290,7 +343,7 @@ private fun ContextUsageBar(
             if (contextLength != null) {
                 val fraction = contextTokens.toFloat() / contextLength
                 Text(
-                    text = "${contextTokens.formatNumber()} / ${contextLength.formatNumber()} · ${(fraction * 100).toFixed(0)}%",
+                    text = "${contextTokens.formatNumber()} / ${contextLength.formatNumber()} · ${precisePercent(contextTokens, contextLength)}%",
                     color = if (fraction >= 0.9f) colorScheme.error else Color.Unspecified,
                 )
             } else {
@@ -353,23 +406,43 @@ private fun ContextUsageBar(
             // v269：续跑次数 —— 只在消息真的续跑过（次数 > 0）且设置开启时显示，
             // 正常回复不占任何位置；开关在 设置→显示→「显示续跑次数」。
             // v1007：同样从 segments.forEach 挪出来，否则有几段就重复几遍。
-            if (settings.displaySetting.showResumeCount && message.resumeCount > 0) {
-                StatsItem(
-                    icon = {
-                        Icon(
-                            imageVector = HugeIcons.Refresh01,
-                            contentDescription = "Resume count",
-                            tint = color,
-                            modifier = Modifier.size(12.dp)
-                        )
-                    },
-                    content = {
-                        Text(text = stringResource(R.string.chat_message_resume_count, message.resumeCount))
-                    }
-                )
+            message.visibleResumeCount(settings.displaySetting.showResumeCount)?.let { ResumeCountItem(it) }
+        }
+    }
+}
+
+internal fun UIMessage.visibleResumeCount(enabled: Boolean): Int? =
+    resumeCount.takeIf { enabled && role == MessageRole.ASSISTANT && it > 0 }
+
+@Composable
+private fun ResumeOnlyFooter(count: Int?, modifier: Modifier, color: Color) {
+    if (count == null) return
+    ProvideTextStyle(MaterialTheme.typography.labelSmall.copy(color = color)) {
+        CompositionLocalProvider(LocalContentColor provides color) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+                modifier = modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+            ) {
+                ResumeCountItem(count)
             }
         }
     }
+}
+
+@Composable
+private fun ResumeCountItem(count: Int) {
+    StatsItem(
+        icon = {
+            Icon(
+                imageVector = HugeIcons.Refresh01,
+                contentDescription = null,
+                tint = LocalContentColor.current,
+                modifier = Modifier.size(12.dp),
+            )
+        },
+        content = { Text(text = stringResource(R.string.chat_message_resume_count, count)) },
+    )
 }
 
 @Composable

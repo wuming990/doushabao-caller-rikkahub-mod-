@@ -677,6 +677,7 @@ object ChatboxImporter {
         is ProviderSetting.Grok -> "grok|${provider.id}"
         is ProviderSetting.GeminiOAuth -> "gemini_oauth|${provider.id}"
         is ProviderSetting.GeminiWeb -> "gemini_web|${provider.id}"
+        is ProviderSetting.AntigravityAcp -> "antigravity_acp|${provider.id}"
     }
 
     private fun ProviderSetting.providerTypeName(): String = when (this) {
@@ -688,6 +689,7 @@ object ChatboxImporter {
         is ProviderSetting.Grok -> "grok"
         is ProviderSetting.GeminiOAuth -> "gemini_oauth"
         is ProviderSetting.GeminiWeb -> "gemini_web"
+        is ProviderSetting.AntigravityAcp -> "antigravity_acp"
     }
 
     private fun String.toMessageRole(): MessageRole? = when (this) {

@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.datastore
 
+import me.rerere.tts.provider.TTSProviderSetting
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.mutablePreferencesOf
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -82,6 +83,19 @@ class SettingsFieldsTest {
         assertEquals(null, settings.memoryModelId)
         assertEquals(true, settings.dynamicColor)
         assertEquals(8080, settings.webServerPort)
+    }
+
+    @Test
+    fun `local reply compression defaults to off for old settings and survives a full write when enabled`() {
+        val preferences = mutablePreferencesOf(SettingsStore.ENABLE_AUTO_COMPRESS to true)
+        val oldSettings = preferences.toSettings()
+        assertFalse(oldSettings.preferLocalReplyCompression)
+        assertFalse(JsonInstant.decodeFromString(Settings.serializer(), "{}").preferLocalReplyCompression)
+
+        preferences.putSettings(oldSettings.copy(preferLocalReplyCompression = true))
+
+        assertEquals(true, preferences[SettingsStore.PREFER_LOCAL_REPLY_COMPRESSION])
+        assertEquals(true, preferences.toSettings().preferLocalReplyCompression)
     }
 
     @Test
@@ -174,6 +188,7 @@ private val SAMPLE = Settings(
     ocrModelId = id(5),
     ocrPrompt = "ocr",
     enableAutoCompress = true,
+    preferLocalReplyCompression = true,
     autoCompressThreshold = 0.9f,
     assistantId = id(20),
     providers = listOf(ProviderSetting.OpenAI(id = id(31), name = "Provider")),
@@ -190,7 +205,7 @@ private val SAMPLE = Settings(
     s3Config = S3Config(bucket = "backup"),
     uploadS3Config = S3Config(bucket = "upload"),
     mediaGenerationProviders = listOf(MediaGenerationProviderSetting.OpenAI(id = id(9))),
-    ttsProviders = DEFAULT_TTS_PROVIDERS.take(1),
+    ttsProviders = DEFAULT_TTS_PROVIDERS + TTSProviderSetting.OpenAI(id = id(23), name = "TTS"),
     selectedTTSProviderId = id(10),
     defaultTTSPlaybackSpeed = 1.5f,
     asrProviders = listOf(ASRProviderSetting.OpenAIRealtime(id = id(11))),
@@ -265,6 +280,7 @@ private val STORED_KEYS = setOf(
     "ocr_model",
     "ocr_prompt",
     "enable_auto_compress",
+    "prefer_local_reply_compression",
     "auto_compress_threshold",
     "providers",
     "select_assistant",

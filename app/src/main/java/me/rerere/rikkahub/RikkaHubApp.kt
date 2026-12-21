@@ -3,6 +3,7 @@ package me.rerere.rikkahub
 import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.ui.hooks.readStringPreference
+import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -119,7 +120,8 @@ class RikkaHubApp : Application() {
                 val privateDrafts = get<ChatDraftStore>()
                 privateDrafts.reconcileDeletions(repo::existsConversationById)
                 privateDrafts.pruneUnsaved { id ->
-                    repo.existsConversationById(id) || readStringPreference("lastConversationId") == id.toString()
+                    repo.existsConversationById(id) || readStringPreference("lastConversationId") == id.toString() ||
+                        (readBooleanPreference(IM_MODE_PREFERENCE, false) && privateDrafts.hasSavedDraft(id))
                 }
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (e: Exception) { Log.w(TAG, "Private draft cleanup unavailable", e) }
@@ -329,6 +331,21 @@ class RikkaHubApp : Application() {
             .setShowBadge(false)
             .build()
         notificationManager.createNotificationChannel(webServerChannel)
+
+        // v1074：恢复待处理任务前必须先注册这两个前台服务的通知渠道，否则系统可能终止应用。
+        val mediaCreationChannel = NotificationChannelCompat
+            .Builder(MEDIA_CREATION_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_DEFAULT)
+            .setName(getString(R.string.media_creation_title))
+            .build()
+        notificationManager.createNotificationChannel(mediaCreationChannel)
+
+        val memoryDreamChannel = NotificationChannelCompat
+            .Builder(MEMORY_DREAM_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_LOW)
+            .setName(getString(R.string.memory_dream_title))
+            .setVibrationEnabled(false)
+            .setShowBadge(false)
+            .build()
+        notificationManager.createNotificationChannel(memoryDreamChannel)
 
         val officialTransferChannel = NotificationChannelCompat
             .Builder(OFFICIAL_TRANSFER_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_LOW)

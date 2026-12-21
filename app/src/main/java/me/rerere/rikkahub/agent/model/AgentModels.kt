@@ -5,6 +5,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.time.Instant
+import me.rerere.ai.core.BillingRequest
 import kotlin.uuid.Uuid
 
 /**
@@ -258,6 +259,8 @@ data class AgentSpawnRequest(
      * 子代理才拿到写工具，且只能碰白名单内的路径。
      */
     val writablePaths: List<String> = emptyList(),
+    val imageIds: List<String> = emptyList(),
+    val imageScope: List<String>? = null,
 )
 
 /** 代理线程（独立于主会话的完整记录） */
@@ -303,6 +306,9 @@ data class AgentThread(
     val observedTurn: Int = 0,
     val collectedFrom: AgentThreadStatus? = null,
     val fileOrigin: String? = null, // local receipt, never from a provider or tool argument
+    // v1070: stable IDs only. Never URLs, byte arrays, model-supplied paths or transcript text.
+    val imageIds: List<String> = emptyList(),
+    val imageScope: List<String>? = null,
 ) {
     /** v236：是否已被授予写权限（白名单非空） */
     val canWrite: Boolean get() = writablePaths.any { it.isNotBlank() }
@@ -427,6 +433,7 @@ data class AgentUsageSnapshot(
     val requests: Int = 0,
     val cacheCoverage: me.rerere.ai.provider.AgentCacheCoverage? = null,
     val cacheOnly: Boolean = false,
+    val billingRequests: List<BillingRequest> = emptyList(),
 ) {
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
@@ -458,10 +465,20 @@ fun agentUsageSnapshotOf(modelId: String, messages: List<me.rerere.ai.ui.UIMessa
     var reasoning = 0L
     var requests = 0
     var reported = false
+    val billingRequests = mutableListOf<BillingRequest>()
     messages.forEach { message ->
-        val usage = message.cumulativeUsage ?: message.usage ?: return@forEach
-        if (usage.promptTokens <= 0 && usage.completionTokens <= 0 && usage.cachedTokens <= 0) return@forEach
+        val usage = message.cumulativeUsage ?: message.usage
+        val confirmed = message.cumulativeRequestCount?.takeIf { it > 0 }
+        if (usage == null || (usage.promptTokens <= 0 && usage.completionTokens <= 0 && usage.cachedTokens <= 0)) {
+            if (confirmed != null) {
+                reported = true
+                requests += confirmed
+                billingRequests.addAll(message.knownBillingRequests())
+            }
+            return@forEach
+        }
         reported = true
+        billingRequests.addAll(message.knownBillingRequests())
         prompt += usage.promptTokens
         completion += usage.completionTokens
         cached += usage.cachedTokens
@@ -476,6 +493,7 @@ fun agentUsageSnapshotOf(modelId: String, messages: List<me.rerere.ai.ui.UIMessa
         cachedTokens = cached,
         reasoningTokens = reasoning,
         requests = requests,
+        billingRequests = billingRequests.toList(),
     )
 }
 
@@ -493,6 +511,7 @@ data class AgentModelUsage(
     val reasoningTokens: Long = 0,
     val requests: Int = 0,
     val attempts: Int = 0,
+    val billingRequests: List<BillingRequest> = emptyList(),
 )
 
 /**
@@ -568,6 +587,7 @@ fun agentThreadUsageOf(events: List<AgentEvent>): Map<String, AgentThreadUsage> 
                         reasoningTokens = list.sumOf { it.reasoningTokens },
                         requests = list.sumOf { it.requests },
                         attempts = list.size,
+                        billingRequests = list.flatMap { it.billingRequests },
                     )
                 }
                 .sortedBy { it.modelId }
@@ -719,6 +739,8 @@ data class AgentPipelineStage(
      * 一次性指定、每一棒都能看到的背景资料。两者都有时报告排在后面（更近的事更重要）。
      */
     val contextSummary: String? = null,
+    val imageIds: List<String> = emptyList(),
+    val imageScope: List<String>? = null,
 )
 
 /** v236：流水线整体结果 */

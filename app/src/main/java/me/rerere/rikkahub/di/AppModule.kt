@@ -24,6 +24,7 @@ import me.rerere.rikkahub.utils.SoundEffectPlayer
 import me.rerere.rikkahub.utils.UpdateChecker
 import me.rerere.rikkahub.web.WebServerManager
 import me.rerere.tts.provider.TTSManager
+import org.koin.core.qualifier.named
 import org.koin.dsl.module
 
 val appModule = module {
@@ -173,7 +174,7 @@ val appModule = module {
             repository = get(),
             manager = get(),
             remoteFileStore = get(),
-            okHttpClient = get(),
+            okHttpClient = get(named("media-private")),
         )
     }
 

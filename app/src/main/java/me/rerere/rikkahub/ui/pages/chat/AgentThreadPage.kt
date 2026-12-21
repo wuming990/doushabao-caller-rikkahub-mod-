@@ -120,6 +120,21 @@ fun AgentThreadPage(
     val manager: AgentThreadManager = koinInject()
     val repository: AgentThreadRepository = koinInject()
     val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var resuming by remember(threadId) { mutableStateOf(false) }
+    fun startContinuation(switching: Boolean, start: suspend () -> AgentThread?) {
+        if (resuming) return
+        resuming = true
+        scope.launch {
+            try {
+                continuationFailure(switching, start)?.let { reason ->
+                    android.widget.Toast.makeText(context, reason, android.widget.Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                resuming = false
+            }
+        }
+    }
 
     val threads by manager.threadsFlow(conversationId).collectAsStateWithLifecycle(initialValue = emptyList())
     val thread = threads.firstOrNull { it.id == threadId }
@@ -555,6 +570,7 @@ fun AgentThreadPage(
                             // 现在一步：内部会自动停当前那次生成、保留已产出内容、换人接着写。
                             OutlinedButton(
                                 onClick = { latestTurnNumber?.let { switchOpenedForTurn = it; switchModelPicker.open() } },
+                                enabled = !resuming,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Text("换模型继续", maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -574,10 +590,11 @@ fun AgentThreadPage(
                             if (currentThread.canResume) {
                                 Button(
                                     onClick = {
-                                        scope.launch {
+                                        startContinuation(switching = false) {
                                             manager.resume(threadId, expectedTurn = currentThread.observedTurn)
                                         }
                                     },
+                                    enabled = !resuming,
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = MaterialTheme.colorScheme.tertiary,
                                     ),
@@ -598,6 +615,7 @@ fun AgentThreadPage(
                             if (currentThread.canResume) {
                                 OutlinedButton(
                                     onClick = { latestTurnNumber?.let { switchOpenedForTurn = it; switchModelPicker.open() } },
+                                    enabled = !resuming,
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Text("换模型继续", maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1024,12 +1042,29 @@ fun AgentThreadPage(
     ModelListSheet(
         state = switchModelPicker,
         onSelect = { model ->
-            scope.launch {
-                val expected = switchOpenedForTurn ?: return@launch
-                manager.switchModelAndResume(threadId, model.id.toString(), expectedTurn = expected)
+            val expected = switchOpenedForTurn
+            switchOpenedForTurn = null
+            startContinuation(switching = true) {
+                if (expected == null) null
+                else manager.switchModelAndResume(threadId, model.id.toString(), expectedTurn = expected)
             }
         },
     )
+}
+
+// v1073: don't swallow a rejected operation; never show raw request data in a toast.
+internal suspend fun continuationFailure(switching: Boolean, start: suspend () -> AgentThread?): String? = try {
+    when {
+        start() != null -> null
+        switching -> "未能换模型，请查看错误详情或刷新任务状态"
+        else -> "未能继续，任务正在收尾或状态已变化，请刷新后再试"
+    }
+} catch (e: CancellationException) {
+    throw e
+} catch (_: AgentLimitReachedException) {
+    "已达到同时运行的子代理数量，请等其他任务结束"
+} catch (_: Exception) {
+    "未确认是否启动，请先查看任务状态"
 }
 
 /** v1055：读的是已保存的各轮报告，不依赖本轮是否已有报告。 */
@@ -1151,6 +1186,7 @@ internal fun computeAgentUsageCost(
             // 一次模型尝试当作「一条」：与主对话那边每条回答算一条同一量级
             messageCount = item.attempts,
             requestCount = item.requests,
+            billingRequests = item.billingRequests,
         )
     },
     priceOf = priceOf,
@@ -1164,8 +1200,12 @@ internal fun computeAgentUsageCost(
  */
 internal fun agentUsageDetailText(usage: AgentThreadUsage, cost: ConversationCost?): String =
     buildString {
-        append("token 消耗：Σ ${formatTokenTotal(usage.totalTokens)}")
-        append("（↑${formatTokenTotal(usage.promptTokens)} ↓${formatTokenTotal(usage.completionTokens)}）")
+        if (usage.totalTokens == 0L && usage.requests > 0) {
+            append("token 消耗：—")
+        } else {
+            append("token 消耗：Σ ${formatTokenTotal(usage.totalTokens)}")
+            append("（↑${formatTokenTotal(usage.promptTokens)} ↓${formatTokenTotal(usage.completionTokens)}）")
+        }
         val trackedRate = agentCacheRateLabel(usage)
         if (trackedRate != null) append(" · 缓存命中率 $trackedRate")
         else if (usage.cachedTokens > 0 && usage.promptTokens > 0) {
@@ -1177,6 +1217,8 @@ internal fun agentUsageDetailText(usage: AgentThreadUsage, cost: ConversationCos
         append(" · ${usage.attempts} 次尝试 ${usage.requests} 次请求")
         if (cost != null && cost.hasAnyPrice) {
             append(" · 约 ${formatCost(cost.cost)}")
+            if (cost.higherRateRequests > 0) append(" · 长上下文 ${cost.higherRateRequests} 次")
+            if (cost.incompleteRates) append("（部分按原价）")
         }
         append("（点我看明细）")
     }

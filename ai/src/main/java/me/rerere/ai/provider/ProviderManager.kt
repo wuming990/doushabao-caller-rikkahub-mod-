@@ -71,6 +71,7 @@ class ProviderManager(
             is ProviderSetting.ChatGPT -> getProvider("chatgpt")
             // v323：Gemini 网页版（cookie 直连）
             is ProviderSetting.GeminiWeb -> getProvider("gemini_web")
+            is ProviderSetting.AntigravityAcp -> getProvider("antigravity_acp")
         } as Provider<T>
     }
 }

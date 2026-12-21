@@ -87,7 +87,7 @@ class V1034UpstreamMergeGuardTest {
 
     @Test
     fun `v1034 自动压缩必须走我们已有的两条压缩，不许另起官方那套`() {
-        assertTrue("没有跟随用户的压缩模式二选一", autoCompressBody.contains("settings.compressUseClassicMode"))
+        assertTrue("没有跟随用户的压缩模式二选一", autoCompressBody.contains("plan.classic") && autoCompressBody.contains("!plan.inPlace"))
         assertTrue("经典分支没走我们带用户原话保护的那条压缩",
             autoCompressBody.contains("startManualClassicCompression("))
         assertTrue("智能分支没走我们那条压缩", autoCompressBody.contains("startManualCompression("))
@@ -104,21 +104,24 @@ class V1034UpstreamMergeGuardTest {
     @Test
     fun `v1034 分派到两条压缩时必须把我们那些设置原样带过去`() {
         assertTrue("经典分支丢了「用户发言保护」",
-            autoCompressBody.contains("protectUserMessages = settings.compressClassicProtectUserMessages"))
+            autoCompressBody.contains("protectUserMessages = plan.protect"))
         assertTrue("智能分支丢了固定压缩模型来源",
-            autoCompressBody.contains("modelSource = CompressionModelSource.FIXED"))
+            autoCompressBody.contains("modelSource = plan.summaryModel()") &&
+                chatService.contains("AutoCompressModelSource.FIXED -> CompressionModelSource.FIXED") &&
+                chatService.contains("AutoCompressModelSource.CURRENT_CHAT -> CompressionModelSource.CURRENT_CHAT"))
     }
 
     @Test
     fun `v1034 阈值判据拿不到真实占用时绝不能压`() {
         val body = bodyOf(chatService, "private fun reachesAutoCompressThreshold", "阈值判据函数")
         assertTrue("缺「读不到占用就不压」的守卫", body.contains("contextTokens == null"))
-        assertTrue("缺「模型没声明窗口长度就不压」的守卫", body.contains("model.contextLength <= 0"))
-        assertTrue("阈值没跟随用户设置", body.contains("settings.autoCompressThreshold"))
+        assertTrue("仅原对话方式允许在回复后触发",body.contains("!plan.inPlace"))
+        assertTrue("只使用面板里同一个实际数字",body.contains("plan.reached(contextTokens, model)"))
+        assertFalse("不得再用比例触发", chatService.contains("model.contextLength * settings.autoCompressThreshold"))
     }
 
     @Test
-    fun `v1034 同一条回复只许试一次自动压缩`() {
+    fun `v1034 回复收尾不得重复投递同一压缩任务`() {
         assertTrue("缺 autoCompressedReplyId 去重：压缩失败会每轮反复重压",
             autoCompressBody.contains("reply.id == session.autoCompressedReplyId"))
         assertTrue("没有把这条回复登记为已试过", autoCompressBody.contains("session.autoCompressedReplyId = reply.id"))
@@ -171,7 +174,7 @@ class V1034UpstreamMergeGuardTest {
             .lineSequence().take(6).joinToString("\n")
         assertTrue(
             "钩子没先看 enableAutoCompress 开关：关掉开关也照压，等于凭空加戏",
-            hook.contains("if (!settings.enableAutoCompress) return@pause false"),
+            hook.contains("if (!plan.during) return@pause false"),
         )
     }
 
@@ -190,7 +193,8 @@ class V1034UpstreamMergeGuardTest {
         assertTrue("缺少 midTurnPaused 判据的 break —— 没有出口就是死循环",
             chatService.contains("if (!midTurnPaused) break"))
         assertTrue("续写时必须重新取压缩后的最新历史",
-            chatService.contains("generationMessages = getConversationFlow(conversationId).value.currentMessages"))
+            chatService.contains("val current = getConversationFlow(conversationId).value") &&
+                chatService.contains("generationMessages = current.resumeToolHistory(generationMessages, checkNotNull(batchReply), compressed)"))
         assertTrue("循环开头必须重置暂停标记，否则第二轮起会永远停在「已暂停」状态",
             chatService.contains("            while (true) {\n                midTurnPaused = false"))
     }
@@ -198,11 +202,11 @@ class V1034UpstreamMergeGuardTest {
     @Test
     fun `v1034 中途压缩必须跟随智能经典二选一且不删除已有消息`() {
         val body = bodyOf(chatService, "private suspend fun compressDuringActiveReply(", "中途压缩执行入口")
-        assertTrue("中途压缩不能替用户固定选经典", body.contains("if (settings.compressUseClassicMode)"))
+        assertTrue("中途压缩不能替用户固定选经典", body.contains("if (plan.classic)") && body.contains("check(plan.during)"))
         assertTrue("经典分支必须仍使用原有经典压缩", body.contains("compressConversationClassic("))
         assertTrue("智能分支必须复用原有智能摘要算法", body.contains("compressConversation("))
         assertTrue("智能分支只能取摘要结果，不许替换正在生成的历史", body.contains("checkpointResult ="))
-        assertTrue("两条路线最终都只插入检查点", body.contains("session.compressClassicHistory("))
+        assertTrue("中途智能只插可恢复卡片，不能拼平原话", body.contains("session.commitSmartCard(") && body.contains("during = true") && !body.contains("nodes.joinToString"))
         assertFalse("中途不应另开异步手动压缩任务", body.contains("startManualCompression("))
         assertTrue("生成任务内部必须显式豁免生成中守卫", body.contains("allowWhileGenerating = true"))
     }
@@ -224,7 +228,7 @@ class V1034UpstreamMergeGuardTest {
         val collectBody = chatService.substring(collectStart, collectEnd)
         assertFalse("工具结果尚未收完时不许压缩", collectBody.contains("compressDuringActiveReply("))
         val drain = chatService.indexOf("if (!midTurnPaused) break", collectStart)
-        val execute = chatService.indexOf("compressDuringActiveReply(conversationId, settings)", collectStart)
+        val execute = chatService.indexOf("compressDuringActiveReply(conversationId, settings, expected)", collectStart)
         assertTrue("暂停判据必须在collect闭合后", drain > collectEnd)
         assertTrue("压缩调用必须在collect闭合并确认暂停之后", execute > drain)
         assertTrue("失败仍要明确显示原因", chatService.substring(drain, execute + 1000).contains("error_title_auto_compress"))
@@ -242,11 +246,23 @@ class V1034UpstreamMergeGuardTest {
     @Test
     fun `v1034 中途压缩必须有防来回压的判据`() {
         val hook = chatService.substring(chatService.indexOf("pauseAfterTools = pause@"))
-            .lineSequence().take(20).joinToString("\n")
-        assertTrue("缺「同一条回复只试一次」", hook.contains("session.autoCompressedReplyId"))
+            .substringBefore("stripGroupToolParts = true")
+        assertTrue("已保存的回复不得重复压缩", hook.contains("session.autoCompressedReplyId"))
+        assertTrue("每批工具结束时重新读取当前设置", hook.contains("settingsStore.settingsFlow.value") &&
+            hook.contains("live.autoPlanFor(current)"))
+        assertTrue("不得在发出请求前直接判定压缩成功", !hook.contains("session.autoCompressedReplyId ="))
+        assertTrue("失败后只允许按新进展重新判断，收尾也必须遵守同一份失败记录",
+            hook.contains("session.compressionFailures.permits") && autoCompressBody.contains("session.compressionFailures.permits"))
         assertTrue("缺「压缩后新开的那段只走一步就又到阈值 ⇒ 本轮不再压」——摘要本身超长时会来回压",
             hook.contains("afterMidTurnCompression && (message.stepCount ?: 0) <= 1"))
-        assertTrue("重新生成较早消息时不许压（后面还挂着别的节点）", hook.contains("if (messageRange != null) return@pause false"))
+        // v1078: this check used to reject even a retry of the last answer. Exercise both cases.
+        val tail = me.rerere.rikkahub.data.model.MessageNode.of(me.rerere.ai.ui.UIMessage.assistant("old"))
+        val history = me.rerere.rikkahub.data.model.Conversation.ofId(kotlin.uuid.Uuid.random(), messages = listOf(tail))
+        val later = history.copy(messageNodes = history.messageNodes +
+            me.rerere.rikkahub.data.model.MessageNode.of(me.rerere.ai.ui.UIMessage.user("later")))
+        assertTrue("重答末条应允许压缩", history.allowsToolCompression(0 until 0, tail.id))
+        assertFalse("重新生成较早消息时不许压（后面还挂着别的节点）", later.allowsToolCompression(0 until 0, tail.id))
+        assertTrue("工具批次必须区分末条与旧消息", hook.contains("!conversation.allowsToolCompression(messageRange, targetNode)"))
     }
 
     @Test
@@ -273,11 +289,17 @@ class V1034UpstreamMergeGuardTest {
     }
 
     @Test
-    fun `v1034 设置页开关必须真读写这两个字段`() {
-        assertTrue("开关没绑到 enableAutoCompress", generalPage.contains("checked = settings.enableAutoCompress"))
-        assertTrue("开关没写回 enableAutoCompress", generalPage.contains("copy(enableAutoCompress = it)"))
-        assertTrue("阈值滑条没用官方同一区间常量（读写夹值与界面必须同一个来源）",
-            generalPage.contains("valueRange = AUTO_COMPRESS_THRESHOLD_RANGE"))
+    fun `v1076 加号是唯一自动压缩入口但旧设置必须保留读取`() {
+        val picker=source("app/src/main/java/me/rerere/rikkahub/ui/components/ai/FilesPicker.kt")
+        val plan=source("app/src/main/java/me/rerere/rikkahub/data/model/AutoPlan.kt")
+        assertFalse(generalPage.contains("settings.enableAutoCompress"))
+        assertFalse(generalPage.contains("settings.autoCompressThreshold"))
+        assertFalse(generalPage.contains("settings.preferLocalReplyCompression"))
+        assertTrue(picker.contains("Switch(checked = plan.enabled") && picker.contains("editAutoPlan(assistant.id"))
+        assertTrue(picker.contains("it.copy(tokens=number)") && picker.contains("it.copy(fork=fork)"))
+        assertTrue(picker.contains("it.copy(afterReplyOnly=!during)") && picker.contains("it.copy(classic=!smart)"))
+        assertTrue(plan.contains("enabled && fork") && plan.contains("enabled && !fork"))
+        assertTrue(prefs.contains(".adoptAutoPlans()"))
     }
 
     @Test
@@ -304,24 +326,24 @@ class V1034UpstreamMergeGuardTest {
         // v1038：新增RT/JSON导入，继续递增覆盖安装版本。
         // v1039：Codex 模型目录与子代理外层用量，递增覆盖安装版本。
         // v1040：子代理共享思考等级，递增覆盖安装版本。
-        assertTrue("versionCode 必须升到 1060", gradle.lineSequence().any { it.trim() == "versionCode = 1060" })
-        assertTrue("versionName 必须是 3.3.4-mod56", gradle.lineSequence().any { it.trim() == "versionName = \"3.3.4-mod56\"" })
+        assertTrue("versionCode 必须升到 1079", gradle.lineSequence().any { it.trim() == "versionCode = 1079" })
+        assertTrue("versionName 必须是 3.4.0-mod75", gradle.lineSequence().any { it.trim() == "versionName = \"3.4.0-mod75\"" })
         assertTrue("applicationId 不许变（与官方共存、可覆盖安装的前提）",
             gradle.contains("applicationId = \"me.rerere.rikkahub.mod\""))
     }
 
     @Test
-    fun `v1034 数据库版本保持 34 与 3`() {
-        assertTrue("AppDatabase 必须 34（v1041 用户授权 32→34）",
-            source("app/src/main/java/me/rerere/rikkahub/data/db/AppDatabase.kt").contains("version = 34,"))
+    fun `v1034 数据库版本保持 35 与 3`() {
+        assertTrue("AppDatabase 必须 35（v1041 用户授权 32→34）",
+            source("app/src/main/java/me/rerere/rikkahub/data/db/AppDatabase.kt").contains("version = 35,"))
         assertTrue("AgentDatabase 必须 3",
             source("app/src/main/java/me/rerere/rikkahub/agent/db/AgentDatabase.kt").contains("version = 3,"))
     }
 
     @Test
-    fun `v1034 GPT思考卡片必须与上游3_3_1逐字节一致`() {
-        val upstream = File(repoRoot, "../rikkahub-3.3.4/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessageCot.kt")
-        assumeTrue("本机没有官方 3.3.4 基线，跳过（该检查要求基线目录在旁边）", upstream.exists())
+    fun `v1034 GPT思考卡片必须与上游3_4_0逐字节一致`() {
+        val upstream = File(repoRoot, "../rikkahub-3.4.0/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessageCot.kt")
+        assumeTrue("本机没有官方 3.4.0 基线，跳过（该检查要求基线目录在旁边）", upstream.exists())
         val ours = File(repoRoot, "app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessageCot.kt")
         assertTrue("红线：思考卡片不许我们自己动", ours.readBytes().contentEquals(upstream.readBytes()))
     }
@@ -364,8 +386,8 @@ class V1034UpstreamMergeGuardTest {
         val resultBranch = smart.substring(resultStart, normalStart)
         assertTrue(resultBranch.contains("checkpointResult(newMessageNodes)"))
         assertFalse("结果回调不能写数据库", resultBranch.contains("saveConversation("))
-        assertFalse("结果回调不能替换手动历史", resultBranch.contains("commitManualSmartCompression("))
-        assertTrue("普通智能模式的原提交仍须保留", smart.substring(normalStart).contains("commitManualSmartCompression("))
+        assertFalse("结果回调不能替换手动历史", resultBranch.contains("session.commitSmartCard("))
+        assertTrue("手动智能压缩必须保留原文", smart.substring(normalStart).contains("session.commitSmartCard("))
         assertTrue("自动分叉的原提交仍须保留", smart.substring(normalStart).contains("saveConversation("))
     }
 }

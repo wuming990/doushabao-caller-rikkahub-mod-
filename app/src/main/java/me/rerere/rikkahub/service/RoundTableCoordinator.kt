@@ -52,9 +52,16 @@ internal class RoundTableCoordinator(
      * 让模型从中断处接着写；成功写入完整结果后清除。
      * 重试 / 换模型属于「从头重跑」，会显式清掉它。
      */
-    private val continuePrefixes = ConcurrentHashMap<String, String>()
+    private val continuePrefixes = ConcurrentHashMap<String, Pair<String, kotlin.uuid.Uuid?>>()
 
-    fun resultOf(seatId: String): UIMessage? = results[seatId]
+    private fun prefixFor(seat: RoundTableSeat) =
+        continuePrefixes[seat.seatId]?.takeIf { it.second == seat.modelId }?.first
+
+    // v1066: Replace changes the seat before its command can be consumed. If force-stop wins,
+    // never offer the former model's proposal as the new model's result.
+    fun resultOf(seatId: String): UIMessage? = results[seatId]?.takeIf { result ->
+        result.modelId == null || result.modelId == run.seat(seatId)?.modelId
+    }
 
     /**
      * 这一组座位里可以送去拍板的材料（按座位顺序）。
@@ -65,7 +72,7 @@ internal class RoundTableCoordinator(
     fun usableResults(seatIds: List<String>): List<Pair<RoundTableSeat, UIMessage>> =
         run.snapshot().seats
             .filter { it.seatId in seatIds && it.includeInSummary }
-            .mapNotNull { seat -> results[seat.seatId]?.let { seat to it } }
+            .mapNotNull { seat -> resultOf(seat.seatId)?.let { seat to it } }
 
     /**
      * v313：这些座位里**真的留有内容**的位置 id，**不看**「算不算进结论」开关。
@@ -77,7 +84,7 @@ internal class RoundTableCoordinator(
     fun seatIdsWithResults(seatIds: List<String>): Set<String> =
         run.snapshot().seats
             .filter { it.seatId in seatIds }
-            .filter { results[it.seatId]?.toText()?.isNotBlank() == true }
+            .filter { resultOf(it.seatId) != null && results[it.seatId]?.toText()?.isNotBlank() == true }
             .map { it.seatId }
             .toSet()
 
@@ -179,7 +186,7 @@ internal class RoundTableCoordinator(
             callbacks.onStateChanged()
 
             // v223：续跑时把已产出内容带进去，让模型接着写而不是从头再来
-            val continueFrom = continuePrefixes[seatId]
+            val continueFrom = prefixFor(current)
 
             // v239：生成协程交给 RoundTableRun 的独立作用域跑，调度协程只负责等它。
             //
@@ -203,6 +210,10 @@ internal class RoundTableCoordinator(
             }
             val result = try {
                 awaitAttemptOrCommand(seatId, deferred)
+            } catch (cancelled: CancellationException) {
+                // v1066: the request has its own scope. Do not unregister a live orphan.
+                deferred.cancel(RoundTableSeatCancellation(seatId))
+                throw cancelled
             } finally {
                 run.clearAttemptJob(seatId, deferred)
             }
@@ -314,8 +325,18 @@ internal class RoundTableCoordinator(
      * 座位状态由调用方（ChatService 的强制通道）先就地改掉，界面立刻有反应；
      * 这里只负责事后把半截内容或说明页落进对话，写页面慢一点不影响用户看到状态变化。
      */
-    suspend fun writeForcedSettleNotice(seatId: String, skipped: Boolean) {
+    suspend fun writeForcedSettleNotice(seatId: String, skipped: Boolean) =
+        writeForcedSettleNotice(seatId, skipped, run.seat(seatId)?.attempt)
+
+    suspend fun writeForcedSettleNotice(seatId: String, skipped: Boolean, expectedAttempt: Int?) {
         val seat = run.seat(seatId) ?: return
+        if (expectedAttempt != null && seat.attempt != expectedAttempt) return
+        if (results[seatId]?.modelId?.let { it != seat.modelId } == true) {
+            results.computeIfPresent(seatId) { _, prior ->
+                if (run.isCurrentAttempt(seatId, seat.attempt) && prior.modelId != seat.modelId) null else prior
+            }
+        }
+        if (seat.status != if (skipped) RoundTableSeatStatus.SKIPPED else RoundTableSeatStatus.STOPPED) return
         if (skipped) {
             // 跳过 = 彻底放弃这个位置，不保留半截内容
             results.remove(seatId)
@@ -323,8 +344,11 @@ internal class RoundTableCoordinator(
         } else {
             // 停止 = 把已经吐出来的半截内容留成一页，用户花的钱不白费
             val partial = callbacks.writePartialResult(seat, RoundTableSeatNotice.Stopped)
+            if (!run.isCurrentAttempt(seatId, seat.attempt)) return
             if (partial != null) {
-                results[seatId] = partial
+                results.compute(seatId) { _, current ->
+                    if (run.isCurrentAttempt(seatId, seat.attempt)) partial else current
+                }
             } else {
                 callbacks.writeNotice(seat, RoundTableSeatNotice.Stopped)
             }
@@ -340,11 +364,15 @@ internal class RoundTableCoordinator(
                 // v215：停止 = 先别跑了，但把已经吐出来的半截内容留成一页给用户看。
                 // 默认不算进结论（markStopped 会置 includeInSummary=false），用户可手动勾回。
                 val partial = callbacks.writePartialResult(seat, RoundTableSeatNotice.Stopped)
+                if (!run.isCurrentAttempt(seatId, seat.attempt)) return false
                 if (partial != null) {
-                    results[seatId] = partial
+                    results.compute(seatId) { _, current ->
+                        if (run.isCurrentAttempt(seatId, seat.attempt)) partial else current
+                    }
                 } else {
                     callbacks.writeNotice(seat, RoundTableSeatNotice.Stopped)
                 }
+                if (!run.isCurrentAttempt(seatId, seat.attempt)) return false
                 run.markStopped(seatId)
                 callbacks.onStateChanged()
                 true
@@ -376,9 +404,9 @@ internal class RoundTableCoordinator(
                 // v223：续跑 = 保留已产出内容，让模型从中断处接着写。
                 // 与重试/换人的根本区别：绝不清空 results，也不丢弃半截内容。
                 val prefix = callbacks.partialTextOf(seat).trim().takeIf { it.isNotBlank() }
-                    ?: results[seatId]?.toText()?.trim()?.takeIf { it.isNotBlank() }
+                    ?: resultOf(seatId)?.toText()?.trim()?.takeIf { it.isNotBlank() }
                 if (prefix != null) {
-                    continuePrefixes[seatId] = prefix
+                    continuePrefixes[seatId] = prefix to seat.modelId
                 }
                 callbacks.onStateChanged()
                 false
@@ -419,7 +447,7 @@ internal class RoundTableCoordinator(
         // v276：优先取 Callbacks（ChatService 侧）的流式快照；没有实时快照时回退到
         // Coordinator 自己保存的 results，避免「没有流式快照」时丢掉已产出内容从头续跑。
         val partialRaw = callbacks.partialTextOf(seat).takeIf { it.isNotBlank() }
-            ?: results[seatId]?.toText()?.takeIf { it.isNotBlank() }
+            ?: resultOf(seatId)?.toText()?.takeIf { it.isNotBlank() }
         val partial = (partialRaw ?: "").trim()
         val verdict = RoundTableAutoContinuePolicy.evaluate(
             seat = seat,
@@ -431,7 +459,7 @@ internal class RoundTableCoordinator(
         if (!run.prepareAutoContinue(seatId)) return false
         // 有半截内容才带前缀；卡死且一个字都没吐出来时等于重来一次
         if (partial.isNotBlank()) {
-            continuePrefixes[seatId] = partial
+            continuePrefixes[seatId] = partial to seat.modelId
         }
         val armed = run.seat(seatId) ?: seat
         callbacks.writeNotice(
@@ -457,7 +485,7 @@ internal class RoundTableCoordinator(
         val verdict = RoundTableValidity.evaluate(seat.role, text)
         // v276：这次尝试的续跑前缀。有前缀时，按「新增文字」判定与记字数，
         // 旧前缀是上一次尝试的产出，不能算成这一轮新模型的成果。
-        val continuationPrefix = continuePrefixes[seatId]
+        val continuationPrefix = prefixFor(seat)
         val chars = if (continuationPrefix.isNullOrBlank()) {
             text.length
         } else {
@@ -484,6 +512,7 @@ internal class RoundTableCoordinator(
         val truncated = RoundTableFinishReason.isTruncated(finishReason) || silentlyTruncated
 
         callbacks.writeResult(seat, attempt, message, verdict, truncated)
+        if (!run.isCurrentAttempt(seatId, attempt)) return false
         results[seatId] = message
         // 已经拿到完整落库结果，续跑前缀不再需要
         continuePrefixes.remove(seatId)

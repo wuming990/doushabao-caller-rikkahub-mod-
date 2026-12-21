@@ -1,6 +1,12 @@
 package me.rerere.rikkahub.ui.components.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,6 +24,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardColors
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -31,11 +38,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastForEachIndexed
 import me.rerere.hugeicons.HugeIcons
@@ -45,6 +55,7 @@ import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.datastore.ChainOfThoughtStyle
 
 /**
  * 以时间线/步骤卡片的形式展示一组思考过程。
@@ -82,104 +93,219 @@ fun <T> ChainOfThought(
     fullyCollapsible: Boolean = false,
     previewTail: Boolean = false,
     minVisibleTailCount: Int = 0,
+    style: ChainOfThoughtStyle = ChainOfThoughtStyle.CARD,
+    collapsedSummary: (@Composable () -> Unit)? = null,
     content: @Composable ChainOfThoughtScope.(T) -> Unit
 ) {
     var expanded by remember { mutableStateOf(false) }
     // v306：fullyCollapsible 时只要步骤非空就可折叠（单步也能收起来）；
     // 关闭时保持官方行为（超过 collapsedVisibleCount 步才可折叠）。
     val canCollapse = if (fullyCollapsible) steps.isNotEmpty() else steps.size > collapsedVisibleCount
-    val shouldFillCollapseControlWidth = expanded || !collapsedAdaptiveWidth
+    // v307：可见性规则收口到纯函数 visibleThinkingSteps（真单测 ThinkingCardVisibilityTest），
+    // 组件里不再内联 if/else —— 免得以后「什么时候该显示」的判断在两处走偏。
+    val pinnedSteps = visibleThinkingSteps(
+        steps = steps,
+        expanded = false,
+        canCollapse = canCollapse,
+        fullyCollapsible = fullyCollapsible,
+        previewTail = previewTail,
+        minVisibleTailCount = minVisibleTailCount,
+        collapsedVisibleCount = collapsedVisibleCount,
+    )
+    val visibleSteps = if (expanded) steps else pinnedSteps
 
-    Card(
-        modifier = modifier,
-        colors = cardColors,
-        shape = RoundedCornerShape(20.dp),
-    ) {
-        Column(
-            modifier = Modifier
-                .padding(horizontal = 12.dp, vertical = 4.dp)
-                .animateContentSize(
-                    animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec()
-                ),
-        ) {
-            // v307：可见性规则收口到纯函数 visibleThinkingSteps（真单测 ThinkingCardVisibilityTest），
-            // 组件里不再内联 if/else —— 免得以后「什么时候该显示」的判断在两处走偏。
-            val visibleSteps = visibleThinkingSteps(
-                steps = steps,
+    val summary = collapsedSummary.takeIf { style == ChainOfThoughtStyle.TEXT }
+
+    val body: @Composable () -> Unit = {
+        // 显示展开/折叠按钮（统一在顶部）
+        if (summary != null) {
+            ChainOfThoughtSummaryHeader(
                 expanded = expanded,
-                canCollapse = canCollapse,
-                fullyCollapsible = fullyCollapsible,
-                previewTail = previewTail,
-                minVisibleTailCount = minVisibleTailCount,
-                collapsedVisibleCount = collapsedVisibleCount,
+                // 所有步骤都已经露在外面（如第一步就在等待审批）时，没有可展开的内容
+                onClick = if (canCollapse) {
+                    { expanded = !expanded }
+                } else {
+                    null
+                },
+                summary = summary,
             )
+        } else if (canCollapse) {
+            ChainOfThoughtCollapseControl(
+                expanded = expanded,
+                hiddenCount = if (fullyCollapsible) steps.size else steps.size - collapsedVisibleCount,
+                showAll = fullyCollapsible,
+                fillMaxWidth = style == ChainOfThoughtStyle.TEXT || expanded || !collapsedAdaptiveWidth,
+                iconColumnWidth = style.iconColumnWidth,
+                onClick = { expanded = !expanded },
+            )
+        }
 
-            // 显示展开/折叠按钮（统一在顶部）
-            if (canCollapse) {
-                Row(
-                    modifier = Modifier
-                        .then(
-                            if (shouldFillCollapseControlWidth) {
-                                Modifier.fillMaxWidth()
-                            } else {
-                                Modifier
-                            }
-                        )
-                        .clip(MaterialTheme.shapes.small)
-                        .clickable { expanded = !expanded }
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    // 左侧：图标区域（24.dp，和步骤图标对齐）
-                    Box(
-                        modifier = Modifier.width(24.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-
-                    // 右侧：文字区域（8.dp 间距后开始，和步骤 label 对齐）
-                    Text(
-                        modifier = Modifier.padding(start = 8.dp),
-                        text = if (expanded) {
-                            stringResource(R.string.chain_of_thought_collapse)
-                        } else if (fullyCollapsible) {
-                            stringResource(R.string.chain_of_thought_show_all_steps, steps.size)
-                        } else {
-                            stringResource(
-                                R.string.chain_of_thought_show_more_steps,
-                                steps.size - collapsedVisibleCount
-                            )
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-            }
-
-            val lineColor = MaterialTheme.colorScheme.outlineVariant
-            // 每个步骤只绘制自己的连线分段并在节点处留空，
-            // 避免使用离屏合成 + BlendMode.Clear（离屏层过大时部分设备会退化，节点区域被清成黑块）。
+        val lineColor = MaterialTheme.colorScheme.outlineVariant
+        // 每个步骤只绘制自己的连线分段并在节点处留空，
+        // 避免使用离屏合成 + BlendMode.Clear（离屏层过大时部分设备会退化，节点区域被清成黑块）。
+        val stepList: @Composable (List<T>) -> Unit = { items ->
             Column {
-                visibleSteps.fastForEachIndexed { index, step ->
+                items.fastForEachIndexed { index, step ->
                     val isFirst = index == 0
-                    val isLast = index == visibleSteps.lastIndex
-                    val scope = remember(isFirst, isLast, lineColor) {
+                    val isLast = index == items.lastIndex
+                    val scope = remember(isFirst, isLast, lineColor, style) {
                         ChainOfThoughtScopeImpl(
                             isFirst = isFirst,
                             isLast = isLast,
                             lineColor = lineColor,
+                            style = style,
                         )
                     }
                     scope.content(step)
                 }
             }
         }
+
+        when (style) {
+            ChainOfThoughtStyle.CARD -> stepList(visibleSteps)
+
+            // 文本样式：被折叠的步骤带展开/收起动画，始终可见的尾部步骤（如等待审批）跟在后面
+            ChainOfThoughtStyle.TEXT -> {
+                val hiddenSteps = steps.dropLast(pinnedSteps.size)
+                AnimatedVisibility(
+                    visible = expanded && hiddenSteps.isNotEmpty(),
+                    enter = expandVertically(
+                        animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+                        expandFrom = Alignment.Top,
+                    ) + fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()),
+                    exit = shrinkVertically(
+                        animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+                        shrinkTowards = Alignment.Top,
+                    ) + fadeOut(MaterialTheme.motionScheme.defaultEffectsSpec()),
+                ) {
+                    stepList(hiddenSteps)
+                }
+                stepList(pinnedSteps)
+            }
+        }
+    }
+
+    when (style) {
+        ChainOfThoughtStyle.CARD -> Card(
+            modifier = modifier,
+            colors = cardColors,
+            shape = RoundedCornerShape(20.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .animateContentSize(
+                        animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec()
+                    ),
+            ) {
+                body()
+            }
+        }
+
+        // 文本样式没有容器，步骤直接平铺在消息流里；尺寸变化由各处的 AnimatedVisibility / AnimatedContent 负责
+        ChainOfThoughtStyle.TEXT -> Column(modifier = modifier) {
+            body()
+        }
+    }
+}
+
+// 图标列宽度，折叠控制条、步骤图标和展开内容的缩进都按它对齐
+private val ChainOfThoughtStyle.iconColumnWidth
+    get() = when (this) {
+        ChainOfThoughtStyle.CARD -> 24.dp
+        ChainOfThoughtStyle.TEXT -> 20.dp
+    }
+
+/**
+ * 文本样式的摘要行：摘要文字 + 紧跟的箭头，整行点击展开/收起整组步骤。
+ * [onClick] 为 null 时没有可展开的步骤，不显示箭头也不响应点击。
+ */
+@Composable
+private fun ChainOfThoughtSummaryHeader(
+    expanded: Boolean,
+    onClick: (() -> Unit)?,
+    summary: @Composable () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.small)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(vertical = 4.dp)
+            .padding(end = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(modifier = Modifier.weight(1f, fill = false)) {
+            summary()
+        }
+        if (onClick != null) {
+            RotatingChevron(expanded = expanded)
+        }
+    }
+}
+
+/** 文本样式的箭头：收起时朝右，展开时旋转到朝下 */
+@Composable
+private fun RotatingChevron(expanded: Boolean) {
+    val rotation by animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+    )
+    Icon(
+        imageVector = HugeIcons.ArrowRight01,
+        contentDescription = null,
+        modifier = Modifier
+            .size(14.dp)
+            .rotate(rotation),
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun ChainOfThoughtCollapseControl(
+    expanded: Boolean,
+    hiddenCount: Int,
+    showAll: Boolean,
+    fillMaxWidth: Boolean,
+    iconColumnWidth: Dp,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .then(if (fillMaxWidth) Modifier.fillMaxWidth() else Modifier)
+            .clip(MaterialTheme.shapes.small)
+            .clickable(onClick = onClick)
+            .padding(vertical = 4.dp)
+            .padding(end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // 左侧：图标区域，和步骤图标对齐
+        Box(
+            modifier = Modifier.width(iconColumnWidth),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.primary,
+            )
+        }
+
+        // 右侧：文字区域（8.dp 间距后开始，和步骤 label 对齐）
+        Text(
+            modifier = Modifier.padding(start = 8.dp),
+            text = if (expanded) {
+                stringResource(R.string.chain_of_thought_collapse)
+            } else if (showAll) {
+                stringResource(R.string.chain_of_thought_show_all_steps, hiddenCount)
+            } else {
+                stringResource(R.string.chain_of_thought_show_more_steps, hiddenCount)
+            },
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+        )
     }
 }
 
@@ -190,6 +316,9 @@ fun <T> ChainOfThought(
  * 并复用统一的时间线布局与交互行为。
  */
 interface ChainOfThoughtScope {
+    /** 当前展示样式，步骤组件据此选择文字样式和颜色，见 [stepLabelTextStyle] 等辅助函数 */
+    val style: ChainOfThoughtStyle
+
     /**
      * 声明一个非受控步骤，由组件内部管理展开/折叠状态。
      *
@@ -239,10 +368,71 @@ interface ChainOfThoughtScope {
     )
 }
 
+/** 步骤标题的文字样式：卡片样式为加粗的 titleSmall，文本样式为常规字重的 bodyMedium */
+val ChainOfThoughtScope.stepLabelTextStyle: TextStyle
+    @Composable get() = when (style) {
+        ChainOfThoughtStyle.CARD -> MaterialTheme.typography.titleSmall
+        ChainOfThoughtStyle.TEXT -> MaterialTheme.typography.bodyMedium
+    }
+
+/** 步骤标题的最大行数，文本样式只显示一行 */
+val ChainOfThoughtScope.stepLabelMaxLines: Int
+    get() = when (style) {
+        ChainOfThoughtStyle.CARD -> 2
+        ChainOfThoughtStyle.TEXT -> 1
+    }
+
+/**
+ * 步骤标题及附加信息的颜色。
+ *
+ * @param failed 步骤是否失败；只有文本样式会显示为红色
+ */
+@Composable
+fun ChainOfThoughtScope.stepLabelColor(failed: Boolean = false): Color = when (style) {
+    ChainOfThoughtStyle.CARD -> MaterialTheme.colorScheme.secondary
+    ChainOfThoughtStyle.TEXT -> if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+}
+
+/**
+ * 步骤图标的着色。
+ *
+ * @param cardTint 卡片样式下使用的颜色
+ * @param failed 步骤是否失败；只有文本样式会显示为红色
+ */
+@Composable
+fun ChainOfThoughtScope.stepIconTint(
+    cardTint: Color = LocalContentColor.current.copy(alpha = 0.7f),
+    failed: Boolean = false,
+): Color = when (style) {
+    ChainOfThoughtStyle.CARD -> cardTint
+    ChainOfThoughtStyle.TEXT -> if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+}
+
+/**
+ * 步骤展开内容的底块：文本样式没有卡片衬底，纯文本内容放进浅色圆角块里和正文区分开；
+ * 卡片样式直接展示内容。自带底块的内容（代码、diff 等）不需要再包一层。
+ */
+@Composable
+fun ChainOfThoughtScope.StepContentBlock(content: @Composable () -> Unit) {
+    when (style) {
+        ChainOfThoughtStyle.CARD -> content()
+        ChainOfThoughtStyle.TEXT -> Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(MaterialTheme.shapes.medium)
+                .background(MaterialTheme.colorScheme.surfaceContainer)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+        ) {
+            content()
+        }
+    }
+}
+
 private class ChainOfThoughtScopeImpl(
     private val isFirst: Boolean,
     private val isLast: Boolean,
     private val lineColor: Color,
+    override val style: ChainOfThoughtStyle,
 ) : ChainOfThoughtScope {
     @Composable
     override fun ChainOfThoughtStep(
@@ -294,6 +484,152 @@ private class ChainOfThoughtScopeImpl(
 
     @Composable
     private fun ChainOfThoughtStepContent(
+        icon: @Composable (() -> Unit)?,
+        label: @Composable (() -> Unit),
+        extra: @Composable (() -> Unit)?,
+        onClick: (() -> Unit)?,
+        collapsedAdaptiveWidth: Boolean,
+        expanded: Boolean,
+        onExpandedChange: (Boolean) -> Unit,
+        contentVisible: Boolean,
+        content: @Composable (() -> Unit)?
+    ) {
+        when (style) {
+            ChainOfThoughtStyle.CARD -> CardStepContent(
+                icon = icon,
+                label = label,
+                extra = extra,
+                onClick = onClick,
+                collapsedAdaptiveWidth = collapsedAdaptiveWidth,
+                expanded = expanded,
+                onExpandedChange = onExpandedChange,
+                contentVisible = contentVisible,
+                content = content,
+            )
+
+            ChainOfThoughtStyle.TEXT -> TextStepContent(
+                icon = icon,
+                label = label,
+                extra = extra,
+                onClick = onClick,
+                expanded = expanded,
+                onExpandedChange = onExpandedChange,
+                contentVisible = contentVisible,
+                content = content,
+            )
+        }
+    }
+
+    /** 文本样式：图标 + 文字 + 紧跟在文字后面的箭头，步骤之间不画连线，展开内容左侧带一条竖线 */
+    @Composable
+    private fun TextStepContent(
+        icon: @Composable (() -> Unit)?,
+        label: @Composable (() -> Unit),
+        extra: @Composable (() -> Unit)?,
+        onClick: (() -> Unit)?,
+        expanded: Boolean,
+        onExpandedChange: (Boolean) -> Unit,
+        contentVisible: Boolean,
+        content: @Composable (() -> Unit)?
+    ) {
+        val hasContent = content != null
+        val showContent = contentVisible && hasContent
+        val iconColumnWidth = style.iconColumnWidth
+
+        Column {
+            // 整行可点击；文字不撑满（weight fill = false），箭头仍紧跟在文字后面
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (onClick != null) {
+                            Modifier
+                                .clip(MaterialTheme.shapes.small)
+                                .clickable { onClick() }
+                        } else if (hasContent) {
+                            Modifier
+                                .clip(MaterialTheme.shapes.small)
+                                .clickable { onExpandedChange(!expanded) }
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .padding(vertical = 4.dp)
+                    .padding(end = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier.size(iconColumnWidth),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (icon != null) {
+                        Box(
+                            modifier = Modifier.size(16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            icon()
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.onSurfaceVariant)
+                        )
+                    }
+                }
+
+                // 不撑满，让箭头紧跟在文字后面；文字过长时再收缩
+                Box(modifier = Modifier.weight(1f, fill = false)) {
+                    label()
+                }
+
+                if (extra != null) {
+                    extra()
+                }
+
+                // onClick 打开详情，箭头始终朝右；可展开的步骤随展开状态旋转
+                if (onClick != null || hasContent) {
+                    RotatingChevron(expanded = onClick == null && expanded)
+                }
+            }
+
+            // 展开内容：左侧竖线对齐图标中心，内容与文字对齐
+            AnimatedVisibility(
+                visible = showContent,
+                enter = expandVertically(
+                    animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+                    expandFrom = Alignment.Top,
+                ) + fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()),
+                exit = shrinkVertically(
+                    animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+                    shrinkTowards = Alignment.Top,
+                ) + fadeOut(MaterialTheme.motionScheme.defaultEffectsSpec()),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .drawBehind {
+                            val x = (iconColumnWidth / 2).toPx()
+                            drawLine(
+                                color = lineColor,
+                                start = Offset(x, 0f),
+                                end = Offset(x, size.height),
+                                strokeWidth = 1.dp.toPx(),
+                            )
+                        }
+                        .padding(start = iconColumnWidth + 8.dp, top = 2.dp, bottom = 8.dp)
+                ) {
+                    content?.invoke()
+                }
+            }
+        }
+    }
+
+    /** 卡片样式：步骤之间用竖线串成时间线 */
+    @Composable
+    private fun CardStepContent(
         icon: @Composable (() -> Unit)?,
         label: @Composable (() -> Unit),
         extra: @Composable (() -> Unit)?,
@@ -461,7 +797,18 @@ private class ChainOfThoughtScopeImpl(
 
 @Preview(showBackground = true)
 @Composable
-private fun ChainOfThoughtPreview() {
+private fun ChainOfThoughtCardPreview() {
+    ChainOfThoughtPreviewContent(ChainOfThoughtStyle.CARD)
+}
+
+@Preview(showBackground = true)
+@Composable
+private fun ChainOfThoughtTextPreview() {
+    ChainOfThoughtPreviewContent(ChainOfThoughtStyle.TEXT)
+}
+
+@Composable
+private fun ChainOfThoughtPreviewContent(style: ChainOfThoughtStyle) {
     // 定义步骤数据类
     data class StepData(
         val label: String,
@@ -505,7 +852,15 @@ private fun ChainOfThoughtPreview() {
                         StepData("Step without icon", null, null),
                         StepData("Final step", HugeIcons.Sparkles, "Done"),
                     ),
-                    collapsedVisibleCount = 2,
+                    collapsedVisibleCount = if (style == ChainOfThoughtStyle.TEXT) 0 else 2,
+                    style = style,
+                    collapsedSummary = {
+                        Text(
+                            text = "Thought for 5s · Used 3 tools",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    },
                 ) { step ->
                     val iconComposable: (@Composable () -> Unit)? = step.icon?.let {
                         {
@@ -513,12 +868,17 @@ private fun ChainOfThoughtPreview() {
                                 imageVector = it,
                                 contentDescription = null,
                                 modifier = Modifier.fillMaxSize(),
-                                tint = MaterialTheme.colorScheme.primary,
+                                tint = stepIconTint(cardTint = MaterialTheme.colorScheme.primary),
                             )
                         }
                     }
                     val labelComposable: @Composable () -> Unit = {
-                        Text(step.label, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = step.label,
+                            style = stepLabelTextStyle,
+                            color = stepLabelColor(),
+                            maxLines = stepLabelMaxLines,
+                        )
                     }
                     val extraComposable: (@Composable () -> Unit)? = step.status?.let {
                         {

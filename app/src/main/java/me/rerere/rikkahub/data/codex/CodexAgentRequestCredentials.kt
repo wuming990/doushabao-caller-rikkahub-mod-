@@ -18,7 +18,9 @@ internal fun CodexAccount.agentAffinityFingerprint(): String {
 }
 
 internal class CodexAgentRequestCredentials(private val repository: CodexAccountRepository,
-        private val pin: CodexAgentAccountPin, private val appScope: CoroutineScope) : CodexRequestCredentialSource {
+        private val pin: CodexAgentAccountPin, private val appScope: CoroutineScope,
+        private val cacheAttempt: me.rerere.rikkahub.data.ai.account.CacheAttempt? = null,
+) : CodexRequestCredentialSource {
     private data class Receipt(val issued: CodexAccountRepository.IssuedAgentLogin, val code: Int, val usage: CodexUsageSnapshot?, val retried: Boolean, val stamp: Long)
     @Volatile private var issued: CodexAccountRepository.IssuedAgentLogin? = null
     override val ownerKey get() = checkNotNull(issued).account.agentAffinityFingerprint()
@@ -31,12 +33,18 @@ internal class CodexAgentRequestCredentials(private val repository: CodexAccount
             noop
         }
     private var challenge: Receipt? = null
-    private var retried = false
+    @Volatile private var retried = false
+    internal val refreshedForChallenge: Boolean get() = retried
     private var closed = false
 
     override suspend fun getCredential(setting: ProviderSetting.Account, rejectedAccessToken: String?): OAuthCredential = withContext(Dispatchers.IO) {
-        val login = if (rejectedAccessToken == null) repository.acquireAgentAccount(pin)
-            else repository.refreshAgentCredential(checkNotNull(issued), rejectedAccessToken)
+        val login = when {
+            rejectedAccessToken != null -> repository.refreshAgentCredential(
+                checkNotNull(issued), rejectedAccessToken, catalog = cacheAttempt?.preview == true,
+            )
+            cacheAttempt != null -> repository.acquireCachedLogin(cacheAttempt)
+            else -> repository.acquireAgentAccount(pin)
+        }
         val account = login.account
         synchronized(this@CodexAgentRequestCredentials) {
             issued = login
@@ -46,7 +54,7 @@ internal class CodexAgentRequestCredentials(private val repository: CodexAccount
             expiresAt = account.expiresAt, accountId = account.chatgptAccountId, email = account.email)
     }
 
-    fun observe(actualTicket: String?, actualAccount: String?, code: Int, usage: CodexUsageSnapshot?, headerOrder: Long?) {
+    fun observe(actualTicket: String?, actualAccount: String?, code: Int, usage: CodexUsageSnapshot?, headerOrder: Long?, finalResponse: Boolean = false) {
         if (usage == null && code != 401 && code != 429) return
         val ready = synchronized(this) {
             val login = issued ?: return
@@ -57,7 +65,7 @@ internal class CodexAgentRequestCredentials(private val repository: CodexAccount
             // Set it before any delayed quota writes or cancellation of the waiting child.
             if (code == 401) login.observed.generation401 = true
             val value = Receipt(login, code, usage, retried, headerOrder ?: repository.nextObservation())
-            if (code==401 && !retried && !closed) {
+            if (code==401 && !retried && !closed && !finalResponse) {
                 // Account-wide quota is already known. Do not defer it behind this ticket's challenge.
                 challenge=value.copy(usage=null)
                 value.takeIf { it.usage!=null }?.copy(code=200)

@@ -415,7 +415,11 @@ internal class InteractionsAPI(
             }
         }
 
-        is UIMessagePart.Video -> encodeBase64(false).getOrNull()?.let { base64Data ->
+        // v1067: same non-media history marker as the Google generateContent path.
+        is UIMessagePart.Video -> if (metadata?.containsKey("codexVideoOwner") == true) buildJsonObject {
+            put("type", "text")
+            put("text", "[Codex 视频仅保存在本机，本渠道未附原片]")
+        } else encodeBase64(false).getOrNull()?.let { base64Data ->
             buildJsonObject {
                 put("type", "video")
                 put("mime_type", "video/mp4")

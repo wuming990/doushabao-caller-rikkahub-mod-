@@ -70,7 +70,7 @@ internal const val CLASSIC_VERBATIM_NO_LIMIT = Int.MAX_VALUE
  */
 internal fun classicVerbatimUserAppendix(messages: List<UIMessage>): String {
     val texts = CodexCompaction.retainedUserMessages(
-        messages.filterNot { it.isContextCheckpoint || it.isSynthetic },
+        messages.filterNot { it.isContextCheckpoint || it.isSynthetic || it.isSmartCompressionSummary || it.isForkSummary() },
         // v1033：用户选定的口径 —— 不设上限，全部原话永久逐字保留。
         maxTokens = CLASSIC_VERBATIM_NO_LIMIT,
     )
@@ -157,13 +157,15 @@ internal suspend fun ConversationSession.compressClassicHistory(
      * ③ 只做检查点式压缩（原始消息一条都不删），绝不使用整段替换历史的那条路。
      */
     allowWhileGenerating: Boolean = false,
+    boundary: ClassicBoundary? = null,
     generateSummary: suspend (Conversation, List<UIMessage>) -> String,
 ) {
     if (isGenerating && !allowWhileGenerating) throw ClassicCompressionException(ClassicCompressionIssue.GENERATING)
     val conversation = state.value
     val nodes = conversation.messageNodes
     val checkpointIndex = nodes.indexOfLast { it.currentMessage.isContextCheckpoint }
-    val endIndex = nodes.size - keepRecentMessages.coerceAtLeast(0)
+    // v1068: the user confirmed a position, not a rolling suffix length.
+    val endIndex = boundary?.checkedEnd(conversation) ?: (nodes.size - keepRecentMessages.coerceAtLeast(0))
     if (endIndex <= checkpointIndex + 1) {
         throw ClassicCompressionException(
             if (keepRecentMessages > 0) ClassicCompressionIssue.NOT_ENOUGH_MESSAGES
@@ -176,7 +178,7 @@ internal suspend fun ConversationSession.compressClassicHistory(
         }) {
         throw ClassicCompressionException(ClassicCompressionIssue.PENDING_TOOLS)
     }
-    val summaryInput = conversation.currentMessages.take(endIndex)
+    val summaryInput = conversation.currentMessages.take(endIndex).replyRequestView()
     // v1033：开启保护时，旧摘要卡片里已归档的逐字段不再重复喂给摘要模型（见 [strippingClassicVerbatimLedger]）。
     // 关闭保护时输入与 v1032 完全一致，摘要正文一字节都不变。
     val summary = generateSummary(
@@ -197,64 +199,77 @@ internal suspend fun ConversationSession.compressClassicHistory(
         summary + classicVerbatimUserAppendix(summaryInput)
     } else summary
     currentCoroutineContext().ensureActive()
-    // Insert against the latest nodes, never replace history with the pre-request snapshot.
-    var insertedCheckpointId: Uuid? = null
-    var previousSuggestions: List<String> = emptyList()
-    update { latest ->
-        if (isGenerating && !allowWhileGenerating) throw ClassicCompressionException(ClassicCompressionIssue.GENERATING)
-        // v1019：摘要只代表请求时那份选中内容；编辑/切分支后不能用旧摘要遮住新内容。
-        val latestCheckpoint = latest.messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint }
-        val latestEnd = latest.messageNodes.indexOfFirst { it.id == nodes[endIndex - 1].id } + 1
-        val expectedRange = nodes.subList(checkpointIndex.coerceAtLeast(0), endIndex)
-            .map { it.id to it.currentMessage }
-        val actualRange = if (latestEnd > latestCheckpoint.coerceAtLeast(0)) {
-            latest.messageNodes.subList(latestCheckpoint.coerceAtLeast(0), latestEnd)
-                .map { it.id to it.currentMessage }
-        } else emptyList()
-        if (actualRange != expectedRange) throw ClassicCompressionException(ClassicCompressionIssue.CONVERSATION_CHANGED)
-        previousSuggestions = latest.chatSuggestions
-        val updated = latest.insertContextCheckpoint(nodes[endIndex - 1].id, checkpointText)
-            ?: throw ClassicCompressionException(ClassicCompressionIssue.CONVERSATION_CHANGED)
-        // v1019：只在新摘要里记下保留消息的用量水位，不改原消息/旧用量。
-        // 不能用手机本地时间判断旧账：导入、改时区和重新生成旧消息都会让先后顺序失真。
-        val checkpointIndex = updated.messageNodes.indexOfFirst { it.id == nodes[endIndex - 1].id } + 1
-        val baselines = buildJsonObject {
-            // v1019：保留区里每个节点的所有分支都记一份，切到未选中的旧分支时同样不误算。
-            latest.messageNodes.drop(checkpointIndex).flatMap { node -> node.messages }
-                .forEach { message -> if (message.usage != null) put(message.id.toString(), classicUsageStamp(message)) }
+    // v1076: only serialize the short commit, not the network call. In particular a confirmed
+    // deletion that saved while the model was busy must invalidate any dependent classic card.
+    smartCommit {
+        currentCoroutineContext().ensureActive()
+        if (nodes.any { it.currentMessage.isSmartCard() }) {
+            if (!state.value.acceptsSummarySource(conversation)) throw ClassicCompressionException(ClassicCompressionIssue.CONVERSATION_CHANGED)
         }
-        val checkpointNode = updated.messageNodes[checkpointIndex]
-        insertedCheckpointId = checkpointNode.id
-        val checkpoint = checkpointNode.currentMessage.copy(
-            parts = listOf(UIMessagePart.Text(checkpointText, metadata = buildJsonObject {
-                put(CLASSIC_USAGE_BASELINES_KEY, baselines)
-            })),
-        )
-        updated.copy(
-            messageNodes = updated.messageNodes.toMutableList().also {
-                it[checkpointIndex] = checkpointNode.copy(messages = listOf(checkpoint))
-            },
-            chatSuggestions = emptyList(),
-        )
-    }
-    try {
-        // v1019：模型请求仍可随时取消；提交一旦开始，先完成这一笔本地保存，避免半提交。
-        withContext(NonCancellable) { flush() }
-    } catch (e: Exception) {
-        // 只撤掉本次尚未落库的摘要，不拿旧会话整份回滚，不丢保存期间新来的消息。
+        // Insert against the latest nodes, never replace history with the pre-request snapshot.
+        var insertedCheckpointId: Uuid? = null
+        var previousSuggestions: List<String> = emptyList()
         update { latest ->
-            latest.copy(
-                messageNodes = latest.messageNodes.filterNot { it.id == insertedCheckpointId },
-                chatSuggestions = latest.chatSuggestions.ifEmpty { previousSuggestions },
+            if (isGenerating && !allowWhileGenerating) throw ClassicCompressionException(ClassicCompressionIssue.GENERATING)
+            boundary?.checkedEnd(latest)
+            // v1019：摘要只代表请求时那份选中内容；编辑/切分支后不能用旧摘要遮住新内容。
+            val latestCheckpoint = latest.messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint }
+            val latestEnd = latest.messageNodes.indexOfFirst { it.id == nodes[endIndex - 1].id } + 1
+            val expectedRange = nodes.subList(checkpointIndex.coerceAtLeast(0), endIndex)
+                .map { it.id to it.currentMessage }
+            val actualRange = if (latestEnd > latestCheckpoint.coerceAtLeast(0)) {
+                latest.messageNodes.subList(latestCheckpoint.coerceAtLeast(0), latestEnd)
+                    .map { it.id to it.currentMessage }
+            } else emptyList()
+            val sameRange = if (boundary == null) actualRange == expectedRange else
+                actualRange.size == expectedRange.size && actualRange.indices.all { i ->
+                    actualRange[i].first == expectedRange[i].first && boundary.sameContent(actualRange[i].second, expectedRange[i].second)
+                }
+            if (!sameRange) throw ClassicCompressionException(ClassicCompressionIssue.CONVERSATION_CHANGED)
+            previousSuggestions = latest.chatSuggestions
+            val updated = latest.insertContextCheckpoint(nodes[endIndex - 1].id, checkpointText)
+                ?: throw ClassicCompressionException(ClassicCompressionIssue.CONVERSATION_CHANGED)
+            // v1019：只在新摘要里记下保留消息的用量水位，不改原消息/旧用量。
+            // 不能用手机本地时间判断旧账：导入、改时区和重新生成旧消息都会让先后顺序失真。
+            val checkpointIndex = updated.messageNodes.indexOfFirst { it.id == nodes[endIndex - 1].id } + 1
+            val baselines = buildJsonObject {
+                // v1019：保留区里每个节点的所有分支都记一份，切到未选中的旧分支时同样不误算。
+                latest.messageNodes.drop(checkpointIndex).flatMap { node -> node.messages }
+                    .forEach { message -> if (message.usage != null) put(message.id.toString(), classicUsageStamp(message)) }
+            }
+            val checkpointNode = updated.messageNodes[checkpointIndex]
+            insertedCheckpointId = checkpointNode.id
+            val checkpoint = checkpointNode.currentMessage.copy(
+                parts = listOf(UIMessagePart.Text(checkpointText, metadata = buildJsonObject {
+                    put(CLASSIC_USAGE_BASELINES_KEY, baselines)
+                })),
+            )
+            updated.copy(
+                messageNodes = updated.messageNodes.toMutableList().also {
+                    it[checkpointIndex] = checkpointNode.copy(messages = listOf(checkpoint))
+                },
+                chatSuggestions = emptyList(),
             )
         }
-        throw e
+        try {
+            // v1019：模型请求仍可随时取消；提交一旦开始，先完成这一笔本地保存，避免半提交。
+            withContext(NonCancellable) { flush() }
+        } catch (e: Exception) {
+            // 只撤掉本次尚未落库的摘要，不拿旧会话整份回滚，不丢保存期间新来的消息。
+            update { latest ->
+                latest.copy(
+                    messageNodes = latest.messageNodes.filterNot { it.id == insertedCheckpointId },
+                    chatSuggestions = latest.chatSuggestions.ifEmpty { previousSuggestions },
+                )
+            }
+            throw e
+        }
     }
 }
 
 /** v1019：智能算法之外的历史读取适配；测试先证明旧读取会重带归档历史。 */
 internal fun smartCompressionHistory(conversation: Conversation): List<UIMessage> =
-    conversation.currentMessages.limitContext(0).filter { it.isValidToUpload() }
+    conversation.currentMessages.forSmartRequest().limitContext(0).replyRequestView().filter { it.isValidToUpload() }
 
 /**
  * v1019：把 ChatService.editMessage 里原有的节点写法原样搬出来（纯搬移，非摘要消息的行为一字不变），
@@ -268,7 +283,7 @@ internal fun editMessageNodes(
     if (nodes.none { node -> node.messages.any { it.id == messageId } }) return null
     return nodes.map { node ->
         val original = node.messages.firstOrNull { it.id == messageId } ?: return@map node
-        if (original.isContextCheckpoint) {
+        if (original.isContextCheckpoint || original.isForkSummary()) {
             // v1019：与官方 Conversation.editMessage 同一判据 —— 摘要原地改写。
             // 新建分支会让「当前消息」不再是检查点，limitContext 找不回它，
             // 已归档的整段历史会被重新发给模型（用户以为压好了，实际恢复全量计费）。
@@ -306,6 +321,10 @@ internal fun UIMessage.checkpointBaselines(): JsonObject? =
 
 /** v1019：原地改写摘要时把水位带到新正文上，编辑后不许退回本地时间判据。 */
 private fun List<UIMessagePart>.carryingCheckpointBaselinesFrom(original: UIMessage): List<UIMessagePart> {
+    if (original.isForkSummary()) {
+        val marker=original.parts.first().metadata
+        return mapIndexed { i, part -> if (i==0 && part is UIMessagePart.Text) part.copy(metadata=marker) else part }
+    }
     val baselines = original.checkpointBaselines() ?: return this
     var attached = false
     return map { part ->
@@ -320,6 +339,9 @@ private fun List<UIMessagePart>.carryingCheckpointBaselinesFrom(original: UIMess
 }
 
 internal fun isPreCheckpointUsage(message: UIMessage, checkpoint: UIMessage): Boolean {
+    // Smart commits protect every original node. Validated request-bound usage belongs to the
+    // new history regardless of a clock or time-zone change. A pre-card tail has no such key.
+    if (checkpoint.isSmartCard()) return message.briefReceiptKey?.startsWith("selected:") != true
     val baselines = checkpoint.checkpointBaselines()
     return if (baselines != null) {
         baselines[message.id.toString()] == classicUsageStamp(message)

@@ -21,7 +21,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import me.rerere.rikkahub.R
-import java.util.UUID
+import androidx.compose.runtime.collectAsState
+import me.rerere.rikkahub.data.ai.account.AccountCacheRoute
 
 internal val AccountRowGap = 16.dp
 
@@ -31,6 +32,9 @@ internal fun <T> AccountDisplayList(
     accounts: List<T>,
     id: (T) -> String,
     currentAccounts: () -> List<T>,
+    cacheRoute: AccountCacheRoute? = null,
+    selectable: (T) -> Boolean = { true },
+    label: (T) -> String,
     content: @Composable (T, Boolean) -> Unit,
 ) {
     val context = LocalContext.current.applicationContext
@@ -44,11 +48,9 @@ internal fun <T> AccountDisplayList(
         saved = prefs.getString(pool.name, "").orEmpty()
         onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-    val localSalt = remember(prefs) {
-        prefs.getString("install_salt", null) ?: UUID.randomUUID().toString().also {
-            prefs.edit().putString("install_salt", it).apply()
-        }
-    }
+    val localSalt = remember(prefs) { accountDisplaySalt(prefs) }
+    val position = cacheRoute?.position?.collectAsState()?.value
+    val cacheMode = position?.enabled == true
     val liveIds = accounts.map(id)
     val keys = remember(pool, liveIds, localSalt) { accountRowKeys(localSalt, pool, liveIds) }
     if (keys == null) {
@@ -64,9 +66,28 @@ internal fun <T> AccountDisplayList(
     val initial = remember(keys, renderedPreference) { displayedIds(keys, renderedPreference) }
     if (initial.isEmpty()) return
     val canDrag = initial.size > 1
+    val marks = position?.marks(keys) { selectable(accounts[it]) }
+    val active = marks?.current
+    val pending = marks?.pending
+    if (cacheMode) {
+        val unnamed = stringResource(R.string.account_display_order_unnamed)
+        val current = active?.let { label(accounts[it]).ifBlank { unnamed } }
+        val next = pending?.let { label(accounts[it]).ifBlank { unnamed } }
+        Text(
+            text = when {
+                current != null && next != null -> stringResource(R.string.account_cache_transition, current, next)
+                next != null -> stringResource(R.string.account_cache_start, next)
+                current != null && marks.switching -> stringResource(R.string.account_cache_advance, current)
+                current != null -> stringResource(R.string.account_cache_current, current)
+                else -> stringResource(R.string.account_cache_waiting)
+            },
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
+    }
     val drag = remember(pool) { AccountPageDrag() }
     val dragModifier = if (canDrag) {
-        Text(stringResource(R.string.account_display_order_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(stringResource(if (cacheMode) R.string.account_cache_order_hint else R.string.account_display_order_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         drag.listModifier(
             scrollState = LocalAccountPageScrollState.current,
             order = initial,
@@ -77,27 +98,50 @@ internal fun <T> AccountDisplayList(
             currentCardData = currentAccounts,
             cardData = accounts,
             onSave = { newOrder ->
+                if (cacheRoute != null) cacheRoute.reordered(newOrder)
+                else prefs.edit().putString(pool.name, newOrder).apply()
                 saved = newOrder
-                prefs.edit().putString(pool.name, newOrder).apply()
             },
         )
     } else Modifier
-    Column(
-        modifier = Modifier.fillMaxWidth().then(dragModifier),
-        verticalArrangement = Arrangement.spacedBy(AccountRowGap),
-    ) {
-        initial.forEachIndexed { index, rowKey ->
-            key(rowKey) {
-                val slot = if (canDrag) drag.slotModifier(rowKey) else Modifier
-                val card = if (canDrag) drag.cardModifier(rowKey, index) else Modifier
-                Box(Modifier.fillMaxWidth().then(slot)) {
-                    Box(Modifier.fillMaxWidth().then(card)) {
-                        CompositionLocalProvider(LocalAccountDrag provides drag.takeIf { canDrag }) {
-                            content(byKey.getValue(rowKey), true)
+    Box(Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().then(dragModifier),
+            verticalArrangement = Arrangement.spacedBy(AccountRowGap),
+        ) {
+            initial.forEachIndexed { index, rowKey ->
+                key(rowKey) {
+                    val slot = if (canDrag) drag.slotModifier(rowKey) else Modifier
+                    val card = if (canDrag) drag.cardModifier(rowKey, index) else Modifier
+                    Box(Modifier.fillMaxWidth().then(slot)) {
+                        Box(Modifier.fillMaxWidth().then(card)) {
+                            val row = byKey.getValue(rowKey)
+                            val choice = if (marks != null && cacheMode && selectable(row)) {
+                                AccountChoice(
+                                    current = active != null && keys[active] == rowKey,
+                                    pending = pending != null && keys[pending] == rowKey,
+                                    switching = marks.switching,
+                                    onSelect = {
+                                        val live = currentAccounts()
+                                        if (live.map(id) == liveIds && drag.ghost == null) {
+                                            cacheRoute.selectStart(id(row), liveIds) { selectable(live[it]) }
+                                        }
+                                    },
+                                )
+                            } else null
+                            CompositionLocalProvider(
+                                LocalAccountDrag provides drag.takeIf { canDrag },
+                                LocalAccountChoice provides choice,
+                            ) {
+                                content(row, true)
+                            }
                         }
                     }
                 }
             }
+        }
+        if (canDrag) {
+            AccountDragGhost(drag, initial.size) { key -> byKey[key]?.let(label) }
         }
     }
 }

@@ -12,6 +12,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -44,6 +47,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.ChatErrorSolution
+import me.rerere.rikkahub.service.dismissAfterMillis
 import me.rerere.rikkahub.ui.context.LocalNavController
 import kotlin.uuid.Uuid
 
@@ -114,10 +118,12 @@ fun ErrorCard(
     val checkFastModelSettings = stringResource(R.string.chat_page_check_fast_model_settings)
     val linkColor = MaterialTheme.colorScheme.primary
 
-    // 5 秒后自动消失
-    LaunchedEffect(error.id) {
-        delay(5000)
-        onDismiss()
+    // v1077: Only ordinary errors expire. A compression warning is dismissed explicitly.
+    error.dismissAfterMillis()?.let { timeout ->
+        LaunchedEffect(error.id) {
+            delay(timeout)
+            onDismiss()
+        }
     }
 
     Surface(
@@ -139,7 +145,7 @@ fun ErrorCard(
             ) {
                 if (error.title != null) {
                     Text(
-                        text = error.title,
+                        text = if (error.compressionRecovered) "${error.title}（后续已压缩成功）" else error.title,
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onErrorContainer,
                         maxLines = 1,
@@ -148,6 +154,8 @@ fun ErrorCard(
                 }
                 Text(
                     text = error.error.message ?: "Unknown error",
+                    modifier = if (error.isCompression) Modifier.heightIn(max = 120.dp)
+                        .verticalScroll(rememberScrollState()) else Modifier,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f),
                     overflow = TextOverflow.Ellipsis,
@@ -192,7 +200,7 @@ fun ErrorCard(
             ) {
                 Icon(
                     imageVector = HugeIcons.Copy01,
-                    contentDescription = "Copy error message",
+                    contentDescription = stringResource(R.string.error_card_copy_message),
                     tint = MaterialTheme.colorScheme.onErrorContainer,
                     modifier = Modifier.size(18.dp),
                 )

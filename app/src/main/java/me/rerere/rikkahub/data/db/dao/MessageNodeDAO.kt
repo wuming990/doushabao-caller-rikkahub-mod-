@@ -105,13 +105,15 @@ data class ModelTokenStats(
     val cachedTokens: Long = 0,
     val messageCount: Int = 0,
     val requestCount: Int = 0,
+    val billingJson: String? = null,
+    val verifiedSingle: Int = 0,
 )
 
 data class MessageDayCount(val day: String, val count: Int)
 
 // 官方 2.5.1：在 json_each() 的参数内校验 JSON，避免损坏行导致整个统计查询失败。
 // 使用 CASE 而非依赖 WHERE 条件的求值顺序，无效 JSON 按空数组处理。
-private const val VALID_MESSAGES_JSON = "CASE WHEN json_valid(mn.messages) THEN mn.messages ELSE '[]' END"
+private const val VALID_MESSAGES_JSON = "CASE WHEN json_valid(mn.messages) THEN CASE WHEN json_type(mn.messages) = 'array' THEN mn.messages ELSE '[]' END ELSE '[]' END"
 
 // SQLite json_each() 展开 messages JSON 数组，json_extract() 提取 Token 字段并聚合
 private val TOKEN_STATS_SQL = SimpleSQLiteQuery(
@@ -119,7 +121,7 @@ private val TOKEN_STATS_SQL = SimpleSQLiteQuery(
         "COALESCE(SUM(CAST(${usageFieldSql("promptTokens")} AS INTEGER)), 0) AS promptTokens, " +
         "COALESCE(SUM(CAST(${usageFieldSql("completionTokens")} AS INTEGER)), 0) AS completionTokens, " +
         "COALESCE(SUM(CAST(${usageFieldSql("cachedTokens")} AS INTEGER)), 0) AS cachedTokens " +
-        "FROM message_node mn, json_each($VALID_MESSAGES_JSON) j"
+        "FROM message_node mn, json_each($VALID_MESSAGES_JSON) j WHERE j.type = 'object'"
 )
 
 /**
@@ -129,7 +131,7 @@ private val TOKEN_STATS_SQL = SimpleSQLiteQuery(
  * 全 App 统计页与本对话统计共用这一个函数，两处口径不会再各算一套。
  */
 private fun usageFieldSql(field: String): String =
-    "COALESCE(json_extract(j.value, '\$.cumulativeUsage.$field'), json_extract(j.value, '\$.usage.$field'))"
+    "COALESCE(json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '\$.cumulativeUsage.$field'), json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '\$.usage.$field'))"
 
 private fun sumOfUsageField(field: String): String =
     "COALESCE(SUM(CAST(${usageFieldSql(field)} AS INTEGER)), 0)"
@@ -143,7 +145,7 @@ private fun sumOfUsageField(field: String): String =
  * - 既没新账本也没有用量 → 0 次（这类消息本来就不参与计价）。
  */
 private fun sumOfRequestCount(): String =
-    "COALESCE(SUM(CAST(COALESCE(json_extract(j.value, '\$.cumulativeRequestCount'), " +
+    "COALESCE(SUM(CAST(COALESCE(json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '\$.cumulativeRequestCount'), " +
         "CASE WHEN ${usageFieldSql("promptTokens")} > 0 OR ${usageFieldSql("completionTokens")} > 0 " +
         "OR ${usageFieldSql("totalTokens")} > 0 THEN 1 ELSE 0 END) AS INTEGER)), 0)"
 
@@ -157,22 +159,41 @@ private val CONVERSATION_TOKEN_STATS_SQL: String =
         "COALESCE(SUM(CASE WHEN ${usageFieldSql("promptTokens")} > 0 OR ${usageFieldSql("completionTokens")} > 0 OR ${usageFieldSql("totalTokens")} > 0 THEN 1 ELSE 0 END), 0) AS usageMessages, " +
         "${sumOfRequestCount()} AS requestCount " +
         "FROM message_node mn, json_each($VALID_MESSAGES_JSON) j " +
-        "WHERE mn.conversation_id = ?"
+        "WHERE mn.conversation_id = ? AND j.type = 'object'"
 
 suspend fun MessageNodeDAO.getTokenStats(): MessageTokenStats = getTokenStatsRaw(TOKEN_STATS_SQL)
 
 /** v301：按模型分组。同一套 COALESCE(累计, 水位) 口径，只是多一个 GROUP BY。 */
 private val CONVERSATION_TOKEN_STATS_BY_MODEL_SQL: String =
-    "SELECT json_extract(j.value, '\$.modelId') AS modelId, " +
+    "SELECT json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '\$.modelId') AS modelId, " +
         "${sumOfUsageField("promptTokens")} AS promptTokens, " +
         "${sumOfUsageField("completionTokens")} AS completionTokens, " +
         "${sumOfUsageField("cachedTokens")} AS cachedTokens, " +
         "COALESCE(SUM(CASE WHEN ${usageFieldSql("promptTokens")} > 0 OR ${usageFieldSql("completionTokens")} > 0 " +
         "OR ${usageFieldSql("totalTokens")} > 0 THEN 1 ELSE 0 END), 0) AS messageCount, " +
-        "${sumOfRequestCount()} AS requestCount " +
+        "${sumOfRequestCount()} AS requestCount, NULL AS billingJson, 0 AS verifiedSingle " +
         "FROM message_node mn, json_each($VALID_MESSAGES_JSON) j " +
-        "WHERE mn.conversation_id = ? " +
-        "GROUP BY json_extract(j.value, '\$.modelId')"
+        "WHERE mn.conversation_id = ? AND j.type = 'object' " +
+        "GROUP BY json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '\$.modelId')"
+
+// v1061: project only numeric receipts and counters. Never group a long conversation into a single JSON blob.
+internal val CONVERSATION_PRICING_SQL: String =
+    "SELECT json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '\$.modelId') AS modelId, " +
+        "COALESCE(${usageFieldSql("promptTokens")}, 0) AS promptTokens, " +
+        "COALESCE(${usageFieldSql("completionTokens")}, 0) AS completionTokens, " +
+        "COALESCE(${usageFieldSql("cachedTokens")}, 0) AS cachedTokens, " +
+        "CASE WHEN ${usageFieldSql("promptTokens")} > 0 OR ${usageFieldSql("completionTokens")} > 0 " +
+        "OR ${usageFieldSql("totalTokens")} > 0 THEN 1 ELSE 0 END AS messageCount, " +
+        "COALESCE(json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '\$.cumulativeRequestCount'), " +
+        "CASE WHEN ${usageFieldSql("promptTokens")} > 0 OR ${usageFieldSql("completionTokens")} > 0 " +
+        "OR ${usageFieldSql("totalTokens")} > 0 THEN 1 ELSE 0 END) AS requestCount, " +
+        "json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '\$.billingRequests') AS billingJson, " +
+        "CASE WHEN json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '\$.cumulativeRequestCount') = 1 " +
+        "AND COALESCE(json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '\$.stepCount'), 1) <= 1 THEN 1 ELSE 0 END AS verifiedSingle " +
+        "FROM message_node mn, json_each($VALID_MESSAGES_JSON) j WHERE mn.conversation_id = ? AND j.type = 'object'"
+
+suspend fun MessageNodeDAO.getConversationPricingRows(conversationId: String): List<ModelTokenStats> =
+    getConversationTokenStatsByModelRaw(SimpleSQLiteQuery(CONVERSATION_PRICING_SQL, arrayOf(conversationId)))
 
 suspend fun MessageNodeDAO.getConversationTokenStatsByModel(conversationId: String): List<ModelTokenStats> =
     getConversationTokenStatsByModelRaw(
@@ -188,11 +209,11 @@ suspend fun MessageNodeDAO.getConversationTokenStats(conversationId: String): Co
 suspend fun MessageNodeDAO.getMessageCountPerDay(startDate: String): List<MessageDayCount> =
     getMessageCountPerDayRaw(
         SimpleSQLiteQuery(
-            "SELECT substr(json_extract(j.value, '$.createdAt'), 1, 10) AS day, " +
+            "SELECT substr(json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.createdAt'), 1, 10) AS day, " +
                 "COUNT(*) AS count " +
                 "FROM message_node mn, json_each($VALID_MESSAGES_JSON) j " +
-                "WHERE json_extract(j.value, '$.role') = 'user' " +
-                "AND json_extract(j.value, '$.createdAt') >= ? " +
+                "WHERE json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.role') = 'user' " +
+                "AND json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.createdAt') >= ? " +
                 "GROUP BY day",
             arrayOf(startDate)
         )

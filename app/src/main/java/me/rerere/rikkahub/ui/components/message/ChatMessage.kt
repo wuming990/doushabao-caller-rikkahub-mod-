@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
+import androidx.compose.foundation.clickable
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
@@ -72,6 +73,7 @@ import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.datastore.ChainOfThoughtStyle
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
@@ -108,6 +110,8 @@ fun ChatMessage(
     assistant: Assistant? = null,
     lastMessage: Boolean = false,
     onFork: () -> Unit,
+    onCompressReply: (() -> Unit)? = null,
+    onKeepRound: (() -> Unit)? = null,
     onRegenerate: () -> Unit,
     onEdit: () -> Unit,
     onShare: () -> Unit,
@@ -239,6 +243,15 @@ fun ChatMessage(
 
         ProvideTextStyle(textStyle) {
             ChatMessageNerdLine(message = message)
+            val brief = message.replyBrief
+            if (brief?.enabled == true && onCompressReply != null) {
+                Text(
+                    text = if (brief.automatic) "已自动精简 · 查看" else "已精简 · 查看",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.clickable(onClick = onCompressReply),
+                )
+            }
         }
 
     }
@@ -249,6 +262,8 @@ fun ChatMessage(
             onDelete = onDelete,
             onShare = onShare,
             onFork = onFork,
+            onCompressReply = onCompressReply,
+            onKeepRound = onKeepRound,
             model = model,
             onSelectAndCopy = {
                 showSelectCopySheet = true
@@ -364,17 +379,24 @@ private fun MessagePartsBlock(
                         hasPendingInteraction = firstPendingStepIndex >= 0,
                     )
                     // 等待审批的工具不能折叠起来，否则用户看不到审批按钮，这一轮会一直卡在等待审批
-                    val firstPendingIndex = block.steps.indexOfFirst { it is ThinkingStep.ToolStep && it.tool.isPending }
-                    val collapsedVisibleCount = if (firstPendingIndex == -1) {
-                        COLLAPSED_VISIBLE_STEPS
-                    } else {
-                        maxOf(COLLAPSED_VISIBLE_STEPS, block.steps.size - firstPendingIndex)
+                    val pendingStepCount = if (firstPendingStepIndex < 0) 0 else block.steps.size - firstPendingStepIndex
+                    val chainOfThoughtStyle = settings.displaySetting.chainOfThoughtStyle
+                    val isSingleStep = block.steps.size == 1
+                    val collapsedVisibleCount = when (chainOfThoughtStyle) {
+                        ChainOfThoughtStyle.CARD -> maxOf(COLLAPSED_VISIBLE_STEPS, pendingStepCount)
+                        ChainOfThoughtStyle.TEXT -> if (isSingleStep) 1 else pendingStepCount
                     }
                     ChainOfThought(
                         modifier = Modifier.animateContentSize(),
                         steps = block.steps,
                         collapsedVisibleCount = collapsedVisibleCount,
                         collapsedAdaptiveWidth = isReasoningOnlyBlock,
+                        style = chainOfThoughtStyle,
+                        collapsedSummary = if (isSingleStep && !settings.displaySetting.collapseThinkingCardFully) {
+                            null
+                        } else {
+                            { ThinkingStepsSummary(steps = block.steps, loading = loading && index == lastGroupedIndex) }
+                        },
                         fullyCollapsible = settings.displaySetting.collapseThinkingCardFully,
                         previewTail = previewTail,
                         minVisibleTailCount = if (firstPendingStepIndex >= 0) {

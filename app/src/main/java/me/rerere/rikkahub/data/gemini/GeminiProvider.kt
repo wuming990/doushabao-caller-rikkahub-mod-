@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -74,7 +76,8 @@ class GeminiProvider(
     override suspend fun listModels(
         providerSetting: ProviderSetting.GeminiOAuth,
     ): List<Model> = withContext(Dispatchers.IO) {
-        val account = repository.acquireAccount()
+        val preview = repository.cacheRoute.begin(preview = true)
+        val account = repository.acquireFor(preview, "")
         val response = client.newCall(
             Request.Builder()
                 .url("${GeminiAccountRepository.DAILY_CODE_ASSIST_ENDPOINT}/v1internal:fetchAvailableModels")
@@ -84,7 +87,7 @@ class GeminiProvider(
         ).await()
         val body = response.body.string()
         if (!response.isSuccessful) {
-            if (response.code == 401) repository.markInvalid(account.id)
+            if (response.code == 401 && preview == null) repository.markInvalid(account.id)
             error("Failed to list Gemini models: ${response.code} $body")
         }
         mapAvailableModels(body, json)
@@ -113,8 +116,20 @@ class GeminiProvider(
         providerSetting: ProviderSetting.GeminiOAuth,
         messages: List<UIMessage>,
         params: TextGenerationParams,
+    ): Flow<StreamChunk> = flow {
+        val attempt = repository.cacheRoute.begin()
+        val account = repository.acquireFor(attempt, params.model.modelId)
+        val incoming = streamFor(account, providerSetting, messages, params, attempt != null)
+        emitAll(attempt?.stream { incoming } ?: incoming)
+    }
+
+    private fun streamFor(
+        account: GeminiAccount,
+        providerSetting: ProviderSetting.GeminiOAuth,
+        messages: List<UIMessage>,
+        params: TextGenerationParams,
+        keepLogin: Boolean,
     ): Flow<StreamChunk> = callbackFlow {
-        val account = repository.acquireAccount()
         // v1031：Antigravity 这条通道只认带档位的真实 id，裸名在这里补一档（详见
         // [antigravityWireModelId]）。补过就记一条日志，别静默改用户看到的东西。
         val wireModelId = antigravityWireModelId(params.model.modelId)
@@ -194,7 +209,7 @@ class GeminiProvider(
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 if (response?.code == 401) {
-                    launch { repository.markInvalid(account.id) }
+                    launch { repository.markInvalid(account.id, account.takeIf { keepLogin }) }
                 }
                 close(
                     resolveStreamFailureCause(t, response?.code, json) {

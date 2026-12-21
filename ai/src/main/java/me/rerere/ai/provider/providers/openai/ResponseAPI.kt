@@ -11,6 +11,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -58,13 +62,15 @@ import me.rerere.ai.util.KeyRoulette
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.canRetryWithNextKey
 import me.rerere.ai.util.configureReferHeaders
-import me.rerere.ai.util.withKeyRetry
+import me.rerere.ai.util.HttpException
+import me.rerere.ai.util.splitKey
+import me.rerere.ai.util.untriedKey
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
 import me.rerere.ai.util.logRequestBody
+import me.rerere.ai.util.logResponseContent
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.parseErrorDetail
-import me.rerere.ai.util.isKeyRetryableError
 import me.rerere.ai.util.streamFailureFallback
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.mergeCustomHeaders
@@ -83,6 +89,27 @@ import okhttp3.sse.EventSourceListener
 import kotlin.time.Clock
 
 private const val TAG = "ResponseAPI"
+
+// v1067: only a video-reading request can add ephemeral 24 kHz WAV clips. No file I/O here.
+fun supportsCodexVideoModel(id: String): Boolean = codexVideoModel.matches(id)
+private val codexVideoModel = Regex("gpt-6[.]3(?:-astra)?(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?", RegexOption.IGNORE_CASE)
+
+private fun UIMessagePart.isClipForCodex(): Boolean = this is UIMessagePart.Audio &&
+    metadata?.get("codexVideoClip") == JsonPrimitive(true) && url.startsWith("data:audio/wav;base64,")
+
+// Even after the original user turn leaves the window, a tool output can contain the clip.
+internal fun canLogResponseInput(messages: List<UIMessage>, tools: List<me.rerere.ai.core.Tool>): Boolean =
+    tools.none { it.name == "read_codex_video" } && messages.none { message ->
+        message.parts.any { part ->
+            part.metadata?.containsKey("codexVideoPreview") == true || part.isClipForCodex() ||
+                (part is UIMessagePart.Tool && part.toolName == "read_codex_video")
+        }
+    }
+
+private fun JsonArrayBuilder.addVideoAudio(part: UIMessagePart.Audio) = add(buildJsonObject {
+    put("type", "input_audio")
+    put("audio_url", part.url)
+})
 
 /**
  * Responses API 请求的目标：发往哪里、怎么鉴权，以及该网关对请求体的特殊要求（[capabilities]）。
@@ -283,16 +310,107 @@ internal class KeyRotation(
     private val providerId: String,
     private val roulette: KeyRoulette,
 ) {
-    var currentKey: String = roulette.next(apiKey, providerId)
+    private val pool = splitKey(apiKey)
+    private val tried = linkedSetOf<String>()
+    var currentKey: String = roulette.untriedKey(pool, providerId, tried)
         private set
+    val poolSize: Int get() = pool.size
 
-    val poolSize: Int get() = roulette.keyCount(apiKey)
-
-    fun markFailed() = roulette.markFailed(providerId, currentKey)
-
-    fun rotate() {
-        currentKey = roulette.next(apiKey, providerId)
+    // v1073: only an upstream rejection can retire the key. Never interpret a 5xx
+    // (including a 524 page containing words like 'quota') as a credential error.
+    suspend fun trySwitchKey(error: Throwable, emittedAny: Boolean): Boolean {
+        if (error is CancellationException) throw error
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        if (error !is ResponseKeyFailure) return false
+        roulette.markFailed(providerId, currentKey)
+        if (!canRetryWithNextKey(tried.size, poolSize, emittedAny)) return false
+        tried += currentKey
+        currentKey = roulette.untriedKey(pool, providerId, tried)
+        return true
     }
+}
+
+// v1073: distinguish a provider's actual rejection from an echoed request field such as
+// "unknown parameter: quota". The generic multi-provider matcher also matches bare nouns.
+private class ResponseKeyFailure(message: String) : RuntimeException(message)
+
+private val responseRejection = Regex(
+    """(?i)\b(?:invalid[_ -]api[_ -]key|unauthorized|authentication[_ -](?:failed|error)|insufficient[_ -](?:quota|balance|credits?|funds)|rate[_ -]limit(?:ed|[_ -](?:exceeded|reached))|too many requests|(?:tpm|rpm|qpm|quota|credits?|balance|tokens? per (?:minute|day)|requests? per (?:minute|day)) (?:is |has been )?(?:exhausted|exceeded|depleted|insufficient)|throttled)\b|exceeded (?:your |the )?(?:current )?(?:rate limit|quota)\b|(?:余额|额度|配额)(?:已)?(?:不足|耗尽|用完|超限)|欠费|权重不可用"""
+)
+
+private fun normalizedMarker(value: String) = value.trim().lowercase().replace('_', ' ').replace('-', ' ')
+
+private fun isRejectionCode(code: String): Boolean {
+    val value = normalizedMarker(code)
+    return value == "rate limit" || value == "rate limit error" || value == "resource exhausted" ||
+        responseRejection.matches(value)
+}
+
+private val invalidField = Regex(
+    """(?i)\b(?:parameter|field|argument|property|validation|schema|must be|unknown name|invalid type)\b|参数|字段"""
+)
+
+private fun rejectionInMessage(message: String): Boolean {
+    val value = normalizedMarker(message)
+    if (invalidField.containsMatchIn(value)) return false
+    return isRejectionCode(value) || responseRejection.containsMatchIn(value)
+}
+
+// Error codes can be useful even when the server localizes the message. Never interpret
+// arbitrary response bodies as authority to swap credentials after output was produced.
+private fun JsonObject.hasResponseOutput(): Boolean {
+    fun kotlinx.serialization.json.JsonElement?.hasData(): Boolean = when (this) {
+        null, JsonNull -> false
+        is JsonArray -> isNotEmpty()
+        is JsonObject -> isNotEmpty()
+        is JsonPrimitive -> content.isNotBlank()
+    }
+    return this["output"].hasData() || this["output_text"].hasData()
+}
+
+private fun JsonObject.responseMarkers(): List<String> =
+    listOfNotNull(this["code"], this["type"], this["status_code"], this["status"])
+        .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.filter { it.length <= 64 }
+
+private fun JsonObject.isFailureEnvelope(): Boolean {
+    fun JsonObject.hasFailure() = this["error"]?.let { it !is JsonNull } == true ||
+        (this["status"] as? JsonPrimitive)?.contentOrNull == "failed" ||
+        responseMarkers().any { marker ->
+            marker == "error" || marker == "response.failed" ||
+                marker.toIntOrNull()?.let { it in 400..599 } == true || isRejectionCode(marker)
+        }
+    return hasFailure() || (this["response"] as? JsonObject)?.hasFailure() == true
+}
+
+private fun responseFailure(root: JsonObject?, fallback: String, status: Int? = null): Exception {
+    val details = root?.get("response") as? JsonObject ?: root
+    val failure = (details?.get("error") ?: root?.get("error"))?.takeUnless { it is JsonNull } ?: details
+    val info = failure as? JsonObject
+    val envelopes = listOfNotNull(root, details, info)
+    val markers = envelopes.flatMap { it.responseMarkers() }
+    val message = (if (info != null) {
+        listOf("message", "detail", "description", "code").firstNotNullOfOrNull { (info[it] as? JsonPrimitive)?.contentOrNull }
+    } else (failure as? JsonPrimitive)?.contentOrNull)?.takeIf { it.isNotBlank() }
+        ?: if (root == null) fallback.take(500) else "Response failed"
+    val detail = if (status == null) message else "Failed to get response: $status $message"
+    // Any output (including calls) takes precedence over a rejection, even on HTTP 429.
+    // Do not hand such a response to KeyRotation as a retryable provider rejection.
+    if (envelopes.any { it.hasResponseOutput() }) return IllegalStateException(detail)
+    val statuses = listOfNotNull(status) + markers.mapNotNull { it.toIntOrNull()?.takeIf { n -> n in 400..599 } }
+    val keyCode = markers.firstOrNull(::isRejectionCode)
+    val hardFailure = statuses.firstOrNull { it >= 500 }
+    val rejected = statuses.firstOrNull { it in KEY_RETRYABLE_CODES }
+    // A generic invalid_request_error may wrap an explicit balance or TPM refusal.
+    // Only specific parameter/schema failures override rejection prose.
+    val invalid = markers.any {
+        normalizedMarker(it) in setOf("invalid parameter", "validation error", "invalid value", "invalid type",
+            "invalid enum value", "unsupported value", "unknown parameter", "missing required parameter")
+    }
+    // Classify only the original provider fields, never the formatted exception string.
+    val display = if (keyCode == null || detail.contains(keyCode)) detail else "$keyCode: $detail"
+    val keyFailure = hardFailure == null && (rejected != null || keyCode != null ||
+        (!invalid && rejectionInMessage(message)))
+    return if (keyFailure) ResponseKeyFailure(display) else HttpException(display, hardFailure ?: statuses.firstOrNull())
 }
 
 class ResponseAPI(
@@ -305,24 +423,42 @@ class ResponseAPI(
         providerSetting: ProviderSetting.OpenAI,
         messages: List<UIMessage>,
         params: TextGenerationParams
-    ): TextGenerationResult = generateText(providerSetting.toResponsesEndpoint(params), messages, params)
+    ): TextGenerationResult = withContext(Dispatchers.IO) {
+        generateText(providerSetting.toResponsesEndpoint(params), messages, params)
+    }
 
     override suspend fun streamText(
         providerSetting: ProviderSetting.OpenAI,
         messages: List<UIMessage>,
         params: TextGenerationParams
-    ): Flow<StreamChunk> = streamText(providerSetting.toResponsesEndpoint(params), messages, params)
+    ): Flow<StreamChunk> = flow {
+        // Each collection starts a fresh key cycle. Each attempt owns its own decoder,
+        // listener and cancellation handle. Late frames cannot close a successor.
+        val endpoint = withContext(Dispatchers.IO) { providerSetting.toResponsesEndpoint(params) }
+        var emittedAny = false
+        // Do not add a second flowOn buffer: its producer failure can overtake a partial answer.
+        emitAll(streamText(endpoint, messages, params)
+            .onEach { emittedAny = true }
+            .retryWhen { cause, _ ->
+                withContext(Dispatchers.IO) { endpoint.keyRotation?.trySwitchKey(cause, emittedAny) == true }
+            })
+    }
 
-    private fun ProviderSetting.OpenAI.toResponsesEndpoint(params: TextGenerationParams) = ResponsesEndpoint(
-        url = "$baseUrl$responsesPath",
-        capabilities = resolveResponseProviderCapabilities(baseUrl.toHttpUrl().host),
-        configureRequest = {
-            headers(mergeCustomHeaders(params.customHeaders))
-            addHeader("Authorization", "Bearer ${keyRoulette.next(apiKey, id.toString())}")
-            configureReferHeaders(baseUrl)
-            configureSessionHeaders(baseUrl, params.sessionId)
-        },
-    )
+    private fun ProviderSetting.OpenAI.toResponsesEndpoint(params: TextGenerationParams): ResponsesEndpoint {
+        val rotation = if (splitKey(apiKey).isEmpty()) null else KeyRotation(apiKey, id.toString(), keyRoulette)
+        return ResponsesEndpoint(
+            url = "$baseUrl$responsesPath",
+            capabilities = resolveResponseProviderCapabilities(baseUrl.toHttpUrl().host),
+            keyRotation = rotation,
+            preserveConfiguredAuthorization = true,
+            configureRequest = {
+                headers(mergeCustomHeaders(params.customHeaders))
+                if (rotation != null) header("Authorization", "Bearer ${rotation.currentKey}")
+                configureReferHeaders(baseUrl)
+                configureSessionHeaders(baseUrl, params.sessionId)
+            },
+        )
+    }
 
     internal suspend fun generateText(
         endpoint: ResponsesEndpoint,
@@ -343,6 +479,7 @@ class ResponseAPI(
         val maxAttempts = rotation?.poolSize ?: 1
         var lastError: Throwable? = null
         repeat(maxAttempts) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val request = Request.Builder()
                 .url(endpoint.url)
                 .apply { endpoint.configureRequest(this) }
@@ -356,20 +493,28 @@ class ResponseAPI(
                 // await() waits for the response headers; reading the body can still block.
                 return@withContext client.newCall(request).await().use { response ->
                     if (!response.isSuccessful) {
-                        throw Exception("Failed to get response: ${response.code} ${response.body.string()}")
+                        val raw = response.body.string()
+                        if (rotation != null) {
+                            val failure = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                            throw responseFailure(failure, raw, response.code)
+                        }
+                        throw Exception("Failed to get response: ${response.code} $raw")
                     }
 
                     val bodyStr = response.body.string()
-                    Log.i(TAG, "generateText: $bodyStr")
+                    logResponseContent(TAG) { "generateText: $bodyStr" }
                     val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+                    if (rotation != null) {
+                        val result = bodyJson["response"] as? JsonObject ?: bodyJson
+                        val empty = !result.hasResponseOutput() && !bodyJson.hasResponseOutput()
+                        if (empty && bodyJson.isFailureEnvelope()) throw responseFailure(bodyJson, "Response failed")
+                    }
                     parseResponseOutput(bodyJson)
                 }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
-                if (!isKeyRetryableError(e)) throw e
+                if (rotation?.trySwitchKey(e, emittedAny = false) != true) throw e
                 lastError = e
-                rotation?.markFailed()
-                rotation?.rotate()
             }
         }
         throw lastError ?: IllegalStateException("unreachable")
@@ -390,11 +535,8 @@ class ResponseAPI(
 
         // v255/v290：密钥轮询状态（endpoint.keyRotation 为 null 时退化为单 key，与官方一致）。
         // emittedAny 记录本流是否已对用户吐出过内容 —— 吐过之后绝不换 key 重发（v285 规矩）。
-        val rotation = endpoint.keyRotation
-        val keyPoolSize = rotation?.poolSize ?: 1
-        var keySwitchCount = 0
-        var emittedAny = false
-
+        // v1073: the outer flow owns switching; this collector opens exactly one stream.
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
         val initialRequest = Request.Builder()
             .url(endpoint.url)
             .apply { endpoint.configureRequest(this) }
@@ -403,17 +545,19 @@ class ResponseAPI(
             .build()
 
         // v323：回调里不能调用 suspend 的 configureRequest，换 key 时只替换鉴权头。
-        fun requestWithKey(key: String): Request =
-            initialRequest.newBuilder().header("Authorization", "Bearer $key").build()
+        // v1073: configureRequest already attached the selected key or account credential.
 
-        logRequestBody(TAG, "streamText") { json.encodeToString(requestBody) }
+        // v1067: do not put video frames or sound into the provider debug log.
+        if (canLogResponseInput(messages, params.tools)) {
+            logRequestBody(TAG, "streamText") { json.encodeToString(requestBody) }
+        }
 
         val cacheReceipt = endpoint.codexStep?.receipt ?: params.agentCodexCache?.prepareRequest()
         val decoder = ResponseApiStreamDecoder(cacheReceipt?.let { it::usage })
 
         fun sendChunks(chunks: Iterable<StreamChunk>) {
             // v290：只要对用户发出去过内容就标记 —— 换 key 重发的双保险之一（见 trySwitchKey）
-            if (chunks.any()) emittedAny = true
+            // v1073: onEach marks progress before forwarding the first decoded chunk.
             chunks.forEach { chunk ->
                 trySend(endpoint.codexStep?.stamp(chunk) ?: chunk).onFailure { e ->
                     Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
@@ -429,17 +573,7 @@ class ResponseAPI(
         // canRetryWithNextKey 内含双保险：已吐过内容不重发；单趟最多把密钥池轮完（每把一遍）。
         // 池子轮完后错误上抛，由上层续跑 / 网络重试开新一趟 —— 冷却满 5 分钟的 key 会自动
         // 恢复参与选择，形成「反复轮询直到续跑次数耗尽」的完整闭环。
-        fun trySwitchKey(reason: String, retryable: Boolean, source: EventSourceListener): Boolean {
-            if (!retryable) return false
-            if (!canRetryWithNextKey(keySwitchCount, keyPoolSize, emittedAny)) return false
-            keySwitchCount++
-            rotation?.markFailed()
-            rotation?.rotate()
-            Log.w(TAG, "$reason，已切换 key 重试（第 $keySwitchCount 把 / 池共 $keyPoolSize 把）")
-            activeEventSource =
-                client.newEventSource(requestWithKey(rotation?.currentKey.orEmpty()), source)
-            return true
-        }
+        // v1073: trySwitchKey now runs in retryWhen, after the preceding source has closed.
 
         val turnStateOrigin = java.util.concurrent.atomic.AtomicReference<CodexTurnStateOrigin?>(null)
 
@@ -462,7 +596,7 @@ class ResponseAPI(
                 type: String?,
                 data: String
             ) {
-                Log.d(TAG, "onEvent: $id/$type $data")
+                logResponseContent(TAG) { "onEvent: $id/$type $data" }
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
                     val pending = pendingTurnStates
@@ -491,8 +625,11 @@ class ResponseAPI(
                     // v290：流内 error（HTTP 200 + SSE error 事件）以前直接 close —— 换 key 逻辑
                     // 只挂在 onFailure 的 HTTP 状态码上，流内限流一次 key 都不换就放弃。
                     // 现在按密钥类文本判定补上。
-                    if (trySwitchKey("onEvent: ${e.message}", isKeyRetryableError(e), this)) return
-                    close(e)
+                    // Propagate to the owning flow; never reopen from inside this callback.
+                    if (endpoint.keyRotation != null && e is HttpException) {
+                        val root = runCatching { json.parseToJsonElement(data) as? JsonObject }.getOrNull()
+                        close(responseFailure(root, e.message ?: "Response failed").apply { initCause(e) })
+                    } else close(e)
                 }
             }
 
@@ -509,30 +646,37 @@ class ResponseAPI(
                 // v255：密钥类错误（401/402/403/429）→ 标记失败并换下一个 key 重试。
                 // v290：换 key 次数与重发保护收敛进 trySwitchKey（把密钥池轮完为止）。
                 val code = response?.code
-                if (trySwitchKey(
-                        reason = "onFailure: key 错误(code=$code)",
-                        retryable = code != null && code in KEY_RETRYABLE_CODES,
-                        source = this,
-                    )
-                ) {
-                    return
-                }
-
+                // Keep the HTTP status even if the error body lacks a message.
                 var exception = t
 
                 t?.printStackTrace()
                 println("[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response")
 
-                val bodyRaw = response?.body?.stringSafe()
+                val keyErrorBody = endpoint.keyRotation != null && response != null &&
+                    (response.code >= 400 || response.body.contentType()?.subtype?.endsWith("json") == true)
+                val bodyRaw = if (keyErrorBody) {
+                    try { response.body.string() } catch (_: java.io.IOException) { null }
+                } else response?.body?.stringSafe()
+                if (keyErrorBody && code != null) {
+                    if (t is CancellationException) close(t) else {
+                        val detail = bodyRaw?.let { runCatching { json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+                        if (code < 400 && detail?.isFailureEnvelope() != true) {
+                            close(t ?: HttpException("Invalid streaming response: HTTP $code", code))
+                        } else {
+                            close(responseFailure(detail, bodyRaw?.takeIf { it.isNotBlank() } ?: "HTTP $code", code))
+                        }
+                    }
+                    return
+                }
                 try {
                     if (!bodyRaw.isNullOrBlank()) {
                         val bodyElement = Json.parseToJsonElement(bodyRaw)
-                        println(bodyElement)
+                        logResponseContent(TAG) { "onFailure: $bodyElement" }
                         exception = bodyElement.parseErrorDetail()
                         Log.i(TAG, "onFailure: $exception")
                     }
                 } catch (e: Throwable) {
-                    Log.w(TAG, "onFailure: failed to parse from $bodyRaw")
+                    logResponseContent(TAG) { "onFailure: failed to parse from $bodyRaw" }
                     e.printStackTrace()
                 } finally {
                     // v285：exception 为 null 时**绝不能**直接 close() —— 在 callbackFlow 里那等于
@@ -542,7 +686,11 @@ class ResponseAPI(
                     // 可能读不出来（stringSafe 只认原装 RealResponseBody），两个都空是真实场景：
                     // v284 的 Grok 额度用尽就是这样变成空回复的。
                     val cause = exception ?: streamFailureFallback(response, bodyRaw)
-                    close(if (endpoint.codexStep != null && response?.code == 401) me.rerere.ai.provider.CodexChildUnauthorized(cause) else cause)
+                    close(when {
+                        cause is CancellationException -> cause
+                        endpoint.codexStep != null && code == 401 -> me.rerere.ai.provider.CodexChildUnauthorized(cause)
+                        else -> cause
+                    })
                 }
             }
 
@@ -554,13 +702,15 @@ class ResponseAPI(
             }
         }
 
-        val firstRequest = if (rotation == null && endpoint.preserveConfiguredAuthorization) {
+        // v1073: API-key providers opt into the exact header written by configureRequest.
+        // Unmarked account endpoints keep the existing 401/authenticator handshake.
+        val firstRequest = if (endpoint.preserveConfiguredAuthorization || endpoint.keyRotation != null) {
             initialRequest
         } else {
-            requestWithKey(rotation?.currentKey.orEmpty())
+            initialRequest.newBuilder().header("Authorization", "Bearer").build()
         }
         val callerJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
-        if (cacheReceipt != null) kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
         val codexStep = endpoint.codexStep
         val codexMeter = params.agentCodexCache
         fun cleanupActiveStream() {
@@ -679,7 +829,9 @@ class ResponseAPI(
                 val effectiveMessages = owner?.let { currentOwner ->
                     params.agentCodexCache?.refineFollowUpMessages?.invoke(messages, currentOwner)
                 } ?: messages
-                buildMessages(effectiveMessages, params.agentCodexCache, owner).forEach { add(it) }
+                val codexVideo = capabilities === me.rerere.ai.provider.providers.chatgpt.CODEX_CAPABILITIES &&
+                    params.agentCodexCache == null && supportsCodexVideoModel(params.model.modelId)
+                buildMessages(effectiveMessages, params.agentCodexCache, owner, codexVideo).forEach { add(it) }
             }
 
             // reasoning
@@ -757,7 +909,7 @@ class ResponseAPI(
 
     internal fun buildMessages(messages: List<UIMessage>) = buildMessages(messages, null, null)
 
-    private fun buildMessages(messages: List<UIMessage>, meter: me.rerere.ai.provider.CodexAgentCache?, owner: String?) = buildJsonArray {
+    private fun buildMessages(messages: List<UIMessage>, meter: me.rerere.ai.provider.CodexAgentCache?, owner: String?, codexVideo: Boolean = false) = buildJsonArray {
         messages
             .filter { message ->
                 message.role != MessageRole.SYSTEM && (
@@ -769,10 +921,10 @@ class ResponseAPI(
             }
             .forEach { message ->
                 if (message.role == MessageRole.ASSISTANT) {
-                    if (owner == null) addAssistantItems(message, meter)
+                    if (owner == null) addAssistantItems(message, meter, codexVideo)
                     else addScopedCodexItems(message, owner)
                 } else {
-                    addUserItems(message)
+                    addUserItems(message, codexVideo)
                 }
             }
     }
@@ -799,7 +951,7 @@ class ResponseAPI(
         }
     }
 
-    private fun JsonArrayBuilder.addAssistantItems(message: UIMessage, meter: me.rerere.ai.provider.CodexAgentCache?) {
+    private fun JsonArrayBuilder.addAssistantItems(message: UIMessage, meter: me.rerere.ai.provider.CodexAgentCache?, codexVideo: Boolean = false) {
         val original = groupPartsByToolBoundary(message.parts)
         // v1058: parallel calls remain together; a later model request cannot move already-sent results.
         val groups = if (meter == null) original else original.flatMap { group ->
@@ -913,7 +1065,8 @@ class ResponseAPI(
                             put("type", "function_call_output")
                             put("call_id", tool.toolCallId)
                             val hasImage = tool.output.any { it is UIMessagePart.Image }
-                            if (hasImage) {
+                            val hasSound = codexVideo && tool.toolName == "read_codex_video" && tool.output.any { it.isClipForCodex() }
+                            if (hasImage || hasSound) {
                                 putJsonArray("output") {
                                     tool.output.forEach { part ->
                                         when (part) {
@@ -931,6 +1084,9 @@ class ResponseAPI(
                                                 put("type", "input_text")
                                                 put("text", part.text)
                                             })
+                                            is UIMessagePart.Audio -> if (hasSound && part.isClipForCodex()) {
+                                                addVideoAudio(part)
+                                            }
                                             else -> {}
                                         }
                                     }
@@ -982,8 +1138,11 @@ class ResponseAPI(
         })
     }
 
-    private fun JsonArrayBuilder.addUserItems(message: UIMessage) {
-        val contentParts = message.parts.filter { it is UIMessagePart.Text || it is UIMessagePart.Image }
+    private fun JsonArrayBuilder.addUserItems(message: UIMessage, codexVideo: Boolean) {
+        val contentParts = message.parts.filter {
+            it is UIMessagePart.Text || it is UIMessagePart.Image ||
+                (codexVideo && message.role == MessageRole.USER && it.isClipForCodex())
+        }
         if (contentParts.isNotEmpty()) {
             addContentItem(message.role, contentParts)
         }
@@ -995,7 +1154,7 @@ class ResponseAPI(
         add(buildJsonObject {
             put("role", JsonPrimitive(role.name.lowercase()))
 
-            if (parts.isOnlyTextPart()) {
+            if (parts.isOnlyTextPart() && parts.none { it is UIMessagePart.Audio }) {
                 put("content", (parts.first() as UIMessagePart.Text).text)
             } else {
                 putJsonArray("content") {
@@ -1021,6 +1180,7 @@ class ResponseAPI(
                                 })
                             }
 
+                            is UIMessagePart.Audio -> if (part.isClipForCodex()) addVideoAudio(part)
                             else -> {}
                         }
                     }
@@ -1030,7 +1190,6 @@ class ResponseAPI(
     }
 
     internal fun parseResponseOutput(jsonObject: JsonObject): TextGenerationResult {
-        println(jsonObject)
         val outputs = jsonObject["output"]?.jsonArray ?: error("output not found")
         val parts = arrayListOf<UIMessagePart>()
 

@@ -84,7 +84,7 @@ import kotlin.uuid.Uuid
  * 概览里的一张卡片：一轮对话 = 一条用户消息 + 后面跟着的助手回复（工具调用会拆成多个节点，这里合并）。
  * 对话开头没有用户消息时（如开场白），[user] 为空。
  */
-private data class PreviewRound(
+internal data class PreviewRound(
     // 这一轮第一个节点的 id，用作列表 key
     val id: Uuid,
     // 点击跳转的目标，取这一轮第一个节点
@@ -99,9 +99,19 @@ private data class PreviewRound(
     val favorite: Boolean,
     // 压缩摘要单独成一张卡片，摘要正文可能在 userText 或 replyText
     val checkpoint: Boolean,
+    val hasBrief: Boolean = false,
 ) {
     fun matches(query: String): Boolean =
         userText.contains(query, ignoreCase = true) || replyText.contains(query, ignoreCase = true)
+
+    // v1068: locate both hits on the worker and pass only small snippets to a visible search card.
+    fun searchHit(term: String): PreviewRound? {
+        if (term.isEmpty()) return this
+        val question = userText.indexOf(term, ignoreCase = true)
+        val answer = replyText.indexOf(term, ignoreCase = true)
+        if (question < 0 && answer < 0) return null
+        return copy(userText = positionSnippet(userText, question), replyText = positionSnippet(replyText, answer))
+    }
 }
 
 private fun List<MessageNode>.toPreviewRounds(): List<PreviewRound> {
@@ -114,22 +124,35 @@ private fun List<MessageNode>.toPreviewRounds(): List<PreviewRound> {
         }
         groups.last().add(IndexedValue(index, node))
     }
-    return groups.map { group ->
-        val user = group.first().value.currentMessage.takeIf { it.role == MessageRole.USER }
-        val replies = group.map { it.value.currentMessage }.filter { it.role != MessageRole.USER }
-        PreviewRound(
-            id = group.first().value.id,
-            firstIndex = group.first().index,
-            lastIndex = group.last().index,
-            user = user,
-            reply = replies.lastOrNull(),
-            userText = user?.toPreviewText().orEmpty(),
-            replyText = replies.map { it.toPreviewText() }.filter { it.isNotEmpty() }.joinToString(" "),
-            replyParts = replies.flatMap { it.parts },
-            favorite = group.any { it.value.isFavorite },
-            checkpoint = user?.isPreviewCompressionSummary() == true,
-        )
+    return groups.map(::buildPreviewRound)
+}
+
+// v1068: the picker and the normal overview share search text, cards and highlighting. Its
+// indices always refer to the complete history, never to filtered search results.
+internal fun positionRows(timeline: me.rerere.rikkahub.service.ClassicTimeline): List<PreviewRound> {
+    val nodes = timeline.source.messageNodes
+    return timeline.starts.mapIndexed { i, start ->
+        val end = timeline.starts.getOrNull(i + 1) ?: nodes.size
+        buildPreviewRound((start until end).map { IndexedValue(it, nodes[it]) })
     }
+}
+
+private fun buildPreviewRound(group: List<IndexedValue<MessageNode>>): PreviewRound {
+    val user = group.first().value.currentMessage.takeIf { it.role == MessageRole.USER }
+    val replies = group.map { it.value.currentMessage }.filter { it.role != MessageRole.USER }
+    return PreviewRound(
+        id = group.first().value.id,
+        firstIndex = group.first().index,
+        lastIndex = group.last().index,
+        user = user,
+        reply = replies.lastOrNull(),
+        userText = user?.toPreviewText().orEmpty(),
+        replyText = replies.map { it.toPreviewText() }.filter { it.isNotEmpty() }.joinToString(" "),
+        replyParts = replies.flatMap { it.parts },
+        favorite = group.any { it.value.isFavorite },
+        checkpoint = user?.isPreviewCompressionSummary() == true,
+        hasBrief = replies.any { it.replyBrief?.enabled == true },
+    )
 }
 
 /**
@@ -262,7 +285,7 @@ private val PreviewSearchBarHeight = 52.dp
 private const val PreviewEmptyKey = "PreviewEmpty"
 
 @Composable
-private fun PreviewSearchBar(
+internal fun PreviewSearchBar(
     query: String,
     onQueryChange: (String) -> Unit,
     resultCount: Int,
@@ -330,7 +353,7 @@ private fun PreviewSearchBar(
 }
 
 @Composable
-private fun PreviewRoundCard(
+internal fun PreviewRoundCard(
     round: PreviewRound,
     query: String,
     assistant: Assistant?,
@@ -338,10 +361,12 @@ private fun PreviewRoundCard(
     isCurrent: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
         onClick = onClick,
+        enabled = enabled,
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
         color = colors.surfaceContainer,
@@ -351,6 +376,7 @@ private fun PreviewRoundCard(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            if (round.hasBrief) Text("已精简", color = colors.primary, style = MaterialTheme.typography.labelSmall)
             // 用户消息：一行
             val user = round.user
             if (user != null) {
@@ -636,6 +662,12 @@ private fun extractMatchingSnippet(text: String, query: String): String {
 }
 
 private const val SnippetContextLength = 24
+
+internal fun positionSnippet(text: String, at: Int): String {
+    if (at < 4) return text.take(SnippetMaxLength)
+    val start = at - 3
+    return "…" + text.substring(start, start + minOf(text.length - start, SnippetMaxLength - 1))
+}
 
 // 卡片最多显示两行，留足宽屏和小字号的余量
 private const val SnippetMaxLength = 300

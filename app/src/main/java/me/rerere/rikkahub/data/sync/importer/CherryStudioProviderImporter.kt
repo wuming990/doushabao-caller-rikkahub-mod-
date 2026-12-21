@@ -132,6 +132,7 @@ object CherryStudioProviderImporter {
             is ProviderSetting.Grok -> "grok|${provider.id}"
             is ProviderSetting.GeminiOAuth -> "gemini_oauth|${provider.id}"
             is ProviderSetting.GeminiWeb -> "gemini_web|${provider.id}"
+            is ProviderSetting.AntigravityAcp -> "antigravity_acp|${provider.id}"
         }
     }
 }

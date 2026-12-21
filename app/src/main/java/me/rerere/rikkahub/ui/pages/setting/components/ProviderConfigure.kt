@@ -154,6 +154,7 @@ fun ProviderConfigure(
                 is ProviderSetting.Grok -> GrokProviderConfigure(provider, onEdit)
                 is ProviderSetting.Codex -> CodexProviderConfigure(provider, onEdit)
                 is ProviderSetting.GeminiOAuth -> GeminiProviderConfigure(provider, onEdit)
+                is ProviderSetting.AntigravityAcp -> AcpConfigure(provider, onEdit)
                 is ProviderSetting.GeminiWeb -> GeminiWebProviderConfigure(provider, onEdit, onVerifiedGeminiLogin)
             }
         }

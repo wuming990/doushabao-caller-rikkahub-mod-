@@ -48,6 +48,9 @@ import me.rerere.hugeicons.stroke.Edit01
 import me.rerere.hugeicons.stroke.FavouriteCircle
 import me.rerere.hugeicons.stroke.GitFork
 import me.rerere.hugeicons.stroke.MoreVertical
+import me.rerere.hugeicons.stroke.Package01
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import me.rerere.hugeicons.stroke.Refresh03
 import me.rerere.hugeicons.stroke.Share04
 import me.rerere.hugeicons.stroke.StopCircle
@@ -266,6 +269,8 @@ fun ChatMessageActionsSheet(
     isFavorite: Boolean = false,
     onToggleFavorite: (() -> Unit)? = null,
     onWebViewPreview: () -> Unit,
+    onCompressReply: (() -> Unit)? = null,
+    onKeepRound: (() -> Unit)? = null,
     onDismissRequest: () -> Unit
 ) {
     ModalBottomSheet(
@@ -295,12 +300,20 @@ fun ChatMessageActionsSheet(
                     )
                 )
             }
+            if (onCompressReply != null) {
+                val title = if (message.replyBrief?.enabled == true) "查看或恢复精简" else "压缩此条回复"
+                add(MessageSheetAction(HugeIcons.Package01, title, onClick = onCompressReply))
+            }
+            if (onKeepRound != null) {
+                add(MessageSheetAction(HugeIcons.Package01, "从此轮开始保留", onClick = onKeepRound))
+            }
             add(MessageSheetAction(HugeIcons.Delete01, stringResource(R.string.delete), destructive = true, onClick = onDelete))
         }
 
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .then(if (onCompressReply != null || onKeepRound != null) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,

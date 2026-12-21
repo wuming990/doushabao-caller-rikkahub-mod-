@@ -52,6 +52,7 @@ val ProviderSetting.supportsBuiltInSearch: Boolean
         is ProviderSetting.GeminiOAuth -> false
         // v323：网页版也不暴露模型内置搜索（搜索由 Gemini 网页自己决定，不在请求里）
         is ProviderSetting.GeminiWeb -> false
+        is ProviderSetting.AntigravityAcp -> false
     }
 
 @Serializable
@@ -474,6 +475,35 @@ sealed class ProviderSetting {
                 shortDescription = shortDescription,
             )
         }
+    }
+
+    // v1071: only catalog settings. Google CLI owns its private profile, never our backups.
+    @Serializable
+    @SerialName("antigravity_acp")
+    data class AntigravityAcp(
+        override val id: Uuid = Uuid.random(),
+        override val enabled: Boolean = false,
+        override val name: String = "反重力 ACP",
+        override val models: List<Model> = emptyList(),
+        override val customHeaders: List<CustomHeader> = emptyList(),
+        @Transient override val builtIn: Boolean = true,
+        @Transient override val description: @Composable () -> Unit = {},
+        @Transient override val shortDescription: @Composable () -> Unit = {},
+    ) : ProviderSetting() {
+        override fun copyProvider(
+            id: Uuid,
+            enabled: Boolean,
+            name: String,
+            models: List<Model>,
+            customHeaders: List<CustomHeader>,
+            builtIn: Boolean,
+            description: @Composable (() -> Unit),
+            shortDescription: @Composable (() -> Unit),
+        ): ProviderSetting = copy(
+            id = id, enabled = enabled, name = name, models = models,
+            customHeaders = customHeaders, builtIn = builtIn,
+            description = description, shortDescription = shortDescription,
+        )
     }
 
     companion object {

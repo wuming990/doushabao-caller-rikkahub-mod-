@@ -64,6 +64,8 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Job
 import me.rerere.ai.core.ReasoningLevel
+import me.rerere.rikkahub.data.codex.canUseCodexVideo
+import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.hugeicons.HugeIcons
@@ -99,9 +101,15 @@ import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AutoCompressModelSource
+import me.rerere.rikkahub.data.model.AutoPlan
+import me.rerere.rikkahub.data.model.autoPlanFor
+import me.rerere.rikkahub.data.model.editAutoPlan
+import me.rerere.rikkahub.data.model.parseThresholdK
+import me.rerere.rikkahub.data.model.thresholdK
 import me.rerere.rikkahub.data.model.automaticTargetModelIds
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.service.ClassicBoundary
 import me.rerere.rikkahub.service.CompressionModelSource
 import me.rerere.rikkahub.ui.components.ui.ExtensionSelector
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionCamera
@@ -123,8 +131,7 @@ private val SPECIAL_MODEL_THRESHOLD_OPTIONS = listOf(32, 64, 128, 272, 372, 500,
 
 /** 250000 -> 250K，1000000 -> 1M。用于特殊模型那一行的小标签。 */
 private fun formatTriggerTokens(tokens: Int): String {
-    val valueK = (tokens + 999) / 1_000
-    return if (valueK >= 1_000) "${valueK / 1_000}M" else "${valueK}K"
+    return if (tokens > 0 && tokens % 1_000_000 == 0) "${tokens / 1_000_000}M" else "${thresholdK(tokens)}K"
 }
 
 @Composable
@@ -137,12 +144,14 @@ internal fun FilesPicker(
     // v268：经典压缩（官方旧版流程）入口
     // v1032：第三个参数 = 「用户发言保护」，只作用于经典压缩；智能压缩本来就保留用户原话，不受影响。
     onCompressContextClassic: (additionalPrompt: String, keepRecentMessages: Int, protectUserMessages: Boolean) -> Job = { _, _, _ -> Job() },
+    onCompressAt: ((String, ClassicBoundary, Boolean) -> Job)? = null,
     // v1024：离开后重新打开时附着原对话的应用级压缩任务。
     runningCompressionJob: Job? = null,
     onUpdateAssistant: (Assistant) -> Unit,
     // v323：3.1 的聊天页会传这个回调；我们的工作区切换仍走 onUpdateConversation
     onUpdateWorkspaceCwd: (String?) -> Unit = {},
     onUpdateSettings: (Settings) -> Unit = {},
+    onCompressionSettings: ((Settings) -> Settings) -> Unit,
     onUpdateConversation: (Conversation) -> Unit = {},
     showInjectionSheet: Boolean = false,
     onShowInjectionSheetChange: (Boolean) -> Unit = {},
@@ -181,9 +190,13 @@ internal fun FilesPicker(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        val videoModel = settings.getChatModelOf(conversation)
+        val codexVideo = settings.groupChatConfigs[conversation.id]?.enabled != true &&
+            canUseCodexVideo(videoModel?.findProvider(settings.providers), videoModel)
         // v255：附件限制说明（对齐主流 AI 应用；选择阶段先讲清规则）
         Text(
-            text = "支持图片 / 视频 / 音频 / 文档：图片单个 ≤20MB，其它 ≤50MB，一次最多 20 个",
+            text = if (codexVideo) "视频单个 ≤512 MB，图片 ≤20 MB，其它 ≤50 MB，一次最多 20 个。手机按需发送画面和声音，不直传原片。" else
+                "支持图片 / 视频 / 音频 / 文档：图片单个 ≤20MB，其它 ≤50MB，一次最多 20 个",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.fillMaxWidth(),
@@ -200,12 +213,20 @@ internal fun FilesPicker(
 
             ImagePickButton(onClick = onPickImage)
 
+            // v1067: Codex is model-specific. Keep the original Google-only audio gate below.
             if (canAttachVideo(provider)) {
+                VideoPickButton(onClick = onPickVideo)
+            } else if (codexVideo) {
                 VideoPickButton(onClick = onPickVideo)
             }
 
             if (provider != null && provider is ProviderSetting.Google) {
                 AudioPickButton(onClick = onPickAudio)
+            }
+
+            // v1071: ACP has its own media path, unrelated to Google OAuth or local Codex clips.
+            if (provider is ProviderSetting.AntigravityAcp) {
+                AcpAttachmentButtons(video = onPickVideo, audio = onPickAudio)
             }
 
             FilePickButton(onClick = onPickFile)
@@ -391,40 +412,63 @@ internal fun FilesPicker(
                 },
         )
 
-        // Auto Compress Switch
+        // v1076: one switch. The headline always exposes both the active route and the effective number.
+        val plan = settings.autoPlanFor(assistant)
+        val effective = plan.limit(currentChatModel)
+        val special = plan.overrides.any { it.modelId == currentChatModel?.id && it.triggerTokens > 0 }
+        var showPlan by remember(assistant.id) { mutableStateOf(false) }
+        fun changePlan(transform: (AutoPlan) -> AutoPlan) {
+            onCompressionSettings { live -> live.editAutoPlan(assistant.id, transform) }
+        }
+        fun toggle(enabled: Boolean) {
+            changePlan { it.copy(enabled = enabled) }
+            showPlan = enabled
+        }
         ListItem(
-            leadingContent = {
-                Icon(
-                    imageVector = HugeIcons.Package01,
-                    contentDescription = stringResource(R.string.chat_page_auto_compress_context),
-                )
-            },
-            headlineContent = {
-                Text(stringResource(R.string.chat_page_auto_compress_context))
-            },
+            leadingContent = { Icon(HugeIcons.Package01, contentDescription = null) },
+            headlineContent = { Text(stringResource(R.string.chat_page_auto_compress_context)) },
             supportingContent = {
-                Text(stringResource(R.string.chat_page_auto_compress_context_desc))
+                if (plan.enabled) {
+                    val action = if (plan.fork) "另开对话" else if (plan.during) "原对话 · 到线就压" else "原对话 · 回复后压"
+                    val kind = if (plan.classic) "经典" else "智能"
+                    val byModel = if (special) "（特殊模型）" else ""
+                    Text("$action · $kind · ${formatTriggerTokens(effective)}$byModel")
+                    if (plan.bothWereOn) Text("两处原来都开着，已选另开对话，点这里可切换。")
+                }
             },
             trailingContent = {
-                Switch(
-                    checked = assistant.enableAutoCompress,
-                    onCheckedChange = { enabled ->
-                        onUpdateAssistant(assistant.copy(enableAutoCompress = enabled))
-                    },
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(checked = plan.enabled, onCheckedChange = ::toggle)
+                    if (plan.enabled) Icon(if (showPlan) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                        contentDescription = if (showPlan) "收起" else "展开", modifier = Modifier.padding(start=6.dp).size(18.dp))
+                }
             },
-            colors = ListItemDefaults.colors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainer
-            ),
-            modifier = Modifier
-                .clip(MaterialTheme.shapes.large)
-                .clickable {
-                    onUpdateAssistant(assistant.copy(enableAutoCompress = !assistant.enableAutoCompress))
-                },
+            colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            modifier = Modifier.clip(MaterialTheme.shapes.large).clickable {
+                if (!plan.enabled) toggle(true) else showPlan = !showPlan
+            },
         )
+        val expandedAuto = plan.enabled && showPlan
+        if (expandedAuto) {
+            AutoChoice("自动方式", "另开对话", "留在原对话", plan.fork) { fork -> changePlan { it.copy(fork=fork) } }
+            if (plan.fork) {
+                Text("到线后，下次发送时另开对话，原对话保留。", style=MaterialTheme.typography.bodySmall)
+            } else {
+                AutoChoice("压缩时机", "到线就压", "回复结束后", plan.during) { during ->
+                    changePlan { it.copy(afterReplyOnly=!during) }
+                }
+                if (plan.during) Text("工具执行完这一步再压，压完接着回复。", style=MaterialTheme.typography.bodySmall)
+            }
+            AutoChoice("压缩方式", "智能", "经典", !plan.classic) { smart -> changePlan { it.copy(classic=!smart) } }
+            if (plan.classic) {
+                AutoSwitch(stringResource(R.string.chat_page_compress_classic_protect_user), plan.protect) { v ->
+                    changePlan { it.copy(protect=v) }
+                }
+            }
+            AutoSwitch("先精简工具记录", plan.localFirst) { v -> changePlan { it.copy(localFirst=v) } }
+        }
 
-        // Auto Compress Model
-        if (assistant.enableAutoCompress) {
+        if (expandedAuto && !plan.classic) {
             val fixedCompressModelName = settings.findModelById(settings.compressModelId)?.displayLabel(settings.providers)
                 ?: stringResource(R.string.chat_page_compress_no_model)
             ListItem(
@@ -434,20 +478,20 @@ internal fun FilesPicker(
                 supportingContent = {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         AutoCompressionModelOption(
-                            selected = assistant.autoCompressModelSource == AutoCompressModelSource.CURRENT_CHAT,
+                            selected = plan.modelSource == AutoCompressModelSource.CURRENT_CHAT,
                             title = stringResource(R.string.chat_page_compress_current_model),
                             modelName = currentChatModel?.displayLabel(settings.providers)
                                 ?: stringResource(R.string.chat_page_compress_no_model),
                             onClick = {
-                                onUpdateAssistant(assistant.copy(autoCompressModelSource = AutoCompressModelSource.CURRENT_CHAT))
+                                changePlan { it.copy(modelSource = AutoCompressModelSource.CURRENT_CHAT) }
                             },
                         )
                         AutoCompressionModelOption(
-                            selected = assistant.autoCompressModelSource == AutoCompressModelSource.FIXED,
+                            selected = plan.modelSource == AutoCompressModelSource.FIXED,
                             title = stringResource(R.string.chat_page_compress_fixed_model),
                             modelName = fixedCompressModelName,
                             onClick = {
-                                onUpdateAssistant(assistant.copy(autoCompressModelSource = AutoCompressModelSource.FIXED))
+                                changePlan { it.copy(modelSource = AutoCompressModelSource.FIXED) }
                             },
                         )
                     }
@@ -459,97 +503,9 @@ internal fun FilesPicker(
             )
         }
 
-        // Auto Compress Threshold: directly enter the actual trigger value in K.
-        if (assistant.enableAutoCompress) {
-            val windowOptions = remember { listOf(32, 64, 128, 272, 372, 500, 1_000) }
-            var customThresholdK by remember(assistant.id) {
-                mutableStateOf(((assistant.autoCompressTriggerTokens + 999) / 1_000).toString())
-            }
-            val currentK = (assistant.autoCompressTriggerTokens + 999) / 1_000
-            fun formatThreshold(valueK: Int): String = if (valueK >= 1_000) {
-                "${valueK / 1_000}M"
-            } else {
-                "${valueK}K"
-            }
-            ListItem(
-                headlineContent = {
-                    Text(stringResource(R.string.chat_page_auto_compress_window))
-                },
-                supportingContent = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = stringResource(
-                                R.string.chat_page_auto_compress_window_desc,
-                                formatThreshold(currentK),
-                            ),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        OutlinedTextField(
-                            value = customThresholdK,
-                            onValueChange = { value ->
-                                customThresholdK = value.filter { it.isDigit() }
-                                customThresholdK.toIntOrNull()
-                                    ?.takeIf { it > 0 }
-                                    ?.let { thresholdK ->
-                                        onUpdateAssistant(
-                                            assistant.copy(
-                                                autoCompressTriggerTokens = (thresholdK.toLong() * 1_000)
-                                                    .coerceAtMost(Int.MAX_VALUE.toLong())
-                                                    .toInt(),
-                                            )
-                                        )
-                                    }
-                            },
-                            label = { Text(stringResource(R.string.chat_page_auto_compress_custom_threshold)) },
-                            supportingText = {
-                                Text(stringResource(R.string.chat_page_auto_compress_custom_threshold_desc))
-                            },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            windowOptions.forEach { option ->
-                                val selected = option == currentK
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = if (selected) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceContainerHighest
-                                    },
-                                    modifier = Modifier.clickable {
-                                        customThresholdK = option.toString()
-                                        onUpdateAssistant(
-                                            assistant.copy(autoCompressTriggerTokens = option * 1_000)
-                                        )
-                                    },
-                                ) {
-                                    Text(
-                                        text = formatThreshold(option),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (selected) {
-                                            MaterialTheme.colorScheme.onPrimary
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurface
-                                        },
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                },
-                colors = ListItemDefaults.colors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainer
-                ),
-                modifier = Modifier.clip(MaterialTheme.shapes.large),
-            )
+        if (expandedAuto) {
+            AutoNumber(assistant.id, plan.tokens) { number -> changePlan { it.copy(tokens=number) } }
+            if (special) Text("当前模型按 ${formatTriggerTokens(effective)} 触发，点下方特殊模型可改。", style=MaterialTheme.typography.bodySmall)
         }
 
         // 特殊模型：只有被选中的模型走自己的触发值，其余模型继续用上面的助手自定义触发值。
@@ -557,7 +513,7 @@ internal fun FilesPicker(
         //
         // 界面上默认收起，只显示一行摘要，避免模型多了以后把整个「+」面板占满；
         // 展开后一个模型一行，数值做成可点的小标签，点开才弹出输入框和快捷档位。
-        if (assistant.enableAutoCompress) {
+        if (expandedAuto) {
             val overrides = settings.autoCompressModelOverrides
             val overridePickerState = rememberModelListState(
                 modelId = null,
@@ -567,8 +523,8 @@ internal fun FilesPicker(
             var overridesExpanded by remember { mutableStateOf(false) }
             var editingOverrideId by remember { mutableStateOf<Uuid?>(null) }
 
-            fun writeOverrides(next: List<AutoCompressModelOverride>) {
-                onUpdateSettings(settings.copy(autoCompressModelOverrides = next))
+            fun writeOverrides(change: (List<AutoCompressModelOverride>) -> List<AutoCompressModelOverride>) {
+                onCompressionSettings { live -> live.copy(autoCompressModelOverrides=change(live.autoCompressModelOverrides)) }
             }
 
             ListItem(
@@ -659,9 +615,7 @@ internal fun FilesPicker(
                                             if (editingOverrideId == override.modelId) {
                                                 editingOverrideId = null
                                             }
-                                            writeOverrides(
-                                                overrides.filterNot { it.modelId == override.modelId }
-                                            )
+                                            writeOverrides { list -> list.filterNot { it.modelId == override.modelId } }
                                         }
                                     ) {
                                         Icon(
@@ -687,96 +641,19 @@ internal fun FilesPicker(
             if (editingOverride != null) {
                 val editingName = settings.findModelById(editingOverride.modelId)?.displayLabel(settings.providers)
                     ?: stringResource(R.string.chat_page_auto_compress_special_model_missing)
-                var editingValueK by remember(editingOverride.modelId) {
-                    mutableStateOf(((editingOverride.triggerTokens + 999) / 1_000).toString())
-                }
-                val currentK = (editingOverride.triggerTokens + 999) / 1_000
                 AlertDialog(
                     onDismissRequest = { editingOverrideId = null },
-                    title = {
-                        Text(
-                            text = editingName,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
+                    title = { Text(editingName, maxLines=2, overflow=TextOverflow.Ellipsis) },
                     text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            OutlinedTextField(
-                                value = editingValueK,
-                                onValueChange = { input ->
-                                    editingValueK = input.filter { it.isDigit() }
-                                    editingValueK.toIntOrNull()
-                                        ?.takeIf { it > 0 }
-                                        ?.let { thresholdK ->
-                                            val updated = (thresholdK.toLong() * 1_000)
-                                                .coerceAtMost(Int.MAX_VALUE.toLong())
-                                                .toInt()
-                                            writeOverrides(
-                                                overrides.map { entry ->
-                                                    if (entry.modelId == editingOverride.modelId) {
-                                                        entry.copy(triggerTokens = updated)
-                                                    } else {
-                                                        entry
-                                                    }
-                                                }
-                                            )
-                                        }
-                                },
-                                label = {
-                                    Text(stringResource(R.string.chat_page_auto_compress_special_model_trigger))
-                                },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                SPECIAL_MODEL_THRESHOLD_OPTIONS.forEach { option ->
-                                    val selected = option == currentK
-                                    Surface(
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = if (selected) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            MaterialTheme.colorScheme.surfaceContainerHighest
-                                        },
-                                        modifier = Modifier.clickable {
-                                            editingValueK = option.toString()
-                                            writeOverrides(
-                                                overrides.map { entry ->
-                                                    if (entry.modelId == editingOverride.modelId) {
-                                                        entry.copy(triggerTokens = option * 1_000)
-                                                    } else {
-                                                        entry
-                                                    }
-                                                }
-                                            )
-                                        },
-                                    ) {
-                                        Text(
-                                            text = formatTriggerTokens(option * 1_000),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = if (selected) {
-                                                MaterialTheme.colorScheme.onPrimary
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurface
-                                            },
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                        )
-                                    }
-                                }
+                        Column(Modifier.verticalScroll(rememberScrollState())) {
+                            AutoNumber(editingOverride.modelId, editingOverride.triggerTokens) { number ->
+                                writeOverrides { list -> list.map { entry ->
+                                    if (entry.modelId == editingOverride.modelId) entry.copy(triggerTokens=number) else entry
+                                } }
                             }
                         }
                     },
-                    confirmButton = {
-                        TextButton(onClick = { editingOverrideId = null }) {
-                            Text(stringResource(R.string.confirm))
-                        }
-                    },
+                    confirmButton = { TextButton(onClick={ editingOverrideId=null }) { Text(stringResource(R.string.confirm)) } },
                 )
             }
 
@@ -785,19 +662,10 @@ internal fun FilesPicker(
                 selectedModelIds = overrides.map { it.modelId }.toSet(),
                 dismissOnSelect = false,
                 onSelect = { model ->
-                    val existing = settings.autoCompressModelOverrides
-                    onUpdateSettings(
-                        settings.copy(
-                            autoCompressModelOverrides = if (existing.any { it.modelId == model.id }) {
-                                existing.filterNot { it.modelId == model.id }
-                            } else {
-                                existing + AutoCompressModelOverride(
-                                    modelId = model.id,
-                                    triggerTokens = assistant.autoCompressTriggerTokens.coerceAtLeast(1_000),
-                                )
-                            }
-                        )
-                    )
+                    writeOverrides { existing ->
+                        if (existing.any { it.modelId == model.id }) existing.filterNot { it.modelId == model.id }
+                        else existing + AutoCompressModelOverride(model.id, plan.tokens.coerceAtLeast(1))
+                    }
                 },
             )
         }
@@ -1838,7 +1706,35 @@ internal fun FilesPicker(
 
     // Compress Context Dialog
     if (showCompressDialog) {
+        ChatCompressionDialog(
+            conversation = conversation, assistant = assistant, settings = settings,
+            onCompressContext = onCompressContext, onCompressContextClassic = onCompressContextClassic,
+            onCompressAt = onCompressAt, runningCompressionJob = runningCompressionJob,
+            onDismiss = {
+                onShowCompressDialogChange(false)
+                onDismiss()
+            },
+        )
+    }
+}
+
+@Composable
+internal fun ChatCompressionDialog(
+    conversation: Conversation,
+    assistant: Assistant,
+    settings: Settings,
+    onCompressContext: (String, CompressionModelSource, String) -> Job,
+    onCompressContextClassic: (String, Int, Boolean) -> Job,
+    onCompressAt: ((String, ClassicBoundary, Boolean) -> Job)?,
+    initialBoundary: ClassicBoundary? = null,
+    runningCompressionJob: Job?,
+    onDismiss: () -> Unit,
+) {
+    androidx.compose.runtime.key(conversation.id, onCompressAt != null) {
         CompressContextDialog(
+            conversation = conversation,
+            initialBoundary = initialBoundary,
+            onConfirmPosition = onCompressAt,
             currentModelName = settings.findModelById(
                 assistant.chatModelId ?: settings.chatModelId
             )?.displayLabel(settings.providers) ?: stringResource(R.string.chat_page_compress_no_model),
@@ -1849,15 +1745,12 @@ internal fun FilesPicker(
             } else {
                 settings.compressPrompt
             },
-            onDismiss = {
-                onShowCompressDialogChange(false)
-                onDismiss()
-            },
+            onDismiss = onDismiss,
             onConfirm = { additionalPrompt, modelSource, customPrompt ->
                 onCompressContext(additionalPrompt, modelSource, customPrompt)
             },
             // v268：双模式——初始模式记住上次选择；经典模式走官方旧版流程
-            initialClassicMode = settings.compressUseClassicMode,
+            initialClassicMode = settings.compressUseClassicMode || initialBoundary != null,
             // v1032：经典压缩的「用户发言保护」同样记住上次选择
             initialClassicProtectUserMessages = settings.compressClassicProtectUserMessages,
             runningJob = runningCompressionJob,
@@ -1997,6 +1890,59 @@ private fun AgentReasoningLevelRow(
                 TextButton(onClick = { selecting = false }) { Text(stringResource(android.R.string.cancel)) }
             },
         )
+    }
+}
+
+@Composable
+private fun AutoChoice(label: String, a: String, b: String, first: Boolean, select: (Boolean) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(label, style=MaterialTheme.typography.labelMedium)
+        Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+            listOf(a,b).forEachIndexed { i, title ->
+                val selected = (i == 0) == first
+                Surface(Modifier.weight(1f).clip(MaterialTheme.shapes.medium)
+                    .selectable(selected,role=Role.RadioButton) { select(i==0) }, shape=MaterialTheme.shapes.medium,
+                    color=if(selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh) {
+                    Box(Modifier.heightIn(min=44.dp).padding(6.dp),contentAlignment=Alignment.Center) {
+                        Text(title,style=MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoSwitch(label:String, value:Boolean, set:(Boolean)->Unit) {
+    Row(Modifier.fillMaxWidth().clickable { set(!value) },verticalAlignment=Alignment.CenterVertically) {
+        Text(label,modifier=Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium)
+        Switch(checked=value,onCheckedChange=set)
+    }
+}
+
+@Composable
+private fun AutoNumber(owner: Uuid, value: Int, set: (Int) -> Unit) {
+    var edit by remember(owner) { mutableStateOf(thresholdK(value)) }
+    Column(verticalArrangement=Arrangement.spacedBy(6.dp)) {
+        OutlinedTextField(value=edit, onValueChange={ next ->
+            val input=next.replace(',', '.')
+            if (input.length <= 14 && input.all { it in '0'..'9' || it == '.' }) {
+                edit=input
+                parseThresholdK(input)?.let(set)
+            }
+        }, label={Text("触发值（K）")}, singleLine=true, modifier=Modifier.fillMaxWidth(),
+            keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal),
+            isError=parseThresholdK(edit)==null,
+            supportingText={ Text(if (parseThresholdK(edit)==null) "输入有效数字，当前仍为 ${formatTriggerTokens(value)}" else "${value} token") })
+        FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(6.dp), verticalArrangement=Arrangement.spacedBy(4.dp)) {
+            SPECIAL_MODEL_THRESHOLD_OPTIONS.forEach { k ->
+                val n=k*1000
+                Surface(Modifier.clip(MaterialTheme.shapes.small).clickable { edit=thresholdK(n);set(n) },
+                    shape=MaterialTheme.shapes.small, color=if(n==value) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest) {
+                    Text(formatTriggerTokens(n),Modifier.padding(horizontal=10.dp,vertical=7.dp),style=MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
     }
 }
 
@@ -2183,6 +2129,12 @@ fun TakePicButton(onLaunchCamera: () -> Unit = {}) {
     }) {
         onLaunchCamera()
     }
+}
+
+@Composable
+private fun AcpAttachmentButtons(video: () -> Unit, audio: () -> Unit) {
+    VideoPickButton(onClick = video)
+    AudioPickButton(onClick = audio)
 }
 
 @Composable

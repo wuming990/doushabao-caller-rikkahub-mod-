@@ -34,7 +34,7 @@ class Migration_32_34_ProductionTest {
     )
 
     @Test
-    fun productionOpenUpgrades32To34WithoutLosingMessagesOrMountingOldWorkspaces() {
+    fun productionOpenUpgrades32To35WithoutLosingMessagesOrMountingOldWorkspaces() {
         val sandbox = temporaryFolder.newFolder("isolated-database")
         val name = File(sandbox, "fixture.db").absolutePath
         val context = object : ContextWrapper(target) {
@@ -64,7 +64,12 @@ class Migration_32_34_ProductionTest {
         val database = AppDatabaseFactory.create(context, name)
         try {
             val upgraded = database.openHelper.writableDatabase
-            assertEquals(34, upgraded.version)
+            assertEquals(35, upgraded.version)
+            // v1061: legacy raw strings are not UIMessage objects. Failing to derive a preview must be harmless.
+            upgraded.query("SELECT preview FROM ConversationEntity WHERE id = 'old-chat'").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("", cursor.getString(0))
+            }
             upgraded.query("SELECT title FROM ConversationEntity WHERE id = 'old-chat'").use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals("旧对话", cursor.getString(0))

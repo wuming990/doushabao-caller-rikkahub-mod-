@@ -50,6 +50,7 @@ fun rememberProviderQuota(providerSetting: ProviderSetting): Result<ProviderQuot
         is ProviderSetting.Codex -> null
         is ProviderSetting.GeminiOAuth -> null
         is ProviderSetting.GeminiWeb -> null
+        is ProviderSetting.AntigravityAcp -> null
         is ProviderSetting.Account -> providerSetting.credential?.accountId
     }
     val quota by produceState(

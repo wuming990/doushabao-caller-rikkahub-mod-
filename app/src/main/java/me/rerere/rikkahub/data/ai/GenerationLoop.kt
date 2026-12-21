@@ -20,10 +20,17 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import me.rerere.ai.agent.expandNotices
+import me.rerere.rikkahub.service.replyRequestView
+import me.rerere.rikkahub.service.forSmartRequest
+import me.rerere.rikkahub.service.isSmartCard
+import me.rerere.rikkahub.service.isForkSummary
+import me.rerere.rikkahub.service.limitedWithSummary
+import me.rerere.rikkahub.service.boundReplyKey
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.accumulate
+import me.rerere.ai.core.BillingRequest
 import me.rerere.ai.provider.CodexChildInterrupted
 import me.rerere.ai.provider.CustomBody
 import me.rerere.ai.provider.Model
@@ -31,6 +38,8 @@ import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.withCodexAgentCache
+import me.rerere.rikkahub.data.acp.AcpGrant
+import me.rerere.rikkahub.data.acp.AcpPaused
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -55,6 +64,7 @@ import me.rerere.rikkahub.data.datastore.ResumeStrategy
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.autoPlanFor
 import me.rerere.rikkahub.data.model.AssistantMemory
 import java.io.File
 import java.io.IOException
@@ -536,6 +546,7 @@ class GenerationLoop(
          * 保持 false** —— 它要看得见自己刚搜到的东西，否则会重复搜、或忘了上一句的依据。
          */
         stripGroupToolParts: Boolean = false,
+        useReplyBriefs: Boolean = false,
         /**
          * v321：「群讨论只保留发言正文」打开时一并剥掉群发言里的**思考过程**。
          *
@@ -594,6 +605,10 @@ class GenerationLoop(
          * 不计入续跑次数），由调用方压缩完再重新发起，继续这一轮。
          */
         pauseAfterTools: suspend (UIMessage) -> Boolean = { false },
+        onExecutedBatch: ((List<UIMessagePart.Tool>) -> Unit)? = null,
+        freshRetryAnswer: Boolean = false,
+        validateApproval: (() -> Unit)? = null,
+        abandonApproval: ((List<UIMessagePart.Tool>) -> Unit)? = null,
         // v323：显式给 flow 一个类型参数。Kotlin 2.4 的 K2 在推断这个超长 lambda 的
         // 公共父类型时会崩（Expected some types），显式标注可绕开，不改任何逻辑。
     ): Flow<GenerationChunk> = flow<GenerationChunk> {
@@ -609,7 +624,8 @@ class GenerationLoop(
             Log.i(TAG, "streamText: start step #$stepIndex (${model.id})")
 
             // Check if we have tool calls ready to continue after user interaction.
-            val pendingTools = messages.lastOrNull()?.getTools()?.filter {
+            val separate = freshRetryAnswer && stepIndex == 0
+            val pendingTools = messages.lastOrNull()?.takeUnless { separate }?.getTools()?.filter {
                 it.canResumeExecution
             } ?: emptyList()
 
@@ -621,7 +637,21 @@ class GenerationLoop(
                 var missingSentinel = false
                 var nonStreamBody: Boolean? = null
                 var agentProtocolIssue: String? = null
+                // v1071: only ordinary ACP chat or the existing restricted child-tool list is executable.
+                // The summary / title / background path never authorizes tools by having a list.
+                val acpGrant = if (provider is ProviderSetting.AntigravityAcp &&
+                    ((useReplyBriefs && conversationId != null) || onAgentStepEnd != null)) {
+                    AcpGrant(tools, normalize = { part ->
+                        maybeTruncateToolOutput(part.toolCallId, part.toolName, part.output,
+                            toolOutputsReadable ?: tools.any { it.name == "workspace_shell" }, toolOutputCharLimit)
+                    }, after = { part, message ->
+                        onExecutedBatch?.invoke(listOf(part))
+                        pauseAfterTools(message)
+                    }, child = onAgentStepEnd != null,
+                        defaultCwd = workspaceCwd, workspaceId = assistant.workspaceId?.toString())
+                } else null
                 generateInternal(
+                    freshRetryAnswer = separate,
                     onRawFinish = if (onAgentStepEnd == null) null else { reason, missing, body, issue ->
                         stepRawFinish = reason; missingSentinel = missing; nonStreamBody = body; agentProtocolIssue = issue
                     },
@@ -652,7 +682,7 @@ class GenerationLoop(
                     model = model,
                     providerImpl = providerImpl,
                     provider = provider,
-                    tools = tools,
+                    tools = acpGrant ?: tools,
                     memories = memories ?: emptyList(),
                     stream = assistant.streamOutput,
                     processingStatus = processingStatus,
@@ -667,10 +697,12 @@ class GenerationLoop(
                     resumeStrategy = resumeStrategy,
                     highlightKeyPoints = highlightKeyPoints,
                     stripGroupToolParts = stripGroupToolParts,
+                    useReplyBriefs = useReplyBriefs,
                     stripGroupReasoningParts = stripGroupReasoningParts,
                     stripRoundTableToolParts = stripRoundTableToolParts,
                     reportEmptyReplyAsError = reportEmptyReplyAsError,
                 )
+                if (acpGrant?.paused == true) break
                 messages = messages.visualTransforms(
                     transformers = outputTransformers,
                     context = context,
@@ -750,7 +782,20 @@ class GenerationLoop(
 
             // Handle tools (execute approved tools, handle denied tools)
             val executedTools = arrayListOf<UIMessagePart.Tool>()
+            val approvedBatch = stepIndex == 0 && pendingTools.isNotEmpty() && validateApproval != null
+            fun ensureSelected() {
+                if (!approvedBatch) return
+                try { validateApproval?.invoke() }
+                catch (error: Exception) {
+                    abandonApproval?.invoke(executedTools)
+                    throw error
+                }
+            }
             toolsToProcess.forEach { tool ->
+                // The producer runs on IO. Recheck after switching dispatcher and before
+                // EACH pending action, outside runCatching so stale input cannot trigger a model.
+                if (approvedBatch) currentCoroutineContext().ensureActive()
+                ensureSelected()
                 when (tool.approvalState) {
                     is ToolApprovalState.Denied -> {
                         // Tool was denied by user
@@ -836,6 +881,8 @@ class GenerationLoop(
                 }
             }
 
+            // A version can change while the last tool in a batch is running too.
+            ensureSelected()
             if (executedTools.isEmpty()) {
                 // No results to add (all tools were pending)
                 break
@@ -864,6 +911,7 @@ class GenerationLoop(
             // v1034：工具批次刚全部跑完、还没拿结果去请求下一次模型 —— 这是唯一安全的压缩点：
             // 工具都有结果了（不会留下无法续跑的工具调用），模型也还没往下写。
             // 钩子默认 { false }，用户没打开「自动压缩」时这一行不产生任何影响。
+            onExecutedBatch?.invoke(executedTools)
             if (messages.lastOrNull()?.let { pauseAfterTools(it) } == true) break
         }
 
@@ -906,13 +954,36 @@ class GenerationLoop(
         highlightKeyPoints: Boolean = false,
         /** v319：见 generateText 处 KDoc（剥掉群组发言的工具部分，只影响请求、不改数据） */
         stripGroupToolParts: Boolean = false,
+        useReplyBriefs: Boolean = false,
         /** v321：见 generateText 处 KDoc（「只保留发言正文」时连群发言的思考过程一起剥） */
         stripGroupReasoningParts: Boolean = false,
         /** v1029：见 generateText 处 KDoc（剥掉圆桌页的搜索/工具/思考，只影响请求） */
         stripRoundTableToolParts: Boolean = false,
         /** v1011：见 generateText 处 KDoc（主对话「零产出定格」不再装死；默认关） */
         reportEmptyReplyAsError: Boolean = false,
+        freshRetryAnswer: Boolean = false,
     ) {
+        // v1064: working state, resume bookkeeping and emitted messages always use the originals.
+        // Project before expanding notices so a multi-segment reply gets exactly one summary.
+        // v1078: an adjacent assistant belongs to history, not the retry. Keep its
+        // content in the request; the empty output slot below is never sent to the model.
+        val fresh = if (freshRetryAnswer) UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = model.id) else null
+        // v1079: when starting a separate answer the adjacent tail is a completed historical
+        // reply. Only a real working tail must keep its executable tool state unchanged.
+        val requestHistory = if (useReplyBriefs) {
+            messages.forSmartRequest().replyRequestView(keepWorkingTail = fresh == null)
+        } else messages
+        val sentBriefKey = if (useReplyBriefs && (settings.autoPlanFor(assistant).let { it.enabled && it.localFirst } ||
+                messages.any { it.replyBrief != null || it.briefReceiptKey != null || it.isSmartCard() })) {
+            val selected = messages.forSmartRequest().limitContext(0)
+            (if (fresh == null) selected else selected + fresh).boundReplyKey(me.rerere.rikkahub.service.BriefWindow(
+                assistant.contextMessageLimit, stripGroupReasoningParts, stripRoundTableToolParts,
+            ))
+        } else null
+        // v1067: only the ordinary Codex video path supplies this exact per-answer transformer.
+        val videoSession = transformers.firstOrNull { it is me.rerere.rikkahub.data.codex.CodexVideoSession }
+            as? me.rerere.rikkahub.data.codex.CodexVideoSession
+        videoSession?.beforeWindow(requestHistory)
         val internalMessages = buildList {
             val system = buildString {
                 val effectiveSystemPrompt =
@@ -932,8 +1003,10 @@ class GenerationLoop(
                 }
                 // 工具prompt
                 tools.forEach { tool ->
+                    // Its description belongs in tools only. Never add a blank prompt to a text-only window.
+                    if (videoSession != null && tool === videoSession.tool) return@forEach
                     appendLine()
-                    append(tool.systemPrompt(model, messages))
+                    append(tool.systemPrompt(model, requestHistory))
                 }
                 // v270：重点标色插件 —— 只在主对话显式打开时附加这一段中性说明（默认 false，
                 // 其余路径不传，行为与改前逐字节一致）。刻意放在系统提示词最末尾、
@@ -950,7 +1023,7 @@ class GenerationLoop(
             // 只留方案与对话文字。刻意做在「发给模型的请求视图」上，而不是去改 messages 本身：
             // 对话里的原始记录一个字都不动，用户照样能回看群里当时查了什么（用户选的是不删数据）。
             addAll(
-                messages
+                requestHistory
                     .let {
                         // v321：dropReasoning 只在「主对话那条路」上有意义（stripGroupToolParts
                         // 本身就是主对话专用），所以两者共用同一个 if，不另开分支。
@@ -972,7 +1045,15 @@ class GenerationLoop(
                     // 官方 3.1.2：Notice 是运行时事件，发给模型前在所在位置拆成一条 user 消息；
                     // 只改请求视图，外层 messages/对话记录一个字不裁（与 v1029 同一位置纪律）。
                     .expandNotices()
-                    .limitContext(assistant.contextMessageLimit)
+                    .let { prepared ->
+                        // v1079: discussions already projected their history before attribution.
+                        // A smart/fork summary and protected words are one prefix, outside the recent
+                        // message window. Do not switch on main-chat tools or agent bookkeeping.
+                        val discussionPrefix = conversationId != null && onRawFinish == null && !useReplyBriefs &&
+                            prepared.any { it.isSmartCompressionSummary || it.isForkSummary() }
+                        if (useReplyBriefs || discussionPrefix) prepared.limitedWithSummary(assistant.contextMessageLimit)
+                        else prepared.limitContext(assistant.contextMessageLimit)
+                    }
             )
         }.transforms(
             transformers = transformers,
@@ -986,13 +1067,14 @@ class GenerationLoop(
             workspaceCwd = workspaceCwd,
         )
 
-        var messages: List<UIMessage> = messages
+        var messages: List<UIMessage> = if (fresh == null) messages else messages + fresh
         val params = TextGenerationParams(
             model = model,
             temperature = assistant.temperature,
             topP = assistant.topP,
             maxTokens = assistant.maxTokens,
-            tools = tools,
+            tools = if (videoSession == null || videoSession.hasAvailableVideo()) tools
+                else tools.filterNot { it === videoSession.tool },
             reasoningLevel = assistant.reasoningLevel,
             customHeaders = buildList {
                 addAll(assistant.customHeaders)
@@ -1032,6 +1114,11 @@ class GenerationLoop(
         var roundsRequestCount = 0
         // v1017：官方步数与按次计价分开；普通网络重试仍预览同一步，不改计费账本。
         val previousStepMessage = messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
+        // v1061: append once per accounted request, never per streaming frame or per database refresh.
+        val billingRequests = previousStepMessage?.knownBillingRequests().orEmpty().map { row ->
+            if (row.modelId == null) row.copy(modelId = previousStepMessage?.modelId?.toString()) else row
+        }.toMutableList()
+        val billingModel = model.id.toString()
         val stepStats = GenerationStepStats(
             previousStepMessage?.stepCount,
             previousStepMessage?.cumulativeRequestCount,
@@ -1051,6 +1138,7 @@ class GenerationLoop(
             val completedStepCount = stepStats.complete()
             // v304：本函数被调用 = 这一轮模型请求走完了 → 请求次数 +1（本轮没报用量也照样算）
             roundsRequestCount += 1
+            billingRequests.add(BillingRequest.from(round, billingModel))
             if (round != null) {
                 roundsUsage = roundsUsage.accumulate(round)
             }
@@ -1085,14 +1173,18 @@ class GenerationLoop(
                     cumulativeResponseMs = entryResponseMs + roundsResponseMs,
                     cumulativeGenerationMs = totalGenerationMs,
                     cumulativeRequestCount = entryCumulativeRequestCount + roundsRequestCount,
+                    billingRequests = billingRequests.toList(),
                     stepCount = completedStepCount,
+                    briefReceiptKey = if (round != null && round.promptTokens > 0) sentBriefKey else null,
+                    replyBrief = if (useReplyBriefs) null else list[idx].replyBrief,
                 )
             }
             onUpdateMessages(messages)
         }
 
         try {
-            if (stream) {
+            val acp = params.tools as? AcpGrant
+            if (stream || acp != null) {
                 // 每次重试都从本次模型调用开始前的消息快照重新合并，避免将重试响应
                 // 追加到已经展示的半截回复后面。预先创建助手消息可让所有尝试复用同一 ID，
                 // ChatService 因而会覆盖当前分支，而不是创建新的候选消息。
@@ -1137,6 +1229,7 @@ class GenerationLoop(
                     val attemptStartParts = responseBaseMessages.lastOrNull()?.parts?.size ?: 0
                     val streamChunkHandler = StreamChunkHandler(model)
                     var attemptMessages = responseBaseMessages
+                    val requestCountAtStart = roundsRequestCount
                     try {
                         providerImpl.streamText(
                             providerSetting = provider,
@@ -1149,7 +1242,18 @@ class GenerationLoop(
                                     processingStatus.value = null
                                 }
                                 if (onRawFinish != null && chunk is me.rerere.ai.ui.StreamChunk.Finish) lastAgentFinish = chunk
-                                attemptMessages = streamChunkHandler.handle(attemptMessages, chunk)
+                                val completed = acp?.resultOf(chunk)
+                                if (completed == null) {
+                                    attemptMessages = streamChunkHandler.handle(attemptMessages, chunk)
+                                } else {
+                                    // The local MCP server has executed this exactly once. Do not put
+                                    // its output on the wire or through the normal unexecuted-tool queue.
+                                    val last = attemptMessages.last()
+                                    attemptMessages = if (last.role == MessageRole.ASSISTANT) {
+                                        attemptMessages.dropLast(1) + last.copy(parts = last.parts + completed)
+                                    } else attemptMessages + UIMessage(role = MessageRole.ASSISTANT,
+                                        modelId = model.id, parts = listOf(completed))
+                                }
                                 // v1017：与官方一致，生成中就显示当前步骤；分片和同一步重试不累加。
                                 val previewIndex = attemptMessages.lastIndex
                                 if (previewIndex >= 0 && attemptMessages[previewIndex].role == MessageRole.ASSISTANT) {
@@ -1157,7 +1261,22 @@ class GenerationLoop(
                                         list[previewIndex] = list[previewIndex].copy(stepCount = stepStats.preview())
                                     }
                                 }
-                                onUpdateMessages(attemptMessages)
+                                // v1061: the already visible response carries the last reported bill even if EOF
+                                // never arrives. Only the emitted copy gets this preview; fold uses the original.
+                                onUpdateMessages(attemptMessages.withReportedBill(
+                                    entryCumulativeUsage, roundsUsage, entryCumulativeRequestCount + roundsRequestCount,
+                                    billingRequests, streamChunkHandler.reportedUsage, billingModel,
+                                ))
+                                if (completed != null) {
+                                    // A committed local effect is not part of the text that may be discarded.
+                                    // Promote only the finished tool (including its file card) to the retry base.
+                                    val stable = responseBaseMessages.last()
+                                    if (stable.getTools().none { it.toolCallId == completed.toolCallId }) {
+                                        responseBaseMessages = responseBaseMessages.dropLast(1) +
+                                            stable.copy(parts = stable.parts + completed)
+                                    }
+                                    acp.acknowledge(completed, attemptMessages.last())
+                                }
                             } catch (error: CancellationException) {
                                 throw error
                             } catch (error: Throwable) {
@@ -1284,6 +1403,7 @@ class GenerationLoop(
                             // 每轮都从 internalMessages 重建，不累加 —— 连续多轮被掐断时，
                             // 半截内容才不会在前几轮的输入里重复出现。这两条只进请求、
                             // 不进展示列表，因此不会落库。
+                            acp?.regenerateThisAttempt = false
                             providerInput = buildResumeProviderInput(
                                 internalMessages = internalMessages,
                                 partialText = resumePartialText,
@@ -1329,6 +1449,7 @@ class GenerationLoop(
                         }
                         break
                     } catch (error: Throwable) {
+                        if (error is AcpPaused && acp?.paused == true) return
                         if (error is StreamChunkHandlingException) {
                             throw error.cause ?: error
                         }
@@ -1348,9 +1469,14 @@ class GenerationLoop(
                         // 中断时 messages 还是上一轮的旧快照，此刻 onUpdateMessages 会把界面上
                         // 已显示的半截内容回退掉（v289 铁律区）。下一次成功收尾的轮会用
                         // 「基线 + roundsUsage」的绝对值把它一并写进去。用户主动取消在上面已上抛。
-                        streamChunkHandler.reportedUsage?.let { roundsUsage = roundsUsage.accumulate(it) }
-                        // v304：中断的那一轮也算发出去过一次请求（按次计费的中转站照收）
-                        roundsRequestCount += 1
+                        // v1061: a post-finish empty-reply error can enter this handler after accounting.
+                        // Keep the original retry/stop decisions; never charge the same attempt twice.
+                        if (roundsRequestCount == requestCountAtStart) {
+                            streamChunkHandler.reportedUsage?.let { roundsUsage = roundsUsage.accumulate(it) }
+                            // v304：中断的那一轮也算发出去过一次请求（按次计费的中转站照收）
+                            roundsRequestCount += 1
+                            billingRequests.add(BillingRequest.from(streamChunkHandler.reportedUsage, billingModel))
+                        }
                         // v303：中断轮的时间同样只进计数器、**不在此处写消息**（理由同上：
                         // 此刻 messages 还是上一轮的旧快照，写库会把界面上已显示的半截内容回退掉）。
                         // 下一次成功收尾的轮会用「基线 + 累计」把它一并写进去。
@@ -1382,6 +1508,7 @@ class GenerationLoop(
                             truncatedResumeCount++
                             // v288：本轮按哪种方式接回来，下面状态提示、日志、分支三处共用这一个判断
                             val regenerating = resumeStrategy == ResumeStrategy.REGENERATE
+                            acp?.regenerateThisAttempt = regenerating
                             processingStatus.value = context.getString(
                                 if (regenerating) {
                                     R.string.chat_generation_interrupted_regenerating
@@ -1422,7 +1549,10 @@ class GenerationLoop(
                                         )
                                     }
                                 }
-                                onUpdateMessages(responseBaseMessages)
+                                onUpdateMessages(responseBaseMessages.withReportedBill(
+                                    entryCumulativeUsage, roundsUsage, entryCumulativeRequestCount + roundsRequestCount,
+                                    billingRequests, null, billingModel,
+                                ))
                                 // 半截已丢弃 = 没有可去重的旧文本
                                 preResumeText = null
                                 preResumePartCount = null
@@ -1447,7 +1577,10 @@ class GenerationLoop(
                                             resumeCount = baselineResumeCount + truncatedResumeCount
                                         )
                                     }
-                                    onUpdateMessages(attemptMessages)
+                                    onUpdateMessages(attemptMessages.withReportedBill(
+                                        entryCumulativeUsage, roundsUsage, entryCumulativeRequestCount + roundsRequestCount,
+                                        billingRequests, null, billingModel,
+                                    ))
                                 }
                                 // 已写的半截内容保留为展示基线：续写增量会追加进同一条助手消息；
                                 // 下一轮请求输入从 internalMessages 重建（本次新增文字 + 「继续」）。
@@ -1506,7 +1639,10 @@ class GenerationLoop(
                     // the private agent checkpoint once before handing the error to its resumer.
                     e.partial?.let { partial ->
                         messages = messages.withCodexPhysicalResult(partial, model)
-                        onUpdateMessages(messages)
+                        onUpdateMessages(messages.withReportedBill(
+                            entryCumulativeUsage, roundsUsage, entryCumulativeRequestCount + roundsRequestCount,
+                            billingRequests, partial.usage, billingModel,
+                        ))
                     }
                     throw e
                 }

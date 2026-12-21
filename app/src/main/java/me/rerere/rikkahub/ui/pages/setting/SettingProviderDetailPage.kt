@@ -91,6 +91,7 @@ import kotlinx.coroutines.launch
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.LongContextRates
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderManager
@@ -123,6 +124,7 @@ import me.rerere.rikkahub.ui.components.ai.ModelTypeTag
 import me.rerere.rikkahub.ui.components.ai.ProviderQuotaText
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
+import me.rerere.rikkahub.utils.providerIconName
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceLabel
@@ -223,7 +225,7 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        AutoAIIcon(provider.name, modifier = Modifier.size(22.dp))
+                        AutoAIIcon(provider.providerIconName(), modifier = Modifier.size(22.dp))
                         Text(text = provider.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 },
@@ -741,6 +743,8 @@ private fun ModelSettingsForm(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
 
+                        LongContextPriceFields(model, onModelChange)
+
                         ModelTypeSelector(
                             selectedType = model.type,
                             onTypeSelected = {
@@ -1067,7 +1071,7 @@ private fun ModelPicker(
                         onClick = onRefresh,
                         enabled = !remoteModels.loading,
                     ) {
-                        Icon(HugeIcons.Refresh01, contentDescription = "Refresh")
+                        Icon(HugeIcons.Refresh01, contentDescription = stringResource(R.string.refresh))
                     }
 
                     val unselectedCount = filteredModels.count { model ->
@@ -1685,14 +1689,14 @@ private fun ProviderOverrideSettings(
                                 showProviderConfig = true
                             }
                         ) {
-                            Icon(HugeIcons.Tools, contentDescription = "Edit override")
+                            Icon(HugeIcons.Tools, contentDescription = stringResource(R.string.setting_provider_page_configure_provider_override))
                         }
                         IconButton(
                             onClick = {
                                 onUpdateProviderOverride(null)
                             }
                         ) {
-                            Icon(HugeIcons.Cancel01, contentDescription = "Remove override")
+                            Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.setting_provider_page_remove_provider_override))
                         }
                     }
                 }
@@ -1821,3 +1825,83 @@ private fun PriceInputField(
 /** 15.0 → "15"、0.35 → "0.35"（回显时不要多出一个没意义的 .0） */
 private fun formatPriceInput(value: Double): String =
     if (value == value.toLong().toDouble()) value.toLong().toString() else value.toString()
+
+
+/** v1061: each model has its own optional inclusive base-price limit. Blank means disabled. */
+@Composable
+private fun LongContextPriceFields(model: Model, onModelChange: (Model) -> Unit) {
+    val rates = model.longContextRates ?: LongContextRates()
+    var expanded by rememberSaveable(model.id.toString()) { mutableStateOf(false) }
+    fun update(next: LongContextRates) {
+        onModelChange(model.copy(longContextRates = next.takeUnless { it == LongContextRates() }))
+    }
+    OutlinedTextField(
+        value = rates.threshold?.toString().orEmpty(),
+        onValueChange = { raw ->
+            val text = raw.trim()
+            when {
+                text.isEmpty() || text == "0" -> update(rates.copy(threshold = null))
+                text.all { it in '0'..'9' } -> text.toIntOrNull()?.takeIf { it > 0 }?.let {
+                    update(rates.copy(threshold = it))
+                }
+            }
+        },
+        label = { Text(stringResource(R.string.long_context_threshold)) },
+        placeholder = { Text("272000") },
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+    )
+    Text(
+        text = stringResource(R.string.long_context_price_hint),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    if (rates.enabled) {
+        TextButton(onClick = { expanded = !expanded }) {
+            Text(stringResource(if (expanded) R.string.long_context_rates_collapse else R.string.long_context_rates_expand))
+        }
+        if (expanded) {
+            PriceMultiplier(model.id, rates.input, stringResource(R.string.long_context_input_multiplier)) {
+                update(rates.copy(input = it))
+            }
+            PriceMultiplier(model.id, rates.cached, stringResource(R.string.long_context_cached_multiplier)) {
+                update(rates.copy(cached = it))
+            }
+            PriceMultiplier(model.id, rates.output, stringResource(R.string.long_context_output_multiplier)) {
+                update(rates.copy(output = it))
+            }
+            Text(
+                text = stringResource(R.string.long_context_rates_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PriceMultiplier(identity: Uuid, value: Double, label: String, update: (Double) -> Unit) {
+    var text by remember(identity) { mutableStateOf(formatPriceInput(value)) }
+    OutlinedTextField(
+        value = text,
+        onValueChange = { raw ->
+            val next = raw.trim().replace(',', '.')
+            if (next.isEmpty()) {
+                text = ""
+                update(2.0)
+            } else if (next.all { it in '0'..'9' || it == '.' } && next.count { it == '.' } <= 1) {
+                val normalized = if (next == ".") "0." else next
+                normalized.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }?.let {
+                    text = normalized
+                    update(it)
+                }
+            }
+        },
+        label = { Text(label) },
+        placeholder = { Text("2") },
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+    )
+}

@@ -42,6 +42,7 @@ class BackupVM(
     private val webDavSync: WebDavSync,
     private val s3Sync: S3Sync,
     private val conversationRepository: ConversationRepository,
+    private val chatService: me.rerere.rikkahub.service.ChatService,
     private val filesManager: FilesManager,
     private val deepSeekMigrator: DeepSeekMigrator,
     // v302：本地导入/导出改跑在应用级作用域，需要 Context 才能读写用户选中的文件
@@ -230,7 +231,7 @@ class BackupVM(
                 filesManager.getFile(entity).toUri().toString()
             },
             onConversation = { conversation ->
-                conversationRepository.insertConversation(conversation)
+                chatService.restoreConversation(conversation)
                 importedConversations++
             }
         )

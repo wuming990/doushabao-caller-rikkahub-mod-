@@ -31,6 +31,10 @@ private fun attachmentRef(p: UIMessagePart): JsonObject? {
     if (url.isBlank() || url.startsWith("data:", ignoreCase = true)) return null
     return buildJsonObject {
         put("kind", kind); put("url", url)
+        // v1067: only this routing marker travels with a new video draft, not arbitrary metadata.
+        if (p is UIMessagePart.Video) (p.metadata?.get("codexVideoOwner") as? JsonPrimitive)?.let {
+            put("codexVideoOwner", it)
+        }
         if (p is UIMessagePart.Document) { put("name", p.fileName); put("mime", p.mime) }
     }
 }
@@ -64,7 +68,8 @@ internal fun unpackChatDraft(raw: String, findParts: (Uuid) -> List<UIMessagePar
         val url = obj["url"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
         if (url.startsWith("data:", ignoreCase = true)) return@mapNotNull null
         when (obj["kind"]?.jsonPrimitive?.contentOrNull) {
-            "image" -> UIMessagePart.Image(url); "audio" -> UIMessagePart.Audio(url); "video" -> UIMessagePart.Video(url)
+            "image" -> UIMessagePart.Image(url); "audio" -> UIMessagePart.Audio(url); "video" -> UIMessagePart.Video(url,
+                (obj["codexVideoOwner"] as? JsonPrimitive)?.let { buildJsonObject { put("codexVideoOwner", it) } })
             "document" -> UIMessagePart.Document(url, obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty(), obj["mime"]?.jsonPrimitive?.contentOrNull ?: "text/*")
             else -> null
         }

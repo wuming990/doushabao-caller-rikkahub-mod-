@@ -60,6 +60,8 @@ fun CodexProviderConfigure(
     val oauthManager = koinInject<CodexOAuthManager>()
     val providerManager = koinInject<ProviderManager>()
     val accounts by repository.accounts.collectAsStateWithLifecycle()
+    val cachePosition by repository.cacheRoute.position.collectAsStateWithLifecycle()
+    val cacheMode = cachePosition.enabled
     val oauthStatus by oauthManager.status.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
@@ -184,7 +186,7 @@ fun CodexProviderConfigure(
                     stringResource(R.string.codex_enable),
                     style = MaterialTheme.typography.titleMedium,
                 )
-                Text(
+                if (!cacheMode || !canEnable) Text(
                     text = if (canEnable) {
                         stringResource(R.string.codex_round_robin_description)
                     } else {
@@ -200,6 +202,8 @@ fun CodexProviderConfigure(
                 enabled = provider.enabled || canEnable,
             )
         }
+
+        AccountCacheToggle(cacheMode, repository.cacheRoute::setEnabled)
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -238,9 +242,12 @@ fun CodexProviderConfigure(
         } else {
             AccountDisplayList(
                 pool = DisplayPool.Codex,
+                cacheRoute = repository.cacheRoute,
+                selectable = { it.enabled && it.tokenStatus != CodexTokenStatus.INVALID && !it.modelAccessRejected },
                 accounts = accounts,
                 id = { it.id },
                 currentAccounts = { repository.accounts.value },
+                label = { it.name },
             ) { account, uniquelyIdentified ->
                 CodexAccountCard(
                     uniquelyIdentified = uniquelyIdentified,
@@ -364,6 +371,7 @@ private fun CodexAccountCard(
                         )
                     }
                 }
+                AccountCacheAction()
                 Switch(
                     modifier = Modifier.accountDragAction(),
                     enabled = uniquelyIdentified,

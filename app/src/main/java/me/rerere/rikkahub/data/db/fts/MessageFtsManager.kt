@@ -9,6 +9,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.utils.replaceLoneSurrogates
 import java.time.Instant
 
 data class MessageSearchResult(
@@ -76,7 +77,10 @@ class MessageFtsManager(private val database: AppDatabase) {
      * 增量更新会话的索引：只重写新增或内容变了的消息，删掉已不存在的消息。
      * 每次保存会话都会调用，长会话里大部分消息没变，不必整份删掉重新分词。
      */
-    suspend fun indexConversation(conversation: Conversation) = database.withTransaction {
+    suspend fun indexConversation(
+        conversation: Conversation,
+        keepUnreadable: Set<String> = emptySet(),
+    ) = database.withTransaction {
         val conversationId = conversation.id.toString()
         val indexed = HashMap<String, IndexedMessage>()
         val stale = mutableListOf<Long>()
@@ -112,7 +116,8 @@ class MessageFtsManager(private val database: AppDatabase) {
                 }
             }
         }
-        indexed.values.forEach { stale.add(it.rowid) }
+        // v1061: skipping an unreadable row on load is not a user deletion.
+        indexed.values.forEach { if (it.nodeId !in keepUnreadable) stale.add(it.rowid) }
         stale.forEach { rowid ->
             db.execSQL("DELETE FROM message_fts WHERE rowid = ?", arrayOf(rowid))
             db.execSQL("DELETE FROM message_fts_rowid WHERE fts_rowid = ?", arrayOf(rowid))
@@ -220,3 +225,5 @@ private fun UIMessage.extractFtsText(): String =
     parts.filterIsInstance<UIMessagePart.Text>()
         .joinToString("\n") { it.text }
         .take(10_000)
+        // 落单的代理字符会被 SQLite 和下一个字符拼在一起，存进去的内容和这里算出来的永远对不上
+        .replaceLoneSurrogates()

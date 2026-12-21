@@ -3,4 +3,17 @@
     <string name="account_display_order_conflict">暫時無法調整顯示順序。所有帳號依原順序顯示，內部編號重複的帳號為唯讀。</string>
     <string name="account_display_order_read_only">唯讀</string>
     <string name="account_display_order_unnamed">未命名帳號</string>
+    <string name="account_cache_mode_title">多帳號保留快取</string>
+    <string name="account_cache_mode_desc">額度不足或出錯後，按順序換帳號。</string>
+    <string name="account_cache_current">目前使用：%1$s</string>
+    <string name="account_cache_waiting">下次自動選擇</string>
+    <string name="account_cache_start">下次從 %1$s 開始</string>
+    <string name="account_cache_transition">目前：%1$s → 下次：%2$s</string>
+    <string name="account_cache_in_use">使用中</string>
+    <string name="account_cache_next">下次起點</string>
+    <string name="account_cache_keep">目前 · 切回</string>
+    <string name="account_cache_advance">目前：%1$s → 下次順延</string>
+    <string name="account_cache_switch">切換</string>
+    <string name="account_cache_order_hint">長按排序，排序後從首個可用帳號開始。</string>
+    <string name="account_cache_grok_import_hint">可一次匯入多個帳號。匯入後首次使用前會先重新整理，在此之前顯示為「未檢查」。</string>
 </resources>

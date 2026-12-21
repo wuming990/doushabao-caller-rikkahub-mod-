@@ -1,6 +1,13 @@
 package me.rerere.rikkahub.ui.components.ai
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.service.ClassicBoundary
+import me.rerere.rikkahub.service.ClassicTimeline
+import me.rerere.rikkahub.ui.pages.chat.ClassicPositionPicker
+import me.rerere.rikkahub.ui.pages.chat.ClassicRangePreview
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -71,6 +78,9 @@ fun CompressContextDialog(
     onConfirm: (additionalPrompt: String, modelSource: CompressionModelSource, customPrompt: String) -> Job,
     onConfirmClassic: (additionalPrompt: String, keepRecentMessages: Int, protectUserMessages: Boolean) -> Job,
     runningJob: Job? = null,
+    conversation: Conversation? = null,
+    initialBoundary: ClassicBoundary? = null,
+    onConfirmPosition: ((String, ClassicBoundary, Boolean) -> Job)? = null,
 ) {
     var additionalPrompt by remember { mutableStateOf("") }
     var customPrompt by remember { mutableStateOf(initialCustomPrompt) }
@@ -79,6 +89,19 @@ fun CompressContextDialog(
     var classicMode by remember { mutableStateOf(initialClassicMode) }
     var keepRecentText by remember { mutableStateOf("0") }
     val keepRecentMessages = keepRecentText.toIntOrNull() ?: 0
+    var byPosition by remember { mutableStateOf(initialBoundary != null) }
+    var selection by remember { mutableStateOf(initialBoundary) }
+    var choosing by remember { mutableStateOf<Conversation?>(null) }
+    val range = remember(classicMode, byPosition, conversation, selection, keepRecentMessages) {
+        when {
+            conversation == null || !classicMode -> null
+            !byPosition -> ClassicBoundary.count(conversation, keepRecentMessages)
+            else -> selection?.takeIf { it.matches(conversation) }?.let { picked ->
+                if (picked.source.messageNodes === conversation.messageNodes) picked
+                else picked.anchor?.let { ClassicTimeline(conversation).pick(it) }
+            }
+        }
+    }
     // v1032：经典模式的第三个参数 —— 用户发言保护。默认关，行为与 v1031 一致。
     var protectUserMessages by remember { mutableStateOf(initialClassicProtectUserMessages) }
     var currentJob by remember { mutableStateOf<Job?>(runningJob) }
@@ -97,6 +120,12 @@ fun CompressContextDialog(
         currentJob = null
     }
 
+    val picking = choosing
+    if (picking != null && !isLoading) {
+        ClassicPositionPicker(picking, range?.takeIf { it.byPosition },
+            dismiss = { choosing = null }, choose = { selection = it; choosing = null })
+        return
+    }
     AlertDialog(
         // v1024：返回/点外部只隐藏，不取消应用级压缩。
         onDismissRequest = onDismiss,
@@ -105,6 +134,7 @@ fun CompressContextDialog(
         },
         text = {
             Column(
+                modifier = if (classicMode) Modifier.verticalScroll(rememberScrollState()) else Modifier,
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 if (isLoading) {
@@ -146,55 +176,77 @@ fun CompressContextDialog(
                     if (classicMode) {
                         // v1019：经典压缩按官方当前方式保留最近消息
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.chat_page_compress_keep_recent),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                FilledTonalIconButton(
-                                    onClick = { keepRecentText = (keepRecentMessages - 1).toString() },
-                                    enabled = keepRecentMessages > 0,
-                                ) {
-                                    Icon(HugeIcons.Remove01, contentDescription = "Decrease")
-                                }
-                                BasicTextField(
-                                    value = keepRecentText,
-                                    onValueChange = { input ->
-                                        val digits = input.filter { it.isDigit() }.take(4)
-                                        keepRecentText = digits.trimStart('0').ifEmpty { digits.take(1) }
-                                    },
-                                    singleLine = true,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    textStyle = MaterialTheme.typography.titleMediumEmphasized.copy(
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        textAlign = TextAlign.Center,
-                                    ),
-                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                    modifier = Modifier
-                                        .padding(horizontal = 4.dp)
-                                        .width(56.dp)
-                                        .background(
-                                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                            shape = RoundedCornerShape(12.dp),
-                                        )
-                                        .padding(vertical = 8.dp),
-                                )
-                                FilledTonalIconButton(
-                                    onClick = { keepRecentText = (keepRecentMessages + 1).toString() },
-                                    enabled = keepRecentMessages < Int.MAX_VALUE,
-                                ) {
-                                    Icon(HugeIcons.Add01, contentDescription = "Increase")
+                            if (conversation != null && onConfirmPosition != null) {
+                                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                                    SegmentedButton(selected = !byPosition, onClick = { byPosition = false },
+                                        shape = SegmentedButtonDefaults.itemShape(0, 2)) { Text("按条数") }
+                                    SegmentedButton(selected = byPosition, onClick = { byPosition = true },
+                                        shape = SegmentedButtonDefaults.itemShape(1, 2)) { Text("按位置") }
                                 }
                             }
-                            Text(
-                                text = stringResource(R.string.chat_page_compress_keep_recent_desc),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            if (byPosition && conversation != null) {
+                                TextButton(onClick = { choosing = conversation }, modifier = Modifier.fillMaxWidth()) {
+                                    Text(if (selection == null) "选择保留位置" else "重新选择保留位置")
+                                }
+                                if (selection != null && range == null) Text("对话已变化，请重新选择保留位置。",
+                                    color = MaterialTheme.colorScheme.error)
+                            }
+                            if (!byPosition) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.chat_page_compress_keep_recent),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    FilledTonalIconButton(
+                                        onClick = { keepRecentText = (keepRecentMessages - 1).toString() },
+                                        enabled = keepRecentMessages > 0,
+                                    ) {
+                                        Icon(HugeIcons.Remove01, contentDescription = stringResource(R.string.compress_context_decrease))
+                                    }
+                                    BasicTextField(
+                                        value = keepRecentText,
+                                        onValueChange = { input ->
+                                            val digits = input.filter { it.isDigit() }.take(4)
+                                            keepRecentText = digits.trimStart('0').ifEmpty { digits.take(1) }
+                                        },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        textStyle = MaterialTheme.typography.titleMediumEmphasized.copy(
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            textAlign = TextAlign.Center,
+                                        ),
+                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                        modifier = Modifier
+                                            .padding(horizontal = 4.dp)
+                                            .width(56.dp)
+                                            .background(
+                                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                                shape = RoundedCornerShape(12.dp),
+                                            )
+                                            .padding(vertical = 8.dp),
+                                    )
+                                    FilledTonalIconButton(
+                                        onClick = { keepRecentText = (keepRecentMessages + 1).toString() },
+                                        enabled = keepRecentMessages < Int.MAX_VALUE,
+                                    ) {
+                                        Icon(HugeIcons.Add01, contentDescription = stringResource(R.string.compress_context_increase))
+                                    }
+                                }
+                                Text(
+                                    text = stringResource(R.string.chat_page_compress_keep_recent_desc),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (range?.canCompress == true) ClassicRangePreview(range)
+                            else if (!byPosition && conversation != null) Text("没有可压缩的消息，请减少保留条数。",
+                                color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                            if (byPosition) Text("按所选范围发送，不受聊天条数限制。位置和原话保护仅对本次生效。",
+                                style = MaterialTheme.typography.bodySmall)
                             // v1032：用户发言保护。经典压缩照官方流程会把范围内的用户发言
                             // 一起写进摘要，用户反馈"原话被转述走样"，这里给回选择权。
                             // 默认关 —— 关掉时摘要正文与 v1031 一字节不差。
@@ -277,10 +329,8 @@ fun CompressContextDialog(
 
                     // Warning text
                     Text(
-                        text = stringResource(
-                            if (classicMode) R.string.chat_page_compress_checkpoint_hint
-                            else R.string.chat_page_compress_warning
-                        ),
+                        text = if (classicMode) stringResource(R.string.chat_page_compress_checkpoint_hint)
+                            else "保留原记录，展开智能摘要可取消压缩。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
@@ -296,8 +346,11 @@ fun CompressContextDialog(
                     Text(stringResource(R.string.cancel))
                 }
             } else {
-                TextButton(onClick = {
-                    currentJob = if (classicMode) {
+                TextButton(enabled = !classicMode || conversation == null || range?.canCompress == true, onClick = {
+                    currentJob = if (classicMode && byPosition) {
+                        val confirmed = range?.takeIf { it.byPosition && it.canCompress } ?: return@TextButton
+                        onConfirmPosition?.invoke(additionalPrompt, confirmed, protectUserMessages) ?: return@TextButton
+                    } else if (classicMode) {
                         onConfirmClassic(additionalPrompt, keepRecentMessages, protectUserMessages)
                     } else {
                         onConfirm(additionalPrompt, modelSource, customPrompt)
@@ -305,7 +358,7 @@ fun CompressContextDialog(
                     // v1057: the service owns the job; confirm returns immediately to the chat.
                     onDismiss()
                 }) {
-                    Text(stringResource(R.string.confirm))
+                    Text(if (classicMode) "开始压缩" else stringResource(R.string.confirm))
                 }
             }
         },

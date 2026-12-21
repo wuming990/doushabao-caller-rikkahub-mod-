@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.gemini
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -57,8 +58,9 @@ class GeminiSearchClient(
         val target = query.trim()
         if (target.isEmpty()) return@withContext "Error: the search query is empty."
 
+        val route = repository.cacheRoute.begin()
         val account = try {
-            repository.acquireAccount()
+            repository.acquireFor(route, SEARCH_MODEL_CANDIDATES.first())
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -76,6 +78,9 @@ class GeminiSearchClient(
             lastError = attemptResult.exceptionOrNull()?.message ?: "unknown error"
             Logging.log(TAG, "search attempt failed model=$model variant=$variant: ${lastError.take(120)}")
         }
+        // The existing request-format negotiation is not itself an account failure.
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        route?.failed()
         "Error: Google search failed after trying every known request shape. $lastError"
     }
 
