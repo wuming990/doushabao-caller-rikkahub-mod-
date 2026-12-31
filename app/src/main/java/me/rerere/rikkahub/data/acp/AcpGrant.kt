@@ -68,6 +68,13 @@ internal class AcpGrant(
     @Volatile var paused=false
         private set
     fun verify() { if(identity!=generation.get()) throw AcpLoggedOut() }
+    // v1090: never move a partially executed ACP operation to another account.
+    private var bound:me.rerere.rikkahub.data.ai.account.GoogleStamp?=null
+    @Synchronized fun profile(current:me.rerere.rikkahub.data.ai.account.GoogleStamp?) =
+        bound ?: current?.also { bound=it }
+    @Synchronized fun releaseEmptyAttempt() {
+        if(!work.hasAction && results.isEmpty()) { bound=null;first=null;started=false;work.session=null }
+    }
     @Synchronized fun begin(key:String):AcpWork {
         verify()
         if(started && first!=key) throw AcpLoggedOut()

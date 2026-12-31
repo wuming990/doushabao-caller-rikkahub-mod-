@@ -214,7 +214,7 @@ class CompressionHandoffTest {
         assertSame(selected,selected.retryPressureView(null))
     }
     @Test fun pausedRetryAcrossApprovalPreservesBothCompressionAndPendingInput() = runTest {
-        val tool=UIMessagePart.Tool(toolCallId="ask",toolName="ask_user",input="{}",approvalState=ToolApprovalState.Pending)
+        val tool=UIMessagePart.Tool(toolCallId="ask",toolName="ask_user",input="{}",approvalState=ToolApprovalState.Pending())
         val pending=answer.copy(parts=listOf(tool));val source=seed.upsertMessage(node.id,pending);val s=open(source)
         val first=Job();s.setJob(first);s.inbox.pause();s.inbox.enqueue(listOf(UIMessagePart.Text("not yet")))
         s.trackFloatingReply(source.currentMessages);s.noteSuccessfulRetry(s.generationRevision,s.incarnation,node.id,old.id);first.complete()
@@ -223,7 +223,7 @@ class CompressionHandoffTest {
         assertTrue(s.canCheckFinishedCompression());assertNull(s.inbox.takeNext());assertEquals(1,s.inbox.state.value.messages.size)
     }
     @Test fun immediateApprovalAndAdditionalQuestionKeepOwnerNotAnotherBranch() = runTest {
-        val tool=UIMessagePart.Tool(toolCallId="ask",toolName="ask_user",input="{}",approvalState=ToolApprovalState.Pending)
+        val tool=UIMessagePart.Tool(toolCallId="ask",toolName="ask_user",input="{}",approvalState=ToolApprovalState.Pending())
         val source=seed.upsertMessage(node.id,answer.copy(parts=listOf(tool)));val s=open(source)
         val first=Job();s.setJob(first);s.inbox.pause();s.trackFloatingReply(source.currentMessages)
         s.observeRetryQuestion(s.generationRevision,s.incarnation,node.id,old.id)
@@ -233,7 +233,7 @@ class CompressionHandoffTest {
         assertFalse(s.canCheckFinishedCompression())
     }
     @Test fun failedApprovalContinuationCannotUseOldPauseExemption() = runTest {
-        val tool=UIMessagePart.Tool(toolCallId="ask",toolName="ask_user",input="{}",approvalState=ToolApprovalState.Pending)
+        val tool=UIMessagePart.Tool(toolCallId="ask",toolName="ask_user",input="{}",approvalState=ToolApprovalState.Pending())
         val source=seed.upsertMessage(node.id,answer.copy(parts=listOf(tool)));val s=open(source)
         val first=Job();s.setJob(first);s.inbox.pause();s.trackFloatingReply(source.currentMessages)
         s.noteSuccessfulRetry(s.generationRevision,s.incarnation,node.id,old.id);first.complete()
@@ -275,7 +275,7 @@ class CompressionHandoffTest {
     }
     @Test fun supersededQuestionCannotRestartToolsOrLoseFinishedWork() {
         val finished=UIMessagePart.Tool(toolCallId="done",toolName="search",input="{}",output=listOf(UIMessagePart.Text("result")))
-        val ask=UIMessagePart.Tool(toolCallId="ask",toolName="ask_user",input="{}",approvalState=ToolApprovalState.Pending)
+        val ask=UIMessagePart.Tool(toolCallId="ask",toolName="ask_user",input="{}",approvalState=ToolApprovalState.Pending())
         val prior=old.copy(parts=old.parts+finished+ask,usage=TokenUsage(30,12))
         val c=seed.copy(messageNodes=listOf(question.toMessageNode(),node.copy(messages=listOf(prior))))
         assertEquals(prior.id,c.tailApprovalOwner("ask"))
@@ -285,14 +285,14 @@ class CompressionHandoffTest {
         assertTrue(kept.getTools().all { it.isExecuted && !it.isPending })
     }
     @Test fun staleApprovalCannotRunOnAnotherReply() {
-        val ask=UIMessagePart.Tool(toolCallId="ask",toolName="ask_user",input="{}",approvalState=ToolApprovalState.Pending)
+        val ask=UIMessagePart.Tool(toolCallId="ask",toolName="ask_user",input="{}",approvalState=ToolApprovalState.Pending())
         val c=selected.upsertMessage(node.id,answer.copy(parts=listOf(ask)))
         assertNull(c.copy(messageNodes=c.messageNodes+question.toMessageNode()).tailApprovalOwner("ask"))
         assertNull(c.selectReplyBranch(node.id,old.id).tailApprovalOwner("ask"))
         assertNull(c.tailApprovalOwner("unrelated"))
     }
     @Test fun classicAndSmartCheckpointsKeepOlderToolResultsOnAnotherRetry() {
-        val pending=UIMessagePart.Tool(toolCallId="ask",toolName="ask_user",input="{}",approvalState=ToolApprovalState.Pending)
+        val pending=UIMessagePart.Tool(toolCallId="ask",toolName="ask_user",input="{}",approvalState=ToolApprovalState.Pending())
         val first=old.copy(parts=old.parts+pending)
         for(smart in listOf(true,false)) {
             val marker=UIMessage.user("summary").copy(isContextCheckpoint=true,isSmartCompressionSummary=smart)
@@ -332,7 +332,7 @@ class CompressionHandoffTest {
         assertTrue(failure.isFailure);assertTrue(sessions.snapshot().isEmpty())
     }
     private fun olderPending(toolName: String): Conversation {
-        val ask=UIMessagePart.Tool("q",toolName,"{}",approvalState=ToolApprovalState.Pending)
+        val ask=UIMessagePart.Tool("q",toolName,"{}",approvalState=ToolApprovalState.Pending())
         return selected.upsertMessage(node.id,answer.copy(parts=listOf(ask))).copy(
             messageNodes=selected.upsertMessage(node.id,answer.copy(parts=listOf(ask))).messageNodes +
                 UIMessage.user("later").toMessageNode() + UIMessage.assistant("keep").toMessageNode())
@@ -364,7 +364,7 @@ class CompressionHandoffTest {
         assertTrue(runCatching {changed.approvalRange(target)}.isFailure)
     }
     @Test fun lastApprovalUsesFullConversationAndOtherPendingStepsWait() {
-        val t=UIMessagePart.Tool("a","tool","{}",approvalState=ToolApprovalState.Pending)
+        val t=UIMessagePart.Tool("a","tool","{}",approvalState=ToolApprovalState.Pending())
         val c=selected.upsertMessage(node.id,answer.copy(parts=listOf(t,t.copy(toolCallId="b"))))
         val owner=c.pendingApproval("a")!!;val first=c.respondTo(owner,"a",ToolApprovalState.Approved)!!
         assertTrue(first.waitsForApproval(owner));val last=first.respondTo(owner,"b",ToolApprovalState.Denied())!!
@@ -386,7 +386,7 @@ class CompressionHandoffTest {
         assertFalse(missing.isInitialized)
     }
     private fun duplicateCalls(id: String): Conversation {
-        val first=UIMessagePart.Tool(id,"tool","one",approvalState=ToolApprovalState.Pending)
+        val first=UIMessagePart.Tool(id,"tool","one",approvalState=ToolApprovalState.Pending())
         val a=answer.copy(parts=listOf(first));val b=UIMessage.assistant("other").copy(parts=listOf(first.copy(input="two")))
         return selected.upsertMessage(node.id,a).let { it.copy(messageNodes=it.messageNodes+question.copy(id=Uuid.random()).toMessageNode()+b.toMessageNode()) }
     }

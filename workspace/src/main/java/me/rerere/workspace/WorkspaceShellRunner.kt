@@ -5,6 +5,13 @@ import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
 
+/** v1082: propagated only while a timed command is running, never shared between commands. */
+class CommandTiming {
+    @Volatile var launched: Long = 0L
+    @Volatile var exited: Long = 0L
+    companion object { val current = ThreadLocal<CommandTiming?>() }
+}
+
 interface WorkspaceShellRunner {
     fun execute(context: WorkspaceShellContext): WorkspaceCommandResult
 
@@ -89,6 +96,7 @@ fun Process.readResult(
         } else {
             waitFor(timeoutMillis, TimeUnit.MILLISECONDS)
         }
+        if (finished) CommandTiming.current.get()?.exited = System.nanoTime()
         if (!finished) {
             terminate()
         }

@@ -92,7 +92,10 @@ internal class AntigravityAcpProvider(private val host:AcpHost) : Provider<Provi
         val chat=params.sessionId ?: UUID.randomUUID().toString()
         val grant=params.tools as? AcpGrant
         val epoch=grant?.identity ?: (params.tools as? AcpTextOnly)?.identity ?: AcpGrant.generation.get()
-        val key=listOf(epoch.toString(),providerSetting.id.toString(),chat,params.model.id.toString(),params.model.modelId,
+        // v1090: bind both official session and launched HOME to the same account.
+        val actual=host.stamp()
+        val selected=grant?.profile(actual) ?: actual
+        val key=listOf(epoch.toString(),selected?.id.orEmpty(),providerSetting.id.toString(),chat,params.model.id.toString(),params.model.modelId,
             params.reasoningLevel.name,if(grant==null) "background" else "chat",grant?.joinToString("|"){it.name}.orEmpty()).joinToString(":").fingerprint()
         val project="chat-$key"
         val cwd="/projects/$project"
@@ -107,7 +110,7 @@ internal class AntigravityAcpProvider(private val host:AcpHost) : Provider<Provi
             }
             val events=AcpEvents(UUID.randomUUID().toString())
             try {
-                AcpLink(host.open(project),if(grant?.child==true) "agent:$chat" else chat).use { pipe ->
+                AcpLink(host.openFor(project,selected),if(grant?.child==true) "agent:$chat" else chat).use { pipe ->
                     grant?.verify()
                     if (epoch!=AcpGrant.generation.get()) throw AcpLoggedOut()
                     val caps=pipe.initialize()
@@ -144,12 +147,20 @@ internal class AntigravityAcpProvider(private val host:AcpHost) : Provider<Provi
                         }
                     }
                     work.session=sid
-                    val turn=pipe.call("session/prompt",payload) { item ->
+                    val turn=try { pipe.call("session/prompt",payload) { item ->
                         events.read(item).forEach { chunk ->
                             if(chunk is StreamChunk.ServerToolStart) work.hasAction=true
                             if (grant==null && chunk is StreamChunk.ServerToolStart) error("仅生成文字时不能用工具结果替代摘要")
                             send(Result.success(chunk))
                         }
+                    }
+                    } catch (e:AcpFailure) {
+                        if (!providerSetting.connectionProbe && selected!=null && e.quotaExhausted) {
+                            currentCoroutineContext().ensureActive()
+                            grant?.releaseEmptyAttempt()
+                            try { host.exhausted(selected) } catch(c:CancellationException){throw c} catch(_:Exception) { /* original error */ }
+                        }
+                        throw e
                     }
                     acpUsage(turn)?.let { if(it!=events.lastUsage) send(Result.success(StreamChunk.Usage(it))) }
                     val reason=when(turn.str("stopReason")) {

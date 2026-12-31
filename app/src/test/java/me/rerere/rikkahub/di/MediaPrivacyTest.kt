@@ -6,11 +6,29 @@ import java.util.concurrent.CopyOnWriteArrayList
 import me.rerere.rikkahub.data.ai.RequestLoggingInterceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.logging.HttpLoggingInterceptor
 import org.junit.Assert.*
 import org.junit.Test
 
 class MediaPrivacyTest {
+    @Test fun planRefreshAndGenerationExcludeAllRawLoggers() {
+        val recorded=CopyOnWriteArrayList<String>()
+        val parent=OkHttpClient.Builder().addNetworkInterceptor(RequestLoggingInterceptor())
+            .addInterceptor(HttpLoggingInterceptor { recorded.add(it) }.apply {level=HttpLoggingInterceptor.Level.BODY})
+            .addInterceptor { chain -> okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                .message("fixture").code(200).body("ok".toResponseBody()).build() }.build()
+        val isolated=planHttpClient(parent)
+        assertSame(parent.proxySelector,isolated.proxySelector)
+        assertTrue(parent.networkInterceptors.any { it is RequestLoggingInterceptor })
+        assertFalse((isolated.networkInterceptors+isolated.interceptors).any { it is RequestLoggingInterceptor || it is HttpLoggingInterceptor })
+        for (path in listOf("oauth/token","oauth/revoke","v1/models","v1/responses")) {
+            val fake=Request.Builder().url("https://example.invalid/$path").header("Authorization","synthetic-only")
+                .post(okhttp3.FormBody.Builder().add("fixture", "not-real").build()).build()
+            isolated.newCall(fake).execute().use { assertEquals(200,it.code) }
+        }
+        assertTrue(recorded.isEmpty());assertFalse(isolated.followRedirects)
+    }
     @Test fun `same origin receives headers across redirects but another port only gets the image request`() {
         val a = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val b = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)

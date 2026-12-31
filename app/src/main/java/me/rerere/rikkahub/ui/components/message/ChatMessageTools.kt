@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -21,6 +22,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.SheetValue
@@ -31,9 +33,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.delay
+import kotlin.time.Clock
+import me.rerere.rikkahub.data.ai.localTiming
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,13 +55,19 @@ import me.rerere.common.android.Logging
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.BubbleChatQuestion
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.McpServer
 import me.rerere.hugeicons.stroke.Notification01
+import me.rerere.hugeicons.stroke.SecurityCheck
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Tools
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
+import me.rerere.rikkahub.data.ai.mcp.findByMcpToolName
+import me.rerere.rikkahub.data.ai.mcp.toolDisplayName
 import me.rerere.rikkahub.data.ai.tools.local.askUserArgumentsUnreadable
 import me.rerere.rikkahub.data.ai.tools.local.parseAskUserQuestions
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.ui.components.ai.McpServerIcon
 import me.rerere.rikkahub.ui.components.message.tools.DefaultToolPreview
 import me.rerere.rikkahub.ui.components.message.tools.ToolUIContext
 import me.rerere.rikkahub.ui.components.message.tools.ToolUIRegistry
@@ -70,6 +83,7 @@ import me.rerere.rikkahub.ui.components.ui.stepIconTint
 import me.rerere.rikkahub.ui.components.ui.stepLabelColor
 import me.rerere.rikkahub.ui.components.ui.stepLabelMaxLines
 import me.rerere.rikkahub.ui.components.ui.stepLabelTextStyle
+import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.modifier.shimmer
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.ui.components.DotLoading
@@ -180,18 +194,24 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         )
     }
 
+    val mcpServer = rememberMcpServer(tool.toolName, assistant)
+
     var showResult by remember { mutableStateOf(false) }
     var showDenyDialog by remember { mutableStateOf(false) }
     // 文本样式的步骤内容默认收起
     var expanded by remember(tool.toolCallId, style) { mutableStateOf(style == ChainOfThoughtStyle.CARD) }
     val isPending = tool.isPending
     val isDenied = tool.approvalState is ToolApprovalState.Denied
+    val autoApproval = tool.approvalState as? ToolApprovalState.AutoApproved
+    // 自动审核没有放行的理由，帮助用户判断要不要批准
+    val pendingReason = (tool.approvalState as? ToolApprovalState.Pending)?.reason?.takeIf { isPending }.orEmpty()
+    val showElapsed = tool.startedAt != null || (!tool.isExecuted && tool.localTiming() != null)
     // 执行出错（含被拒绝）时输出是带 error 字段的 JSON，见 AgentLoop 的 errorOutput
     val failed = isDenied || outputJson?.jsonObjectOrNull?.get("error").let { it != null && it !is JsonNull }
     val images = tool.output.filterIsInstance<UIMessagePart.Image>()
 
     // 摘要由注册的渲染器决定; 图片输出与拒绝原因为所有工具通用
-    val hasExtraContent = renderer.hasSummary(context) || isDenied || images.isNotEmpty()
+    val hasExtraContent = renderer.hasSummary(context) || isDenied || pendingReason.isNotEmpty() || images.isNotEmpty()
     // 行点击固定用来打开详情，没有地方切换展开，文本样式下普通摘要就一直收起；
     // 但等待审批（要看清批准的是什么）、被拒绝（拒绝原因）、有图片输出时必须直接显示
     val alwaysShowContent = isPending || isDenied || images.isNotEmpty()
@@ -206,21 +226,35 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                     size = 10.dp
                 )
             } else {
-                Icon(
-                    imageVector = if (failed && style == ChainOfThoughtStyle.TEXT) {
-                        HugeIcons.AlertCircle
-                    } else {
-                        renderer.icon(context)
-                    },
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = stepIconTint(failed = failed),
-                )
+                val showAlert = failed && style == ChainOfThoughtStyle.TEXT
+                val stepIcon = @Composable {
+                    Icon(
+                        imageVector = when {
+                            showAlert -> HugeIcons.AlertCircle
+                            mcpServer != null -> HugeIcons.McpServer
+                            else -> renderer.icon(context)
+                        },
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = stepIconTint(failed = failed),
+                    )
+                }
+                if (mcpServer != null && !showAlert) {
+                    McpServerIcon(
+                        server = mcpServer,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        fallback = stepIcon,
+                    )
+                } else {
+                    stepIcon()
+                }
             }
         },
         label = {
             Text(
-                text = renderer.title(context),
+                text = mcpServer?.toolDisplayName(tool.toolName) ?: queryTitle(tool, context.arguments) ?: renderer.title(context),
                 style = stepLabelTextStyle,
                 color = stepLabelColor(failed = failed),
                 modifier = Modifier.shimmer(isLoading = loading),
@@ -255,10 +289,27 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                     }
                 }
             }
+        } else if (autoApproval != null || showElapsed) {
+            {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (autoApproval != null) {
+                        Icon(
+                            imageVector = HugeIcons.SecurityCheck,
+                            contentDescription = stringResource(R.string.chat_message_tool_auto_approved),
+                            modifier = Modifier.size(14.dp),
+                            tint = stepIconTint(),
+                        )
+                    }
+                    if (showElapsed) ToolElapsed(tool, loading)
+                }
+            }
         } else {
             null
         },
-        onClick = if (context.content != null || isPending || images.isNotEmpty()) {
+        onClick = if (context.content != null || isPending || autoApproval != null || images.isNotEmpty()) {
             { showResult = true }
         } else {
             null
@@ -282,6 +333,13 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                                 )
                             }
                         }
+                    }
+                    if (pendingReason.isNotEmpty()) {
+                        Text(
+                            text = stringResource(R.string.chat_message_tool_review_reason, pendingReason),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     if (isDenied) {
                         val reason = (tool.approvalState as ToolApprovalState.Denied).reason
@@ -317,6 +375,16 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
             ),
             onDismissRequest = { showResult = false },
             content = {
+                autoApproval?.let { AutoApprovalBanner(reason = it.reason) }
+                tool.localTiming()?.let { detail ->
+                    val labels = listOf("queued" to "排队", "prepare" to "进程启动", "process" to "命令运行",
+                        "execute" to "工具运行", "collect" to "结果处理")
+                    val line = labels.mapNotNull { (name, label) ->
+                        (detail[name] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()?.let { "$label ${toolTimeText(it)}" }
+                    }.joinToString("  ·  ")
+                    if (line.isNotEmpty()) Text(line, modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 if (outputUnparsable) {
                     DefaultToolPreview(context = context)
                 } else {
@@ -328,6 +396,87 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
             },
         )
     }
+}
+
+/** 工具详情顶部的提示：这个调用没有经过用户，由自动审核放行 */
+@Composable
+private fun AutoApprovalBanner(reason: String) {
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = HugeIcons.SecurityCheck,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = stringResource(R.string.chat_message_tool_auto_approved),
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                if (reason.isNotBlank()) {
+                    Text(text = reason, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun rememberMcpServer(toolName: String, assistant: Assistant?): McpServerConfig? {
+    val servers = LocalSettings.current.mcpServers
+    val preferredIds = assistant?.mcpServers.orEmpty()
+    return remember(servers, toolName, preferredIds) { servers.findByMcpToolName(toolName, preferredIds) }
+}
+
+private fun queryTitle(tool: UIMessagePart.Tool, input: kotlinx.serialization.json.JsonElement): String? {
+    val label = when (tool.toolName) {
+        "workspace_read_lines" -> "读取行"
+        "workspace_list_files" -> "查看目录"
+        "workspace_find_files" -> "查找文件"
+        "workspace_search_text" -> "搜索正文"
+        "workspace_stat" -> "文件信息"
+        "workspace_archive" -> "查看压缩包"
+        else -> return null
+    }
+    val args = input as? JsonObject ?: return label
+    val path = (args["path"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+    val term = (args["query"] ?: args["queries"] ?: args["pattern"])?.toString()?.take(70)
+    return listOfNotNull(label,term,path).joinToString(" · ")
+}
+
+private fun toolTimeText(ms: Long): String = when {
+    ms <= 0 -> "<1ms"
+    ms < 1000 -> "${ms}ms"
+    else -> "${ms / 1000}.${(ms % 1000) / 100}s"
+}
+
+@Composable
+private fun ToolElapsed(tool: UIMessagePart.Tool, loading: Boolean) {
+    val start = tool.startedAt
+    val end = tool.finishedAt
+    val clock by produceState(Clock.System.now(), start, end, loading) {
+        while (loading && start != null && end == null) {
+            value = Clock.System.now()
+            delay(100)
+        }
+    }
+    val label = when {
+        start == null -> "等待中"
+        end != null -> toolTimeText((end - start).inWholeMilliseconds)
+        loading -> toolTimeText((clock - start).inWholeMilliseconds)
+        else -> return
+    }
+    Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @OptIn(ExperimentalLayoutApi::class)

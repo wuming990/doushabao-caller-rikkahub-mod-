@@ -83,7 +83,10 @@ data class TextGenerationParams(
     val sessionId: String? = Uuid.random().toString(),
     // v1054: internal observer, never serialized in the request or a backup.
     @kotlinx.serialization.Transient val agentCodexCache: CodexAgentCache? = null,
-)
+) {
+    // v1098: allocated only on the ordinary Codex request copy, never shared across attempts.
+    @kotlinx.serialization.Transient var codexInputTrace: me.rerere.ai.core.CodexInputTrace? = null
+}
 
 @Serializable
 data class ImageGenerationParams(

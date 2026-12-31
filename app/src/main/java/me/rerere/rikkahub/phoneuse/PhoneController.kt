@@ -6,6 +6,7 @@ import android.os.Build
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.data.datastore.Settings
 
@@ -25,6 +26,15 @@ data class PhoneElement(
     val scrollable: Boolean,
     val checked: Boolean?,
     val focused: Boolean,
+    val windowId: Int? = null,
+    // v1092：扩展属性只供纯文字会话使用。普通路径不改变旧的屏幕比较规则。
+    val enabled: Boolean = true,
+    val longClickable: Boolean = false,
+    val selected: Boolean = false,
+    val heading: Boolean = false,
+    val parentIndex: Int? = null,
+    val groups: List<String> = emptyList(),
+    val state: String? = null,
 )
 
 data class PhoneScreen(
@@ -38,9 +48,21 @@ data class PhoneScreen(
     val elements: List<PhoneElement>,
     /** 元素太多时只保留前面的一部分 */
     val truncated: Boolean,
+    val windowId: Int? = null,
+) {
+    // v1084：超过给模型的元素数量时，只在本机保留屏内触点几何，不增加编号、正文、返回或历史。
+    internal var extraTouches: List<ExtraTouch> = emptyList()
+}
+
+internal data class ExtraTouch(
+    val window: Int, val node: Int, val left: Int, val top: Int, val right: Int, val bottom: Int, val interactive: Boolean,
 )
 
 data class PhoneApp(val packageName: String, val label: String)
+
+class PhoneScreenshotIntervalException : IllegalStateException("Screenshot requested too frequently.")
+
+enum class PhoneActivation { ACCEPTED, UNSUPPORTED, UNCONFIRMED }
 
 enum class PhoneKey { BACK, HOME, RECENTS, NOTIFICATIONS, ENTER }
 
@@ -58,14 +80,24 @@ interface PhoneController {
     /** 读取当前屏幕上的元素，不包含本应用自己的悬浮窗 */
     suspend fun captureScreen(): PhoneScreen
 
+    suspend fun captureTextScreen(): PhoneScreen = captureScreen()
+    val touchSlopPixels: Int get() = 1
+    suspend fun scrollNode(element: PhoneElement, direction: String): PhoneActivation = PhoneActivation.UNSUPPORTED
+
     /** JPEG 截图，长边不超过 [maxSide] */
     suspend fun screenshot(maxSide: Int): ByteArray
 
     /** 起点和终点相同时是点击，[durationMs] 决定是轻点还是长按 */
     suspend fun gesture(fromX: Float, fromY: Float, toX: Float, toY: Float, durationMs: Long): Boolean
 
+    /** v1081：只有明确未派发的 UNSUPPORTED 才能自动退回手势。 */
+    suspend fun activate(element: PhoneElement, longPress: Boolean): PhoneActivation = PhoneActivation.UNSUPPORTED
+
     /** 把文字填进 [elementIndex] 指向的输入框；为空时填进当前有输入焦点的输入框 */
     suspend fun setText(elementIndex: Int?, text: String): Boolean
+
+    /** 只向刚才填入的编辑框提交；自定义控制器可以按原方式按回车。 */
+    suspend fun submitText(element: PhoneElement): Boolean = pressKey(PhoneKey.ENTER)
 
     suspend fun pressKey(key: PhoneKey): Boolean
 
@@ -105,15 +137,29 @@ class PhoneUseManager {
             get() = !BuildConfig.IS_PLAY_STORE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
     }
 
+    // v1081：读屏快照属于各次任务，但同一台手机上的操作和悬浮窗让位必须共用一把锁。
+    internal val actionMutex = Mutex()
+    // v1084：仅给本机悬浮窗识别谁正在操作，既不复制消息也不改变任务的调度。
+    internal val operatorJob = MutableStateFlow<kotlinx.coroutines.Job?>(null)
+
     private val _controller = MutableStateFlow<PhoneController?>(null)
     val controller: StateFlow<PhoneController?> = _controller.asStateFlow()
+
+    // v1084：工具线程等主线程确认交互面板已经让位，不能只凭固定延时猜测。
+    @Volatile
+    internal var beforePhoneAction: (suspend () -> Unit)? = null
 
     private val _acting = MutableStateFlow(false)
 
     /** 正在截图或执行手势，这期间悬浮窗要让出屏幕：不能出现在截图里，也不能挡住点击 */
     val acting: StateFlow<Boolean> = _acting.asStateFlow()
 
+    @Volatile
+    internal var connection = Any()
+        private set
+
     fun attach(controller: PhoneController) {
+        connection = Any()
         _controller.value = controller
     }
 

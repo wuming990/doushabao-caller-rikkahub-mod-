@@ -13,7 +13,6 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonArrayBuilder
 import kotlinx.serialization.json.JsonElement
@@ -72,18 +71,17 @@ import me.rerere.ai.util.json
 import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.logResponseContent
 import me.rerere.ai.util.mergeCustomBody
-import me.rerere.ai.util.parseErrorDetail
 import me.rerere.ai.util.isKeyRetryableError
-import me.rerere.ai.util.streamFailureFallback
-import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.mergeCustomHeaders
+import me.rerere.ai.util.sseFailure
+import me.rerere.ai.util.sseFailureBody
+import me.rerere.ai.util.toHttpException
+import me.rerere.ai.util.toJsonRequestBody
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonPrimitiveOrNull
 import me.rerere.common.http.sse.newEventSource
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
@@ -515,7 +513,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             val request = Request.Builder()
                 .url("${providerSetting.baseUrl}/messages")
                 .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
-                .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+                .post(requestBody.toJsonRequestBody())
                 .addHeader("x-api-key", key)
                 .addHeader("anthropic-version", ANTHROPIC_VERSION)
                 .configureReferHeaders(providerSetting.baseUrl)
@@ -525,7 +523,8 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
 
             val response = client.newCall(request).await()
             if (!response.isSuccessful) {
-                throw Exception("Failed to get response: ${response.code} ${response.body?.string()}")
+                val body = response.body.string()
+                throw response.toHttpException(body, "Failed to get response: ${response.code} $body")
             }
 
             val bodyStr = response.body?.string() ?: ""
@@ -620,7 +619,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         fun buildRequest(key: String): Request = Request.Builder()
             .url("${providerSetting.baseUrl}/messages")
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
-            .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+            .post(requestBody.toJsonRequestBody())
             .addHeader("x-api-key", key)
             .addHeader("anthropic-version", ANTHROPIC_VERSION)
             .addHeader("Content-Type", "application/json")
@@ -941,7 +940,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                 val code = response?.code
                 // v1012：响应体只能读一次，提前取出来给「参数拒绝」判定与后面的错误解析共用。
                 // （原来它在换密钥之后才读，而换密钥重发根本用不到它 —— 顺序前移无副作用。）
-                val bodyRaw = response?.body?.stringSafe()
+                val bodyRaw = response?.sseFailureBody()
                 // v1012：上游说「参数不认识」→ 降一档重发。必须排在换密钥之前：400 不在
                 // KEY_RETRYABLE_CODES 里，换密钥那条路本来不会走。
                 if (tryDegradeThinkingTier(code, bodyRaw, this)) return
@@ -963,24 +962,13 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                     return
                 }
 
-                var exception = t
-
-                t?.printStackTrace()
-                Log.e(TAG, "onFailure: ${t?.javaClass?.name} ${t?.message} / $response")
-
+                val exception = sseFailure(t, response, bodyRaw)
                 try {
-                    if (!bodyRaw.isNullOrBlank()) {
-                        val bodyElement = Json.parseToJsonElement(bodyRaw)
-                        logResponseContent(TAG) { "Error response: $bodyElement" }
-                        exception = bodyElement.parseErrorDetail()
-                    }
-                } catch (e: Throwable) {
-                    logResponseContent(TAG) { "onFailure: failed to parse from $bodyRaw" }
-                    e.printStackTrace()
+                    logResponseContent(TAG) { "onFailure: status=$code, cause=${exception.javaClass.simpleName}" }
                 } finally {
                     // v285：同 ResponseAPI —— exception 为 null 时必须造一个带状态码的异常，
                     // 否则失败会被当成「顺利结束」，表现为空回复、零报错、不触发自动续跑。
-                    close(exception ?: streamFailureFallback(response, bodyRaw))
+                    close(exception)
                 }
             }
 

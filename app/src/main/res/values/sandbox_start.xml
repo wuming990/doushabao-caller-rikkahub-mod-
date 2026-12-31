@@ -1,0 +1,5 @@
+<resources>
+    <string name="sandbox_usage_title">Enable on-demand sandbox use?</string>
+    <string name="sandbox_usage_detail">Saving alone does not start the sandbox. When you or your assistant access files or run commands, %1$s may create, wake or recreate the sandbox and charge for usage. Idle timeout: %2$d min.</string>
+    <string name="sandbox_allow_and_save">Allow and save</string>
+</resources>

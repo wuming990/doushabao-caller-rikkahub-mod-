@@ -2,6 +2,10 @@ package me.rerere.rikkahub.data.codex
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
@@ -60,12 +64,15 @@ class CodexProvider(
     private val scope: AppScope,
 ) : Provider<ProviderSetting.Codex> {
     private val credentials = CodexAccountCredentials(repository)
+    private val traffic by lazy { CodexTrafficHub(client, repository, scope) }
     // A synchronous authentication challenge must not occupy a slot needed by a status read
     // that already holds the repository mutex. Keep one bounded dispatcher for this pool.
     private val cacheDispatcher by lazy { okhttp3.Dispatcher() }
 
     private val chatGpt: ChatGPTProvider by lazy {
         ChatGPTProvider(usageAwareClient(), credentials).apply {
+            // v1093: also keep the selected credential on the first ordinary generation POST.
+            preserveConfiguredAuthorization = true
             // v1058: login already supplied the correct bearer; the API-key roulette must not erase it.
             agentCredentialsFor = { cache -> CodexAgentRequestCredentials(repository, cache.accountPin, scope) }
         }
@@ -76,17 +83,37 @@ class CodexProvider(
     override suspend fun listModels(providerSetting: ProviderSetting.Codex): List<Model> {
         val preview = repository.cacheRoute.begin(preview = true)
             ?: return chatGpt.listModels(providerSetting.asChatGpt())
-        return forAttempt(preview).listModels(providerSetting.asChatGpt())
+        return forAttempt(bindingFor(preview)).listModels(providerSetting.asChatGpt())
     }
 
     // v1062: an isolated credential binding per request, not a mutable switch on the shared client.
     // The ordinary path has no key roulette. Preserve the bearer paired with the selected account.
-    private fun forAttempt(attempt: CacheAttempt): ChatGPTProvider {
-        val binding = CodexAgentRequestCredentials(repository, CodexAgentAccountPin(), scope, attempt)
+    private fun bindingFor(attempt: CacheAttempt) =
+        CodexAgentRequestCredentials(repository, CodexAgentAccountPin(), scope, attempt)
+
+    private fun forAttempt(binding: CodexAgentRequestCredentials): ChatGPTProvider {
         return ChatGPTProvider(usageAwareClient(binding), binding).apply {
             preserveConfiguredAuthorization = true
             agentCredentialsFor = { binding }
         }
+    }
+
+    // Each physical generation keeps its existing account selection and authenticator. No
+    // changing flags on the singleton while other conversations are generating.
+    private fun optimized(setting: ProviderSetting.Codex, params: TextGenerationParams,
+                          binding: CodexAgentRequestCredentials?): ChatGPTProvider {
+        val delegate = if (binding != null) forAttempt(binding) else {
+            // One ordinary generation owns its login across a 401, not the round-robin cursor.
+            ChatGPTProvider(usageAwareClient(), CodexGenerationLogin(repository)).apply {
+                preserveConfiguredAuthorization = true
+                requestUrlRewriter = chatGpt.requestUrlRewriter
+                agentCredentialsFor = { CodexAgentRequestCredentials(repository, it.accountPin, scope) }
+            }
+        }
+        if (setting.uploadCompression || setting.incrementalTransfer) {
+            delegate.codexTransport = traffic.forRequest(setting, params, binding)
+        }
+        return delegate
     }
 
     override suspend fun generateText(
@@ -94,11 +121,22 @@ class CodexProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): TextGenerationResult {
-        val route = repository.cacheRoute.begin()
-            ?: return chatGpt.generateText(providerSetting.asChatGpt(), messages, params.codexSafe())
-        return route.execute {
-            forAttempt(route).generateText(providerSetting.asChatGpt(), messages, params.codexSafe())
+        val route = repository.cacheRecovery.beginGeneration()
+        val useTransport = providerSetting.uploadCompression || providerSetting.incrementalTransfer
+        if (route == null) {
+            if (!useTransport && params.agentCodexCache != null) return chatGpt.generateText(providerSetting.asChatGpt(), messages, params.codexSafe())
+            return optimized(providerSetting, params, null).generateText(providerSetting.asChatGpt(), messages, params.codexSafe())
         }
+        val binding = bindingFor(route)
+        val result = try {
+            val delegate = if (useTransport) optimized(providerSetting, params, binding) else forAttempt(binding)
+            delegate.generateText(providerSetting.asChatGpt(), messages, params.codexSafe())
+        } catch (failure: Exception) {
+            binding.propagateGeneration(failure)
+        }
+        currentCoroutineContext().ensureActive()
+        binding.settleGeneration(failed = result.message.truncatedWithoutSentinel || result.finishReason == "incomplete:transport")
+        return result
     }
 
     override suspend fun streamText(
@@ -106,14 +144,30 @@ class CodexProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): Flow<StreamChunk> = flow {
-        val route = repository.cacheRoute.begin()
+        val route = repository.cacheRecovery.beginGeneration()
+        val useTransport = providerSetting.uploadCompression || providerSetting.incrementalTransfer
         if (route == null) {
-            emitAll(chatGpt.streamText(providerSetting.asChatGpt(), messages, params.codexSafe()))
+            if (!useTransport && params.agentCodexCache != null) emitAll(chatGpt.streamText(providerSetting.asChatGpt(), messages, params.codexSafe()))
+            else emitAll(optimized(providerSetting, params, null).streamText(providerSetting.asChatGpt(), messages, params.codexSafe()))
         } else {
-            emitAll(route.stream {
-                forAttempt(route).streamText(providerSetting.asChatGpt(), messages, params.codexSafe())
-            })
+            val binding = bindingFor(route)
+            var interrupted = false
+            // Flow.catch excludes cancellations and errors thrown by the downstream UI/collector.
+            emitAll(flow {
+                val delegate = if (useTransport) optimized(providerSetting, params, binding) else forAttempt(binding)
+                emitAll(delegate.streamText(providerSetting.asChatGpt(), messages, params.codexSafe()))
+            }.onEach { if (it is StreamChunk.Finish) interrupted = it.terminatedWithoutSentinel }
+                .catch { binding.propagateGeneration(it) })
+            currentCoroutineContext().ensureActive()
+            binding.settleGeneration(failed = interrupted)
         }
+    }
+
+    private suspend fun CodexAgentRequestCredentials.propagateGeneration(error: Throwable): Nothing {
+        if (error is CancellationException || error !is Exception) throw error
+        currentCoroutineContext().ensureActive()
+        settleGeneration(failed = true)
+        throw error
     }
 
     override suspend fun generateImage(
@@ -152,6 +206,15 @@ class CodexProvider(
         .apply {
             if (bound != null) {
                 dispatcher(cacheDispatcher)
+                // Only a call that entered HTTP execution counts, including resets before headers.
+                // Building an invalid local request may already have acquired the login.
+                interceptors().add(0, okhttp3.Interceptor { chain ->
+                    val request = chain.request()
+                    if (request.method == "POST" && request.url.pathSegments.lastOrNull() == "responses") {
+                        bound.submittedGeneration()
+                    }
+                    chain.proceed(request)
+                })
                 // No follow-up to a different URL with this scoped chat or model-list login.
                 followRedirects(false)
                 followSslRedirects(false)
@@ -245,6 +308,24 @@ class CodexProvider(
             }
         }
         .build()
+}
+
+// v1093: scoped to a single ordinary POST including the authenticator follow-up. Reuse
+// the existing single-flight refresh for that login; never rotate a rejected model body.
+private class CodexGenerationLogin(private val repository: CodexAccountRepository) : AccountCredentialProvider {
+    @Volatile private var selected: CodexAccountRepository.IssuedAgentLogin? = null
+    override suspend fun getCredential(setting: ProviderSetting.Account, rejectedAccessToken: String?): OAuthCredential {
+        val issued = if (rejectedAccessToken == null) {
+            repository.acquireOrdinaryLogin()
+        } else {
+            val first = checkNotNull(selected)
+            check(first.account.accessToken == rejectedAccessToken && first.lifetime.active)
+            repository.refreshOrdinaryLogin(first,rejectedAccessToken)
+        }
+        selected = issued
+        val row = issued.account
+        return OAuthCredential(row.accessToken,row.refreshToken,row.expiresAt,row.chatgptAccountId,row.email)
+    }
 }
 
 /**

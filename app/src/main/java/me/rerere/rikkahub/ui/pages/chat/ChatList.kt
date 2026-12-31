@@ -95,6 +95,7 @@ fun ChatList(
     onDismissError: (Uuid) -> Unit = {},
     onClearAllErrors: () -> Unit = {},
     onRegenerate: (UIMessage) -> Unit = {},
+    onQuote: (String) -> Unit = {},
     onEdit: (UIMessage) -> Unit = {},
     onForkMessage: (UIMessage) -> Unit = {},
     onCompressReply: ((MessageNode) -> Unit)? = null,
@@ -158,6 +159,7 @@ fun ChatList(
                 hazeState = hazeState,
                 errors = errors,
                 onDismissError = onDismissError,
+                onQuote = onQuote,
                 onClearAllErrors = onClearAllErrors,
                 onRegenerate = onRegenerate,
                 onEdit = onEdit,
@@ -231,6 +233,7 @@ private fun ChatListNormal(
     processingStatus: String? = null,
     settings: Settings,
     hazeState: HazeState,
+    onQuote: (String) -> Unit,
     errors: List<ChatError>,
     onDismissError: (Uuid) -> Unit,
     onClearAllErrors: () -> Unit,
@@ -389,6 +392,7 @@ private fun ChatListNormal(
                     ) {
                         ChatMessage(
                             node = node,
+                            toolConversation = conversation.id,
                             model = node.currentMessage.modelId?.let(modelById::get)
                                 ?: node.currentMessage.snapshotModel(),
                             assistant = assistant,
@@ -410,6 +414,8 @@ private fun ChatListNormal(
                             onDelete = {
                                 onDelete(node.currentMessage)
                             },
+                            onQuote = onQuote,
+                            firstMessage = index == 0,
                             onShare = {
                                 // 默认选中从第一条到这一条
                                 selectionState.start(

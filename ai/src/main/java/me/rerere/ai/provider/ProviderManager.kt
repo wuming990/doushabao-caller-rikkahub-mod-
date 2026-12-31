@@ -1,7 +1,7 @@
 package me.rerere.ai.provider
 
 import android.content.Context
-import me.rerere.ai.provider.providers.chatgpt.ChatGPTProvider
+import me.rerere.ai.provider.providers.chatgpt.PlanChatGPTProvider
 import me.rerere.ai.provider.providers.claude.ClaudeProvider
 import me.rerere.ai.provider.providers.google.GoogleProvider
 import me.rerere.ai.provider.providers.grok.GrokProvider
@@ -16,6 +16,7 @@ class ProviderManager(
     client: OkHttpClient,
     context: Context,
     accountCredentials: AccountCredentialProvider,
+    planClient: OkHttpClient = client,
 ) {
     // 存储已注册的Provider实例
     private val providers = mutableMapOf<String, Provider<*>>()
@@ -28,7 +29,7 @@ class ProviderManager(
         registerProvider("openai", ReasoningFallbackProvider(OpenAIProvider(client, context)))
         registerProvider("google", ReasoningFallbackProvider(GoogleProvider(client, context)))
         registerProvider("claude", ReasoningFallbackProvider(ClaudeProvider(client, context)))
-        registerProvider("chatgpt", ChatGPTProvider(client, accountCredentials))
+        registerProvider("chatgpt", PlanChatGPTProvider(planClient, accountCredentials))
         registerProvider("grok", GrokProvider(client, accountCredentials))
     }
 

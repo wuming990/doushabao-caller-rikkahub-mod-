@@ -1,28 +1,28 @@
 package me.rerere.rikkahub.data.ai.tools
 
-import android.util.Log
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.mcp.McpManager
+import me.rerere.rikkahub.data.ai.mcp.mcpToolName
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
 import me.rerere.rikkahub.data.ai.tools.local.providerHostOf
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
-import me.rerere.rikkahub.data.skills.SkillManager
+import me.rerere.rikkahub.data.files.DocumentReader
 import me.rerere.rikkahub.data.gemini.GeminiSearchClient
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.MemoryRepository
-import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
-import me.rerere.workspace.WorkspaceShellStatus
+import me.rerere.rikkahub.data.skills.SkillManager
+import me.rerere.rikkahub.service.BackgroundShellManager
 import kotlin.uuid.Uuid
-
-private const val TAG = "ChatToolFactory"
 
 internal fun shouldUseExternalWebSearch(assistant: Assistant, model: Model): Boolean {
     return assistant.enableWebSearch && BuiltInTools.Search !in model.tools
@@ -82,6 +82,7 @@ class ChatToolFactory(
     private val workspaceRepository: WorkspaceRepository,
     private val geminiSearchClient: GeminiSearchClient,
     private val backgroundShellManager: BackgroundShellManager,
+    private val documentReader: DocumentReader,
 ) {
     suspend fun createTools(
         settings: Settings,
@@ -89,6 +90,7 @@ class ChatToolFactory(
         model: Model,
         conversationId: Uuid,
         workspaceCwd: String? = null,
+        documents: List<UIMessagePart.Document> = emptyList(),
     ): List<Tool> = buildList {
         if (assistant.enableMemory) {
             val memoryAssistantId = if (assistant.useGlobalMemory) {
@@ -106,16 +108,28 @@ class ChatToolFactory(
         if (assistant.enableRecentChatsReference) {
             addAll(createConversationTools(conversationRepository, assistant.id))
         }
-        addAll(createWorkspaceToolsIfReady(assistant.workspaceId?.toString(), workspaceCwd, conversationId))
-        if (assistant.enabledSkills.isNotEmpty()) {
-            addAll(
-                createSkillTools(
-                    enabledSkills = assistant.enabledSkills,
-                    allSkills = skillManager.listSkills(),
-                    forceReview = settings.displaySetting.forceSkillReview,
-                )
-            )
+        // 模型不支持工具时长附件仍然直接附上全文
+        if (ModelAbility.TOOL in model.abilities) {
+            addAll(createDocumentTools(documents) { documentReader.read(it) })
         }
+        addAll(
+            createWorkspaceTools(
+                workspaces = workspaceRepository.readyWorkspacesOf(assistant, workspaceCwd),
+                workspaceRepository = workspaceRepository,
+                conversationId = conversationId,
+                backgroundShellManager = backgroundShellManager,
+                defaultTimeoutSeconds = settings.workspaceCommandTimeoutSeconds,
+            )
+        )
+        addAll(
+            createSkillTools(
+                enabledSkills = assistant.enabledSkills,
+                allSkills = if (assistant.enabledSkills.isEmpty()) emptyList() else skillManager.listSkills(),
+                mcpSkills = mcpManager.getAvailableSkills(assistant),
+                readMcpSkill = mcpManager::readSkill,
+                forceReview = settings.displaySetting.forceSkillReview,
+            )
+        )
 
         val mcpTools = mcpManager.getAllAvailableTools(assistant)
         val invalidNames = mcpTools
@@ -128,7 +142,7 @@ class ChatToolFactory(
         mcpTools.forEach { (serverId, serverName, tool) ->
             add(
                 Tool(
-                    name = "mcp__${serverName}__${tool.name}",
+                    name = mcpToolName(serverName, tool.name),
                     description = tool.description ?: "",
                     parameters = { tool.inputSchema },
                     needsApproval = { tool.needsApproval },
@@ -136,28 +150,5 @@ class ChatToolFactory(
                 )
             )
         }
-    }
-
-    private suspend fun createWorkspaceToolsIfReady(
-        workspaceId: String?,
-        cwd: String?,
-        conversationId: Uuid,
-    ): List<Tool> {
-        if (workspaceId.isNullOrBlank()) return emptyList()
-        val workspace = workspaceRepository.getById(workspaceId) ?: return emptyList()
-        if (workspace.shellStatus != WorkspaceShellStatus.READY.name) {
-            Log.d(
-                TAG,
-                "createWorkspaceToolsIfReady: skip workspace tools, workspace=$workspaceId, status=${workspace.shellStatus}"
-            )
-            return emptyList()
-        }
-        return createWorkspaceTools(
-            workspaceId = workspaceId,
-            workspaceRepository = workspaceRepository,
-            cwd = cwd,
-            conversationId = conversationId,
-            backgroundShellManager = backgroundShellManager,
-        )
     }
 }

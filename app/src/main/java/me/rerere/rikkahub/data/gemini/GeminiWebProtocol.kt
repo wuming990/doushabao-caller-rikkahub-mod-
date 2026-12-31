@@ -66,7 +66,10 @@ internal class GeminiCatalogResponseProblem(message: String) : IOException(messa
 
 // v1060：这些是网页已经返回的结果，不是连接断开。仍属 IOException，保持原重试策略。
 // 只传本地整理的提示和数字；不直接显示任意 I/O 异常中的网址、原始网页或模型输入。
-private class GeminiWebProtocolProblem(message: String, val retryMessage: String = message) : IOException(message)
+internal class GeminiWebProtocolProblem(message: String, val retryMessage: String = message, val webCode: Int? = null) : IOException(message)
+
+// v1088: do not infer an attachment error from translated display text or retry here.
+internal fun IOException.isWebAttachmentRejection(): Boolean = this is GeminiWebProtocolProblem && webCode == 1003
 
 internal fun geminiWebRetryMessage(error: IOException): String? = when (error) {
     is GeminiCatalogResponseProblem -> error.message
@@ -300,15 +303,97 @@ internal class GeminiWebStreamDecoder(private val json: Json) {
     private var lastText: String? = null
     private var lastThought: String? = null // v1021: independent native-thought snapshot per selected rcid.
     private var completed = false
+    // v1089: private transport receipt, not part of the UI, logs or serialized conversation.
+    private val ids = MutableList<JsonElement>(10) { JsonNull }
+    private var receipt: String? = null
+    private var inconsistent = false
+    private var stableChat: String? = null
+    private var stableReply: String? = null
+    private var confirmedBody = false
+    private var actionAmbiguous = false
+    private var verifiedAction = false
+    private fun conflictingChoice(): Boolean {
+        val claimed = ids[2]
+        return claimed != JsonNull && claimed.webString() != "" && claimed.webString() != selectedId
+    }
+    internal fun sessionConfirmed(expected: JsonArray?) = expected == null || ids[0].webString() == expected[0].webString()
+    internal fun verifySession(expected: JsonArray?, beforeFinish: Boolean) {
+        val remote = ids[0].webString()?.takeIf { it.isNotEmpty() }
+        if (inconsistent || (expected != null && (remote != null || beforeFinish) && remote != expected[0].webString())) {
+            throw GeminiWebProtocolProblem("Gemini 网页版未确认原对话，未执行工具。重试将重新带上当前有效历史。")
+        }
+    }
+    internal fun verifyAction() {
+        if (!confirmedBody || !completed || actionAmbiguous || conflictingChoice() || !validCandidateId(selectedId)) throw GeminiWebProtocolProblem("Gemini 网页版工具指令未确认完成，未执行。")
+        verifiedAction = true
+    }
+    private fun validCandidateId(id: String?) = validId(id, "rc_")
+    private fun validId(id: String?, prefix: String) = id != null && id.startsWith(prefix) && id.length > prefix.length &&
+        id.none { it.isISOControl() || it.isWhitespace() }
+    internal val currentText get() = lastText.orEmpty()
+    // A saved partial is not a completed assistant turn and never authorizes a tool.
+    // Only the same loop can use it to request a continuation of the text it actually saw.
+    internal fun savedTextDraft(): JsonArray? {
+        if (completed || inconsistent || actionAmbiguous || conflictingChoice() || lastText.isNullOrBlank()) return null
+        if (!validId(ids[0].webString(), "c_") || !validId(ids[1].webString(), "r_")) return null
+        val candidate = selectedId?.takeIf { validCandidateId(it) } ?: return null
+        val saved = (receipt ?: ids[9].webString())?.takeIf { it.isNotBlank() } ?: return null
+        return JsonArray(ids.toMutableList().apply { this[2] = JsonPrimitive(candidate); this[9] = JsonPrimitive(saved) })
+    }
+    internal fun continuation(): JsonArray? {
+        if (!completed || !confirmedBody || lastText.isNullOrBlank() || inconsistent || actionAmbiguous || conflictingChoice()) return null
+        if (!validId(ids[0].webString(), "c_") || !validId(ids[1].webString(), "r_")) return null
+        val candidate = selectedId?.takeIf { validCandidateId(it) } ?: return null
+        // 同答工具已由本轮 offer 和 verifyAction 确认，允许没有保存信号；普通跨轮仍须保存凭据。
+        val saved = receipt ?: ids[9].webString()
+        if (saved == null && !verifiedAction) return null
+        return JsonArray(ids.toMutableList().apply {
+            this[2] = JsonPrimitive(candidate)
+            this[9] = JsonPrimitive(saved.orEmpty()) // 与空会话的第 9 槽一致，不伪造保存凭据。
+        })
+    }
 
     fun accept(row: JsonArray): List<StreamChunk> {
+        if (row.webAt(0).webString() == "wrb.fr") {
+            // A response for another RPC cannot authorize tools or invalidate a media receipt.
+            val action = row.webAt(1)
+            if (action != null && action.webString() !in setOf("", "StreamGenerate")) return emptyList()
+        }
         val outerCode = row.webAt(5, 2, 0, 1, 0).webInt()
         if (outerCode != null && outerCode != 0) throwWebError(outerCode)
         if (row.webAt(0).webString() != "wrb.fr") return emptyList()
         val raw = row.webAt(2).webString() ?: return emptyList()
         val payload = json.parseToJsonElement(raw) as? JsonArray ?: return emptyList()
+        verifiedAction = false // A new snapshot must pass verifyAction again.
         val legacyCode = payload.webAt(5).webInt()
         if (legacyCode != null && legacyCode != 0) throwWebError(legacyCode)
+        val announced = payload.webAt(4)
+        if (announced != null) {
+            val list = announced as? JsonArray
+            val tags = list.orEmpty().map { it.webAt(0).webString() }
+            if (list == null || tags.any { !validCandidateId(it) } || tags.distinct().size != tags.size) actionAmbiguous=true
+            val replacement = selectedId != null && tags.isNotEmpty() && selectedId !in tags
+            if (replacement) {
+                receipt = null
+                ids.fill(JsonNull)
+            }
+        }
+        (payload.webAt(1) as? JsonArray)?.take(10)?.forEachIndexed { index, value ->
+            if (index == 9 && value.webString().isNullOrBlank()) return@forEachIndexed
+            if (value != JsonNull) {
+                if (index < 2) {
+                    val proposed = value.webString()
+                    val known = if (index == 0) stableChat else stableReply
+                    if (!proposed.isNullOrBlank()) {
+                        if (known != null && known != proposed) inconsistent = true
+                        if (index == 0) stableChat = proposed else stableReply = proposed
+                    } else if (known != null || proposed == null) actionAmbiguous = true
+                }
+                if (index == 2 && ids[2].webString()?.isNotEmpty() == true && ids[2] != value) actionAmbiguous = true
+                ids[index] = value
+            }
+        }
+        payload.webAt(25).webString()?.takeIf { it.isNotBlank() }?.let { receipt = it }
         // v1020：[25]只表示已保存历史，不表示生成完成；完成仍以所选候选[8][0]为准。
         val candidates = (payload.webAt(4) as? JsonArray).orEmpty().mapNotNull { it as? JsonArray }
             .filter { !it.webAt(0).webString().isNullOrBlank() }
@@ -326,6 +411,7 @@ internal class GeminiWebStreamDecoder(private val json: Json) {
                 val previousThought = lastThought
                 selectedId = nextId
                 completed = false
+                confirmedBody = false
                 lastText = null
                 lastThought = null
                 if (thought == null && previousThought != null) {
@@ -347,11 +433,24 @@ internal class GeminiWebStreamDecoder(private val json: Json) {
                 lastText = text
                 events += StreamChunk.TextSnapshot(id = "gemini-web", text = requireNotNull(text))
             }
-            val state = candidate.webAt(8, 0).webInt()
+            val rawState = candidate.webAt(8, 0)
+            val state = rawState.webInt()
+            // A missing status in a sparse frame leaves the display state alone, whereas a
+            // present but malformed status is never evidence of an executable final answer.
+            if (candidate.webAt(8) != null && (state == null || (rawState as? JsonPrimitive)?.isString != false)) {
+                actionAmbiguous = true
+            }
+            // A sparse status may confirm text display, never promote unconfirmed tool drafts.
+            // Any malformed body also revokes earlier execution eligibility.
+            if (textChanged || (candidate.webAt(1) != null && text == null) || (state != null && state != 2)) {
+                confirmedBody = false
+            }
+            if (state == 2 && text != null) confirmedBody = true
             if (state != null) completed = state == 2
             // v1021: Native thought summaries can change independently; do not revoke a completed body for that alone.
             else if (textChanged) completed = false
         }
+        if (selectedId != null && conflictingChoice()) actionAmbiguous = true
         return events
     }
 
@@ -373,6 +472,6 @@ internal class GeminiWebStreamDecoder(private val json: Json) {
             1211 -> "Google 未能生成本次回复，请稍后再试"
             else -> "Google 返回异常"
         }
-        throw GeminiWebProtocolProblem("Gemini 网页版错误码 $code：$detail")
+        throw GeminiWebProtocolProblem("Gemini 网页版错误码 $code：$detail", webCode = code)
     }
 }

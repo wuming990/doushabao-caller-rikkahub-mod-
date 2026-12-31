@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.ai.ReplyPromptPart
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.gemini.mergeVerifiedGeminiWebLogin
@@ -35,6 +36,10 @@ class SettingVM(
         settingsStore.update { latest ->
             latest.copy(providers = mergeVerifiedGeminiWebLogin(latest.providers, candidate))
         }
+    }
+
+    internal suspend fun saveReplyPrompt(part: ReplyPromptPart, text: String) {
+        settingsStore.saveReplyPrompt(part, text)
     }
 
     fun updateSettings(fn: (Settings) -> Settings) {

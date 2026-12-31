@@ -49,6 +49,7 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.CodexCompaction
+import me.rerere.rikkahub.data.ai.ReplyPromptPart
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_COMPRESS_PROMPT
 import me.rerere.rikkahub.data.ai.prompts.isLegacyCompressPrompt
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_OCR_PROMPT
@@ -210,6 +211,7 @@ class SettingsStore internal constructor(
         val ENABLE_SUGGESTION = booleanPreferencesKey("enable_suggestion")
         // v323 合并 3.1.0 新增字段的 DataStore key
         val ENABLE_AUTO_TITLE = booleanPreferencesKey("enable_auto_title")
+        val ENABLE_TOOL_AUTO_APPROVAL = booleanPreferencesKey("enable_tool_auto_approval")
         val TRANSLATE_TARGET_LANGUAGE = stringPreferencesKey("translate_target_language")
         val UPLOAD_S3_CONFIG = stringPreferencesKey("upload_s3_config")
         val MEDIA_GENERATION_PROVIDERS = stringPreferencesKey("media_generation_providers")
@@ -379,9 +381,13 @@ class SettingsStore internal constructor(
 
         val COMPRESS_MODEL = stringPreferencesKey("compress_model")
         val COMPRESS_PROMPT = stringPreferencesKey("compress_prompt")
+        val REPLY_SUMMARY_COMMON = stringPreferencesKey("reply_summary_common")
+        val REPLY_SUMMARY_TOOLS = stringPreferencesKey("reply_summary_tools")
+        val REPLY_SUMMARY_BODY = stringPreferencesKey("reply_summary_body")
 
         // 提供商
         val PROVIDERS = stringPreferencesKey("providers")
+        val CHATGPT_REGISTRATIONS = stringPreferencesKey("chatgpt_registrations")
 
         // 助手
         val SELECT_ASSISTANT = stringPreferencesKey("select_assistant")
@@ -534,6 +540,9 @@ class SettingsStore internal constructor(
                     encodeAgentFallbackModelIds(settings.agentFallbackModelIds)
                 preferences[COMPRESS_MODEL] = settings.compressModelId.toString()
                 preferences[COMPRESS_PROMPT] = settings.compressPrompt
+                preferences[REPLY_SUMMARY_COMMON] = settings.replySummaryCommon
+                preferences[REPLY_SUMMARY_TOOLS] = settings.replySummaryTools
+                preferences[REPLY_SUMMARY_BODY] = settings.replySummaryBody
 
                 preferences[PROVIDERS] = JsonInstant.encodeToString(settings.providers)
 
@@ -580,6 +589,8 @@ class SettingsStore internal constructor(
                 // 上传 S3 桶 / 画图供应商 / 赞助提示时间」会退回默认或本机旧值。
                 // 读路径在 573-586 行，两边必须成对维护（审查位 C 抓到）。
                 preferences[ENABLE_AUTO_TITLE] = settings.enableAutoTitle
+                preferences[ENABLE_TOOL_AUTO_APPROVAL] = settings.enableToolAutoApproval
+                preferences[CHATGPT_REGISTRATIONS] = JsonInstant.encodeToString(settings.chatGPTRegistrations)
                 preferences[TRANSLATE_TARGET_LANGUAGE] = settings.translateTargetLanguage
                 preferences[UPLOAD_S3_CONFIG] = JsonInstant.encodeToString(settings.uploadS3Config)
                 preferences[MEDIA_GENERATION_PROVIDERS] =
@@ -623,6 +634,10 @@ class SettingsStore internal constructor(
                 // 每个进程第一次改设置会整份落盘，把用户已存的画图供应商 / 上传 S3 桶 /
                 // 自动标题开关覆盖成默认值（审查位 A/B 双派都抓到）。
                 enableAutoTitle = preferences[ENABLE_AUTO_TITLE] != false,
+                enableToolAutoApproval = preferences[ENABLE_TOOL_AUTO_APPROVAL] == true,
+                chatGPTRegistrations = preferences[CHATGPT_REGISTRATIONS]?.let { raw ->
+                    runCatching { JsonInstant.decodeFromString<List<me.rerere.ai.provider.ChatGPTRegistration>>(raw) }.getOrNull()
+                }.orEmpty(),
                 translateTargetLanguage = preferences[TRANSLATE_TARGET_LANGUAGE] ?: "zh-CN",
                 uploadS3Config = preferences[UPLOAD_S3_CONFIG]?.let {
                     runCatching { JsonInstant.decodeFromString<S3Config>(it) }.getOrDefault(S3Config())
@@ -702,6 +717,9 @@ class SettingsStore internal constructor(
                 agentFallbackModelIds = decodeAgentFallbackModelIds(preferences[AGENT_FALLBACK_MODELS]),
                 compressModelId = preferences[COMPRESS_MODEL]?.let { Uuid.parse(it) } ?: DEFAULT_AUTO_MODEL_ID,
                 compressPrompt = preferences[COMPRESS_PROMPT] ?: DEFAULT_COMPRESS_PROMPT,
+                replySummaryCommon = preferences[REPLY_SUMMARY_COMMON].orEmpty(),
+                replySummaryTools = preferences[REPLY_SUMMARY_TOOLS].orEmpty(),
+                replySummaryBody = preferences[REPLY_SUMMARY_BODY].orEmpty(),
                 assistantId = preferences[SELECT_ASSISTANT]?.let { Uuid.parse(it) }
                     ?: DEFAULT_ASSISTANT_ID,
                 assistantTags = preferences[ASSISTANT_TAGS]?.let {
@@ -1039,6 +1057,30 @@ class SettingsStore internal constructor(
         persist()
     }
 
+    // v1097: unlike a live slider, an explicit Save must not activate an uncommitted draft.
+    // Use the same writer lock as persist; other settings edited during I/O stay current.
+    internal suspend fun saveReplyPrompt(part: ReplyPromptPart, text: String) {
+        if (settingsFlow.value.init) awaitLoaded()
+        withContext(NonCancellable + Dispatchers.Default) {
+            persistMutex.withLock {
+                // A switch of assistant or an app launch can write a key directly during I/O.
+                // Never copy an entire (potentially stale) Settings snapshot back to disk here.
+                val key = when (part) {
+                    ReplyPromptPart.COMMON -> REPLY_SUMMARY_COMMON
+                    ReplyPromptPart.TOOLS -> REPLY_SUMMARY_TOOLS
+                    ReplyPromptPart.BODY -> REPLY_SUMMARY_BODY
+                }
+                val field = SETTINGS_FIELDS.single { it.key == key }
+                val next = part.update(state.value, text)
+                dataStore.edit { preferences -> field.write(preferences, next) }
+                persisted = persisted?.let { part.update(it, text) }
+                synchronized(stateLock) {
+                    state.value = part.update(state.value, text)
+                }
+            }
+        }
+    }
+
     // v323：连续修改只写最新的一份（官方 3.1 的行为）。旧实现每次都整份重写，
     // 慢盘时会把「用户输入到一半」的中间值反复写下去，也会把没变的字段重写一遍。
     // 不跟着调用方取消：页面关闭（viewModelScope 取消）时修改已经在内存里生效，不能只差落盘这一步。
@@ -1064,7 +1106,7 @@ class SettingsStore internal constructor(
         }
         // v323：同步内存态。launchCount 仍在 SETTINGS_FIELDS 里，下次整份 persist 会拿
         // state 里的旧值把它覆盖回去；同步后 persisted 才能检测到变化。
-        state.value = state.value.copy(launchCount = count)
+        synchronized(stateLock) { state.value = state.value.copy(launchCount = count) }
         return count
     }
 
@@ -1077,9 +1119,11 @@ class SettingsStore internal constructor(
         // 「第一次从文件夹外切到文件夹内，模型还是外面对话的；切走再回来才对」——
         // 因为第二次进同一对话时记忆模型已经写进目标助手，恢复分支不再落盘，冲突消失。
         // 这里顺手把内存态也同步掉，两条通道从此一致。
-        val current = settingsFlow.value
-        if (!current.init && current.assistantId != assistantId) {
-            state.value = current.copy(assistantId = assistantId)
+        synchronized(stateLock) {
+            val current = settingsFlow.value
+            if (!current.init && current.assistantId != assistantId) {
+                state.value = current.copy(assistantId = assistantId)
+            }
         }
         dataStore.edit { preferences ->
             preferences[SELECT_ASSISTANT] = assistantId.toString()

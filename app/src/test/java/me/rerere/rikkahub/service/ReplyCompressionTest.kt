@@ -73,7 +73,7 @@ class ReplyCompressionTest {
         val full=msg.copy(replyBrief=msg.createBrief(enabled=false));assertEquals(raw.parts,full.forRequest().parts)
     }
     @Test fun streamingToolOrPendingUserIsNeverReduced() {
-        for (m in listOf(raw.copy(finishedAt=null), raw.copy(parts=listOf(ask.copy(output=emptyList(),approvalState=ToolApprovalState.Pending))),raw.copy(parts=listOf(ask.copy(output=emptyList()))),raw.copy(finishReason="length"),raw.copy(fromGroupChat=true),raw.copy(fromRoundTable=true),query)) assertFalse(m.canBrief())
+        for (m in listOf(raw.copy(finishedAt=null), raw.copy(parts=listOf(ask.copy(output=emptyList(),approvalState=ToolApprovalState.Pending()))),raw.copy(parts=listOf(ask.copy(output=emptyList()))),raw.copy(finishReason="length"),raw.copy(fromGroupChat=true),raw.copy(fromRoundTable=true),query)) assertFalse(m.canBrief())
         assertSame(local,listOf(query,local).replyRequestView(keepWorkingTail=true).last())
     }
     @Test fun disabledAutomaticPolicyDoesNotChangeAByte() {

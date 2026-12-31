@@ -33,6 +33,22 @@ internal class CodexAgentRequestCredentials(private val repository: CodexAccount
             noop
         }
     private var challenge: Receipt? = null
+    @Volatile private var responseUsage: CodexUsageSnapshot? = null
+    @Volatile private var rejectedAfterRefresh = false
+    @Volatile private var submitted = false
+    internal fun submittedGeneration() { submitted = true }
+
+    // v1080: settle only the account actually acquired for this model attempt. This is
+    // separate from recording the first response headers, which can precede a broken stream.
+    internal fun settleGeneration(failed: Boolean) {
+        if (!submitted) return
+        val attempt = cacheAttempt ?: return
+        val login = issued ?: return
+        // A response can outlive its quota window. Decide when the stream actually fails.
+        val check = failed && !rejectedAfterRefresh && !responseUsage.sufficientForFailure()
+        val probe = repository.cacheRecovery.finish(attempt, failed, check) ?: return
+        repository.probeCachedUsage(probe, login, appScope)
+    }
     @Volatile private var retried = false
     internal val refreshedForChallenge: Boolean get() = retried
     private var closed = false
@@ -48,7 +64,9 @@ internal class CodexAgentRequestCredentials(private val repository: CodexAccount
         val account = login.account
         synchronized(this@CodexAgentRequestCredentials) {
             issued = login
-            if (rejectedAccessToken != null && account.accessToken != rejectedAccessToken) { retried=true; challenge=null }
+            if (rejectedAccessToken != null && account.accessToken != rejectedAccessToken) {
+                retried=true; challenge=null; responseUsage=null; rejectedAfterRefresh=false
+            }
         }
         OAuthCredential(accessToken = account.accessToken, refreshToken = account.refreshToken,
             expiresAt = account.expiresAt, accountId = account.chatgptAccountId, email = account.email)
@@ -60,11 +78,21 @@ internal class CodexAgentRequestCredentials(private val repository: CodexAccount
             val login = issued ?: return
             val account = login.account
             if (actualTicket != account.accessToken || actualAccount != account.chatgptAccountId) return
+            // v1080: persist the same observation we use for failure classification. A queued
+            // receipt must not borrow a newer quota window's deadline when it finally writes.
+            val observed = if (cacheAttempt != null && usage != null) {
+                val live = repository.accounts.value.singleOrNull {
+                    it.id == account.id && it.chatgptAccountId == account.chatgptAccountId &&
+                        it.accessToken == account.accessToken
+                }
+                usage.withObservedDeadlines(live?.usage ?: account.usage).also { responseUsage = it }
+            } else usage
+            if (cacheAttempt != null && code == 401 && retried) rejectedAfterRefresh = true
             // Observe only this real scoped model call. This bit is not a durable hard failure:
             // it matters if an already-authorized exchange subsequently verifies the same access.
             // Set it before any delayed quota writes or cancellation of the waiting child.
             if (code == 401) login.observed.generation401 = true
-            val value = Receipt(login, code, usage, retried, headerOrder ?: repository.nextObservation())
+            val value = Receipt(login, code, observed, retried, headerOrder ?: repository.nextObservation())
             if (code==401 && !retried && !closed && !finalResponse) {
                 // Account-wide quota is already known. Do not defer it behind this ticket's challenge.
                 challenge=value.copy(usage=null)
@@ -81,7 +109,7 @@ internal class CodexAgentRequestCredentials(private val repository: CodexAccount
     private fun enqueue(receipt: Receipt) = repository.queueAgentReceipt(appScope) { saveBestEffort(receipt) }
 
     private suspend fun saveBestEffort(value: Receipt) {
-        try { repository.recordAgentAccountResult(pin, value.issued, value.code, value.usage, value.retried, value.stamp) }
+        try { repository.recordAgentAccountResult(pin, value.issued, value.code, value.usage, value.retried, value.stamp, cacheMode = cacheAttempt != null) }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { android.util.Log.w("CodexAgent", "Local quota receipt could not be saved") }
     }

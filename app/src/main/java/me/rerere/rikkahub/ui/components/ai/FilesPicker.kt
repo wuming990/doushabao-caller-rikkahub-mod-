@@ -100,6 +100,7 @@ import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.boundWorkspaces
 import me.rerere.rikkahub.data.model.AutoCompressModelSource
 import me.rerere.rikkahub.data.model.AutoPlan
 import me.rerere.rikkahub.data.model.autoPlanFor
@@ -124,7 +125,8 @@ import kotlin.uuid.Uuid
 
 // v1037：视频附件沿用 Google 请求通路；只扩反重力账号入口，不改变音频。
 internal fun canAttachVideo(provider: ProviderSetting?): Boolean =
-    provider is ProviderSetting.Google || provider is ProviderSetting.GeminiOAuth
+    provider is ProviderSetting.Google || provider is ProviderSetting.GeminiOAuth ||
+        provider is ProviderSetting.GeminiWeb // v1088: upload the original using the web attachment transport.
 
 /** 特殊模型触发值的快捷档位，单位 K。与助手级自定义触发值用同一套档位。 */
 private val SPECIAL_MODEL_THRESHOLD_OPTIONS = listOf(32, 64, 128, 272, 372, 500, 1_000)
@@ -169,6 +171,7 @@ internal fun FilesPicker(
     onSummarizeRoundTable: () -> Unit = {},
     // v313：讨论群组入口。只负责打开设置弹窗，建群与开跑都在弹窗外完成
     onOpenGroupSettings: () -> Unit = {},
+    ordinaryChat: Boolean = true,
     // v1017 合并官方 3.1.1：联网搜索入口迁到本面板，回调由 ChatPage 传入
     onUpdateSearchMode: (SearchMode) -> Unit = {},
     onUpdateSearchService: (Int) -> Unit = {},
@@ -176,7 +179,6 @@ internal fun FilesPicker(
 ) {
     val settings = LocalSettings.current
     val currentChatModel = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
-    val provider = currentChatModel?.findProvider(providers = settings.providers)
     val navController = LocalNavController.current
     val workspaceRepository: WorkspaceRepository = koinInject()
     val workspaces by workspaceRepository.listFlow().collectAsState(initial = emptyList())
@@ -191,11 +193,19 @@ internal fun FilesPicker(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         val videoModel = settings.getChatModelOf(conversation)
+        // v1088: use the same effective destination (including overrides) as the picker callback.
+        val actual = videoModel?.findProvider(settings.providers)
+        val original = currentChatModel?.findProvider(settings.providers)
+        val provider = (if (actual is ProviderSetting.GeminiWeb || original is ProviderSetting.GeminiWeb) actual else original)?.takeUnless {
+            it is ProviderSetting.GeminiWeb && (!ordinaryChat || settings.groupChatConfigs[conversation.id]?.enabled == true)
+        }
+        val webVideo = provider is ProviderSetting.GeminiWeb
         val codexVideo = settings.groupChatConfigs[conversation.id]?.enabled != true &&
             canUseCodexVideo(videoModel?.findProvider(settings.providers), videoModel)
         // v255：附件限制说明（对齐主流 AI 应用；选择阶段先讲清规则）
         Text(
-            text = if (codexVideo) "视频单个 ≤512 MB，图片 ≤20 MB，其它 ≤50 MB，一次最多 20 个。手机按需发送画面和声音，不直传原片。" else
+            text = if (webVideo) "视频单个 ≤2 GB，图片 ≤20 MB，其它 ≤50 MB。视频原片发给 Google。"
+            else if (codexVideo) "视频单个 ≤512 MB，图片 ≤20 MB，其它 ≤50 MB，一次最多 20 个。手机按需发送画面和声音，不直传原片。" else
                 "支持图片 / 视频 / 音频 / 文档：图片单个 ≤20MB，其它 ≤50MB，一次最多 20 个",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1671,7 +1681,7 @@ internal fun FilesPicker(
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    text = conversation.workspaceCwd ?: "/workspace",
+                    text = conversation.workspaceCwd ?: boundWorkspace.workspaceDir(),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1983,9 +1993,11 @@ private fun WorkspacePickerListItem(
     onNavigateToManage: () -> Unit,
 ) {
     var showSheet by remember { mutableStateOf(false) }
-    val boundWorkspace = remember(workspaces, assistant.workspaceId) {
-        workspaces.find { it.id == assistant.workspaceId?.toString() }
+    val boundWorkspaces = remember(workspaces, assistant.workspaceId, assistant.extraWorkspaceIds) {
+        assistant.boundWorkspaces(workspaces)
     }
+    // 详情和终端入口对应主工作区
+    val boundWorkspace = boundWorkspaces.firstOrNull()
 
     ListItem(
         leadingContent = {
@@ -1999,7 +2011,8 @@ private fun WorkspacePickerListItem(
         },
         supportingContent = {
             Text(
-                text = boundWorkspace?.name ?: stringResource(R.string.assistant_page_workspace_unbound),
+                text = boundWorkspaces.joinToString { it.name }
+                    .ifEmpty { stringResource(R.string.assistant_page_workspace_unbound) },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -2015,7 +2028,7 @@ private fun WorkspacePickerListItem(
                             contentDescription = stringResource(R.string.workspace_detail),
                         )
                     }
-                    if (boundWorkspace.shellStatus != WorkspaceShellStatus.DISABLED.name) {
+                    if (boundWorkspace.supportsTerminal()) {
                         IconButton(onClick = { onNavigateToTerminal(boundWorkspace.id) }) {
                             Icon(
                                 imageVector = HugeIcons.ComputerTerminal01,
@@ -2038,15 +2051,12 @@ private fun WorkspacePickerListItem(
         WorkspaceSelectSheet(
             assistant = assistant,
             workspaces = workspaces,
-            onSelect = { workspaceId ->
-                val newId = workspaceId?.let { Uuid.parse(it) }
-                if (newId != assistant.workspaceId) {
-                    onUpdateAssistant(assistant.copy(workspaceId = newId))
-                    if (conversation.workspaceCwd != null) {
-                        onUpdateConversation(conversation.copy(workspaceCwd = null))
-                    }
+            onUpdateAssistant = { updated ->
+                onUpdateAssistant(updated)
+                // 仅切换主工作区才清除会话工作目录，增减附加工作区时保留。
+                if (updated.workspaceId != assistant.workspaceId && conversation.workspaceCwd != null) {
+                    onUpdateConversation(conversation.copy(workspaceCwd = null))
                 }
-                showSheet = false
             },
             onManage = {
                 showSheet = false

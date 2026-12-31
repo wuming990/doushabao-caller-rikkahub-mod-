@@ -11,6 +11,10 @@ data class BillingRequest(
     @SerialName("o") val output: Int = 0,
     // v1061: local model UUID only. No provider account, credentials or message content.
     @SerialName("m") val modelId: String? = null,
+    // v1096: null is a legacy/unidentified source, false is a known missing counter.
+    @SerialName("cr") val cacheReported: Boolean? = null,
+    @SerialName("tx") val transfers: List<String> = emptyList(),
+    @SerialName("cx") val contextEvidence: CodexInputSize? = null,
 ) {
     companion object {
         fun from(usage: TokenUsage?, modelId: String? = null): BillingRequest {
@@ -20,6 +24,7 @@ data class BillingRequest(
                 usage?.cachedTokens?.coerceIn(0, input) ?: 0,
                 usage?.completionTokens?.coerceAtLeast(0) ?: 0,
                 modelId,
+                usage?.cacheReported,
             )
         }
     }
@@ -41,6 +46,7 @@ data class TokenUsage(
      * 新字段带默认值，旧聊天 JSON 仍可正常反序列化，无需数据库迁移。
      */
     val reasoningTokens: Int = 0,
+    val cacheReported: Boolean? = null,
 )
 
 /**
@@ -62,7 +68,7 @@ fun TokenUsage?.merge(other: TokenUsage): TokenUsage {
         this?.completionTokens ?: 0
     }
     val totalTokens = promptTokens + completionTokens
-    val cachedTokens = if (other.cachedTokens > 0) {
+    val cachedTokens = if (other.cacheReported != null || other.cachedTokens > 0) {
         other.cachedTokens
     } else {
         this?.cachedTokens ?: 0
@@ -78,6 +84,7 @@ fun TokenUsage?.merge(other: TokenUsage): TokenUsage {
         totalTokens = totalTokens,
         cachedTokens = cachedTokens,
         reasoningTokens = reasoningTokens,
+        cacheReported = other.cacheReported ?: this?.cacheReported,
     )
 }
 

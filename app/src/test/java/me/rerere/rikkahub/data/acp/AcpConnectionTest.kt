@@ -19,6 +19,17 @@ private class FakeGoogle : AcpHost {
     var lengthOnce=false
     var wait=false
     var noAuth=false
+    var account:me.rerere.rikkahub.data.ai.account.GoogleStamp?=null
+    var usageFailure=false
+    var failureText = "weekly usage limit reached"
+    val opened=mutableListOf<String?>()
+    override fun stamp()=account
+    override fun openFor(project:String,selected:me.rerere.rikkahub.data.ai.account.GoogleStamp?):AcpChild {
+        opened.add(selected?.id);return open(project)
+    }
+    override suspend fun exhausted(selected:me.rerere.rikkahub.data.ai.account.GoogleStamp) {
+        if(account==selected)account=me.rerere.rikkahub.data.ai.account.GoogleStamp("B",2)
+    }
     var closed=0
     override val attachmentRoots=emptyList<File>()
     override fun open(project:String):AcpChild {
@@ -34,6 +45,10 @@ private class FakeGoogle : AcpHost {
                 fun send(s:String) {reply.write((s+"\n").toByteArray());reply.flush()}
                 val cfg="""{"sessionId":"$session","configOptions":[{"id":"model","currentValue":"one","options":[{"value":"one","name":"model"},{"value":"two","name":"model"}]},{"id":"thought_level","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"max","name":"Max"}]}]}"""
                 if (noAuth && method=="session/new") {send("""{"id":$id,"jsonrpc":"2.0","error":{"code":-32000,"message":"secret"}}""");return}
+                if (usageFailure && method=="session/prompt") {
+                    usageFailure=false
+                    send("""{"id":$id,"jsonrpc":"2.0","error":{"code":-32001,"message":"$failureText"}}""");return
+                }
                 val body=when(method) {
                     "initialize" -> """{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}},"mcpCapabilities":{"http":true}}}"""
                     "session/new","session/resume" -> if (modeOptions.isEmpty()) cfg else cfg.replace("[{\"id", "[$modeOptions,{\"id")
@@ -76,6 +91,42 @@ class AcpConnectionTest {
     private val setting=ProviderSetting.AntigravityAcp()
     private fun input(s:String)=UIMessage(role=MessageRole.USER,parts=listOf(UIMessagePart.Text(s)))
     private val params=TextGenerationParams(model=Model(modelId="two"),reasoningLevel=ReasoningLevel.MAX,sessionId="chat-1")
+    @Test fun minutesAndConcurrencyLimitsNeverSelectB() = runBlocking {
+        for (text in listOf("Quota exceeded for this model. Resets in 10 seconds. Limit: 60 requests per minute.",
+            "Weekly limit exceeded. Refreshes in 5 minutes; actually rate limited.",
+            "Per-minute model request limit exceeded", "Model quota exceeded: 60 requests in 1 minute",
+            "Model quota exceeded: 60 requests in the last minute; retry in 2 seconds", "Model request limit exceeded: QPS",
+            "Model limit exceeded: request too large", "per second request limit exceeded for this model")) {
+            val host=FakeGoogle().apply {account=me.rerere.rikkahub.data.ai.account.GoogleStamp("A",1);usageFailure=true;failureText=text}
+            val service=AntigravityAcpProvider(host)
+            assertTrue(runCatching {service.streamText(setting,listOf(input("test")),params).toList()}.exceptionOrNull() is AcpFailure)
+            assertEquals(text,"A",host.account?.id);assertEquals(listOf("A"),host.opened)
+        }
+    }
+    @Test fun acpConnectionChecksNeverAdvanceTheChatLogin()=runBlocking {
+        val host=FakeGoogle().apply {account=me.rerere.rikkahub.data.ai.account.GoogleStamp("A",1)}
+        val service=AntigravityAcpProvider(host)
+        val probe=setting.copy(connectionProbe=true)
+        for (i in 0..2) {
+            host.usageFailure=true
+            val result=runCatching {
+                if(i==1) service.streamText(probe,listOf(input("hello")),params).toList()
+                else service.generateText(probe,listOf(input("hello")),if (i==0)params else params.copy(tools=listOf(
+                    Tool(name="get_current_time",description="fixture",execute={emptyList()}))))
+            }
+            assertTrue(result.exceptionOrNull() is AcpFailure);assertEquals("A",host.account?.id)
+        }
+        assertEquals(listOf("A","A","A"),host.opened)
+    }
+    @Test fun nextAcpAttemptMayUseBWithoutResumingA() = runBlocking {
+        val host=FakeGoogle().apply {account=me.rerere.rikkahub.data.ai.account.GoogleStamp("A",1);usageFailure=true}
+        val service=AntigravityAcpProvider(host)
+        val ask=params.copy(tools=AcpGrant(emptyList(),{it.output},{_,_->false}))
+        suspend fun send()=service.streamText(setting,listOf(input("hello")),ask).toList()
+        assertTrue(runCatching{send()}.exceptionOrNull() is AcpFailure)
+        assertTrue(send().any {it is StreamChunk.Finish});assertEquals(listOf("A","B"),host.opened)
+        assertTrue(host.requests.none {it.str("method")=="session/resume"})
+    }
     @Test fun fullChatMcpReturnsOutputOnceAndKeepsUserFile() = runChat(false,false)
     @Test fun retryAfterPublicationKeepsFileCardAndExecutesOnlyOnce() = runChat(true,false)
     @Test fun childReceivesOnlyExplicitTools() = runChat(false,true)

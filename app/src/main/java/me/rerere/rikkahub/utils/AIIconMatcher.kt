@@ -6,7 +6,11 @@ private val iconCache = mutableMapOf<String, String>()
 
 // v1072: identify the provider card, not every model the provider offers.
 internal fun ProviderSetting.providerIconName(): String =
-    if (this is ProviderSetting.AntigravityAcp) "Gemini" else name
+    when (this) {
+        is ProviderSetting.AntigravityAcp -> "Gemini"
+        is ProviderSetting.Codex -> "ChatGPT"
+        else -> name
+    }
 
 // https://lobehub.com/zh/icons
 // v1021: Real web model IDs are opaque; provider identity must win before name matching/cache.
@@ -78,6 +82,7 @@ fun computeAIIconByName(name: String): String? {
         PATTERN_SEARCH_FIRECRAWL.containsMatchIn(lowerName) -> "firecrawl.svg"
         PATTERN_SEARCH_JINA.containsMatchIn(lowerName) -> "jina.svg"
         PATTERN_SEARCH_SEARXNG.containsMatchIn(lowerName) -> "searxng.svg"
+        PATTERN_SEARCH_ANYSEARCH.containsMatchIn(lowerName) -> "anysearch-color.svg"
         else -> null
     }
 
@@ -146,3 +151,4 @@ private val PATTERN_SEARCH_METASO = Regex("metaso|秘塔")
 private val PATTERN_SEARCH_FIRECRAWL = Regex("firecrawl")
 private val PATTERN_SEARCH_JINA = Regex("jina")
 private val PATTERN_SEARCH_SEARXNG = Regex("searxng")
+private val PATTERN_SEARCH_ANYSEARCH = Regex("anysearch")

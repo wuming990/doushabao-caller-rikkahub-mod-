@@ -1,6 +1,8 @@
 package me.rerere.ai.provider.providers.openai
 
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -24,21 +26,98 @@ internal class ResponseApiStreamDecoder(
     private val onAgentCacheUsage: ((Int?, Int?) -> Unit)? = null,
 ) : StreamChunkDecoder {
     private val state = ResponseStreamState()
+    private var localCall = false
+    private var summaryAction = false
+    private var summaryText: CodexSummaryText? = null
+    private var contradicted = false
+    private fun JsonObject.rejectedItem() =
+        (this["status"]?.let { it !is JsonNull && (it as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull != "completed" } == true) ||
+            this["error"]?.let { it !is JsonNull } == true || this["incomplete_details"]?.let { it !is JsonNull } == true
+    private fun requireCompleteTools(complete: Boolean) {
+        if (codexReceipt && trace?.summary == true && (localCall || summaryAction)) {
+            state.abort()
+            throw IllegalStateException("压缩模型返回了工具请求而不是完整摘要。未执行本地工具，原对话已保留。")
+        }
+        if (codexReceipt && localCall && (!complete || contradicted)) {
+            state.abort()
+            throw IllegalStateException("Codex 工具调用未完整确认，未执行本批请求。")
+        }
+    }
+    internal var codexReplay: Boolean
+        get() = state.replay
+        set(value) { state.replay = value }
+    internal var codexReceipt: Boolean = false
+    internal var trace: me.rerere.ai.core.CodexInputTrace? = null
+    internal var onFailedUsage: ((TokenUsage) -> Unit)? = null
+    internal var onFailedOutput: ((StreamChunk) -> Unit)? = null
 
     override fun accept(event: SseEvent): DecodeResult {
         if (state.finished) return DecodeResult(completed = true)
-        if (event.data == "[DONE]") return DecodeResult(state.finish(), completed = true)
+        if (event.data == "[DONE]") {
+            requireCompleteTools(false)
+            val terminal = if (codexReceipt && contradicted)
+                state.finish(finishReason = "incomplete:transport", terminatedWithoutSentinel = true)
+            else state.finish()
+            return DecodeResult(terminal, completed = true)
+        }
 
         val payload = json.parseToJsonElement(event.data).jsonObject
         val eventType = payload["type"]?.jsonPrimitive?.contentOrNull
-        val chunks = parseEvent(payload)
+        if (codexReceipt && eventType == "response.output_item.done") {
+            if ((payload["item"] as? JsonObject)?.rejectedItem() == true) contradicted = true
+        }
+        // v1098: when a reasoning header has no deltas and no item.done it has no
+        // visible part yet. Give it its original slot before the next output starts,
+        // not at the end of the turn (which could be a failure instead of a Finish).
+        val pending = if (trace != null && eventType in setOf(
+                "response.output_item.added", "response.output_text.delta", "response.content_part.added",
+                "response.function_call_arguments.delta", "response.function_call_arguments.done",
+                "response.image_generation_call.partial_image",
+            )) state.reserveEarlierReasoning() else emptyList()
+        // Only a smart summary needs a single verified text. Keep normal streams
+        // untouched, including the progress text and phases used by ordinary Codex.
+        val summary = if (codexReceipt && trace?.summary == true) {
+            (summaryText ?: CodexSummaryText().also { summaryText = it }).also { it.observe(payload) }
+        } else null
+        val chunks = state.stampBatch(pending + parseEvent(payload)).toMutableList()
+        if (codexReceipt) {
+            val started = chunks.filterIsInstance<StreamChunk.ToolCallStart>()
+            if (started.isNotEmpty()) localCall = true
+            if (trace?.summary == true && chunks.any {
+                    it is StreamChunk.ServerToolStart || it is StreamChunk.ServerToolEnd || it is StreamChunk.ImageStart
+                }) summaryAction = true
+            if (trace != null) for (call in started) {
+                state.calls += call.id
+                // A result that arrived before the call can only be attached after this
+                // stream's ToolCallStart has installed the local batch stamp.
+                state.confirmedOutputs[call.id]?.let { chunks.add(StreamChunk.ToolCallOutput(call.id, it)) }
+            }
+        }
         val completed = eventType == "response.completed" || eventType == "response.incomplete" ||
             event.event == "response.completed" || event.event == "response.incomplete"
+        if (summary != null) {
+            val verified = buildList {
+                for (chunk in chunks) when (chunk) {
+                    is StreamChunk.Usage -> add(chunk)
+                    is StreamChunk.Finish -> {
+                        if (chunk.finishReason == "completed" && !chunk.terminatedWithoutSentinel) {
+                            add(StreamChunk.TextSnapshot("summary", summary.result()))
+                        }
+                        add(chunk)
+                    }
+                    else -> Unit
+                }
+            }
+            return DecodeResult(verified, completed)
+        }
         return DecodeResult(chunks, completed)
     }
 
     // v269：走到这里说明上游没发 response.completed / response.incomplete / [DONE] 就断了
-    override fun onClosed(): List<StreamChunk> = state.finish(terminatedWithoutSentinel = true)
+    override fun onClosed(): List<StreamChunk> {
+        if (!state.finished) requireCompleteTools(false)
+        return state.finish(terminatedWithoutSentinel = true)
+    }
 
     private fun parseEvent(payload: JsonObject): List<StreamChunk> {
         val chunkType = payload["type"]?.jsonPrimitive?.content ?: error("chunk type not found")
@@ -90,6 +169,7 @@ internal class ResponseApiStreamDecoder(
                 val type = item["type"]?.jsonPrimitive?.content ?: error("chunk type not found")
                 val id = item.itemIdOrCallId() ?: error("chunk id not found")
                 when (type) {
+                    "message" -> { state.noteMessage(id, item); emptyList() }
                     "function_call" -> {
                         val callId = item["call_id"]?.jsonPrimitive?.contentOrNull ?: id
                         state.toolCallIdsByItemId[id] = callId
@@ -105,8 +185,12 @@ internal class ResponseApiStreamDecoder(
                     "reasoning" -> {
                         state.reasoningMetadata[id] = OpenAIReasoningMetadata(
                             reasoningId = id,
-                            encryptedContent = item["encrypted_content"]?.jsonPrimitive?.contentOrNull,
+                            encryptedContent = if (trace == null) item["encrypted_content"]?.jsonPrimitive?.contentOrNull else null,
                         ).toMetadata()
+                        if (trace != null) {
+                            val value = (item["encrypted_content"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }
+                            if (value != null && !item.rejectedItem()) state.earlyCipher[id] = value.content
+                        }
                         emptyList()
                     }
                     else -> if (isOpenAIServerToolCall(type)) {
@@ -121,10 +205,16 @@ internal class ResponseApiStreamDecoder(
                 val type = item["type"]?.jsonPrimitive?.content ?: error("chunk type not found")
                 val id = item.itemIdOrCallId() ?: error("chunk id not found")
                 when (type) {
+                    "message" -> { state.noteMessage(id, item); emptyList() }
                     "reasoning" -> {
                         val metadata = OpenAIReasoningMetadata(
                             reasoningId = id,
-                            encryptedContent = item["encrypted_content"]?.jsonPrimitive?.contentOrNull,
+                            encryptedContent = when {
+                                trace == null -> item["encrypted_content"]?.jsonPrimitive?.contentOrNull
+                                item.rejectedItem() -> null
+                                else -> (item["encrypted_content"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }
+                                    ?.content ?: state.earlyCipher[id]
+                            },
                         ).toMetadata()
                         state.reasoningMetadata[id] = metadata
                         state.endReasoningItem(id, metadata)
@@ -137,7 +227,7 @@ internal class ResponseApiStreamDecoder(
                         addAll(state.endImage(id))
                     }
                     "function_call" -> state.endTool(state.toolCallIdsByItemId.remove(id) ?: id)
-                    "function_call_output" -> functionCallOutput(item)
+                    "function_call_output" -> functionCallOutput(item, done = true)
                     else -> if (isOpenAIServerToolCall(type)) {
                         val tool = item.toOpenAIServerTool()
                         state.endServerTool(
@@ -194,8 +284,19 @@ internal class ResponseApiStreamDecoder(
             ?: error("item_id not found")
 
     // 部分兼容网关会在服务端执行函数工具并下发 function_call_output，需挂到对应工具上，避免客户端重复执行
-    private fun functionCallOutput(item: JsonObject): List<StreamChunk> {
+    private fun functionCallOutput(item: JsonObject, done: Boolean = false): List<StreamChunk> {
         val callId = item["call_id"]?.jsonPrimitive?.contentOrNull ?: return emptyList()
+        if (trace != null) {
+            if (callId.isBlank()) return emptyList()
+            state.outputClaims += callId
+            if (done && !item.rejectedItem() && item["output"]?.let { it != JsonNull } == true) {
+                state.stageResult(callId, item)
+                val result = state.results.getValue(callId)
+                state.confirmedOutputs[callId] = result
+                if (callId in state.calls) return listOf(StreamChunk.ToolCallOutput(callId, result))
+            }
+            return emptyList()
+        }
         return state.endTool(callId) + StreamChunk.ToolCallOutput(callId, item.functionCallOutputText())
     }
 
@@ -207,20 +308,69 @@ internal class ResponseApiStreamDecoder(
         val response = payload["response"]?.jsonObject
         val status = response?.get("status")?.jsonPrimitive?.contentOrNull
             ?: payload["type"]?.jsonPrimitive?.contentOrNull?.removePrefix("response.")
+        val completedEvent = payload["type"]?.jsonPrimitive?.contentOrNull == "response.completed"
+        val terminalItems = (response?.get("output") as? JsonArray).orEmpty()
+        val incompleteEvent = payload["type"] == JsonPrimitive("response.incomplete")
+        val invalidSummary = trace?.summary == true && (summaryAction || !completedEvent)
+        val invalidCompletion = invalidSummary || (trace != null && incompleteEvent && status != "incomplete") ||
+            codexReceipt && completedEvent && (contradicted ||
+            status != "completed" || payload.rejectedItem() || response == null || response.rejectedItem() ||
+            (response["output"] as? kotlinx.serialization.json.JsonArray)?.any { it !is JsonObject || it.rejectedItem() } == true)
+        trace?.observe(response)
+        if (trace != null && state.replay) {
+            for (raw in terminalItems) {
+                val item = raw as? JsonObject ?: continue
+                if (item["type"] != JsonPrimitive("function_call_output")) continue
+                val key = (item["call_id"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull ?: continue
+                if (key.isBlank()) continue
+                state.outputClaims += key
+                if (!item.rejectedItem() && item["output"]?.let { it != JsonNull } == true &&
+                    (completedEvent || item["status"] == JsonPrimitive("completed"))) state.stageResult(key, item)
+            }
+            if (state.outputClaims.any { it in state.calls && it !in state.results }) contradicted = true
+        }
+        if (state.replay && localCall && (!completedEvent || invalidCompletion || contradicted)) {
+            reportCompletedActions(response)
+            reportRejectedUsage(response)
+        }
+        requireCompleteTools(completedEvent && !invalidCompletion)
         val incompleteReason = response?.get("incomplete_details")?.jsonObjectOrNull
             ?.get("reason")?.jsonPrimitive?.contentOrNull
-        val finishReason = if (status == "incomplete" && incompleteReason != null) {
+        // Preserve text, including any usage receipt. A contradictory success cannot mark
+        // an interrupted stream as complete or authorize an additional local call.
+        val finishReason = if (invalidCompletion) "incomplete:transport" else if (status == "incomplete" && incompleteReason != null) {
             "$status:$incompleteReason"
         } else {
             status
         }
 
         return buildList {
+            if (state.replay) (response?.get("output") as? kotlinx.serialization.json.JsonArray)?.forEach { raw ->
+                val item = raw as? JsonObject ?: return@forEach
+                val id = (item["id"] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                when ((item["type"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull) {
+                    "message" -> if (id != null) state.noteMessage(id, item)
+                    "reasoning" -> if (trace != null && !invalidCompletion && !id.isNullOrBlank() && !item.rejectedItem() &&
+                        (completedEvent || item["status"] == JsonPrimitive("completed"))) {
+                        val value = (item["encrypted_content"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }
+                        val encrypted = value?.content ?: state.earlyCipher[id]
+                        if (encrypted != null) state.confirmedCipher.putIfAbsent(id, encrypted)
+                    }
+
+                }
+            }
+            if (trace != null && completedEvent && !invalidCompletion) {
+                for ((id, output) in state.results) if (id in state.calls && state.confirmedOutputs[id] != output) {
+                    addAll(state.endTool(id))
+                    add(StreamChunk.ToolCallOutput(id, output))
+                }
+            }
             val usage = response?.get("usage") as? JsonObject
             observeAgentCache(usage)
             parseUsage(usage)?.let { add(StreamChunk.Usage(it)) }
             addAll(state.finish(
                 finishReason = finishReason,
+                terminatedWithoutSentinel = invalidCompletion,
                 responseId = response?.get("id")?.jsonPrimitive?.contentOrNull,
                 model = response?.get("model")?.jsonPrimitive?.contentOrNull,
             ))
@@ -234,8 +384,51 @@ internal class ResponseApiStreamDecoder(
             )
     }
 
+    // Completed observations do not authorize new actions. Preserve only a real result
+    // for a matching call from this stream before propagating the terminal error.
+    private fun reportCompletedActions(response: JsonObject?) {
+        val send = onFailedOutput ?: return
+        val output = response?.get("output") as? JsonArray ?: return
+        for (raw in output) {
+            val item = raw as? JsonObject ?: continue
+            if (item["type"] == JsonPrimitive("reasoning") && item["status"] == JsonPrimitive("completed") && !item.rejectedItem()) {
+                val key = (item["id"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content ?: continue
+                val cipher = (item["encrypted_content"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content
+                    ?: state.earlyCipher[key] ?: continue
+                state.confirmedCipher.putIfAbsent(key, cipher)
+                continue
+            }
+            if (item["type"] != JsonPrimitive("function_call_output") || item["status"] != JsonPrimitive("completed") ||
+                item.rejectedItem() || item["output"].let { it == null || it == JsonNull }) continue
+            val key = (item["call_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: continue
+            if (key !in state.calls || key.isBlank()) continue
+            state.stageResult(key, item)
+            val value = state.results.getValue(key)
+            if (state.confirmedOutputs.put(key, value) != value) send(StreamChunk.ToolCallOutput(key, value))
+        }
+        if (state.confirmedCipher.isNotEmpty()) {
+            // There may not be another output after the last reasoning header. Materialize
+            // only already announced, confirmed ids. Do not emit Finish or any tool starts.
+            trace?.finalCipher = state.cipherPatch()
+            state.stampBatch(state.reserveEarlierReasoning(state.confirmedCipher.keys)).forEach(send)
+        }
+    }
+
+    private fun reportRejectedUsage(response: JsonObject?) {
+        val publish = onFailedUsage ?: return
+        val raw = response?.get("usage") as? JsonObject ?: return
+        // A malformed optional counter cannot replace the original provider error.
+        val usage = try { parseUsage(raw) } catch (_: IllegalArgumentException) { null }
+        if (usage != null && (usage.promptTokens > 0 || usage.completionTokens > 0)) publish(usage)
+    }
+
     private fun failWithResponseError(payload: JsonObject): Nothing {
         val response = payload["response"]?.jsonObject
+        if (state.replay) {
+            trace?.observe(response)
+            reportCompletedActions(response)
+            reportRejectedUsage(response)
+        }
         observeAgentCache(response?.get("usage") as? JsonObject)
         return failWithError(
             response?.get("error")?.takeUnless { it is JsonNull }
@@ -265,12 +458,14 @@ internal class ResponseApiStreamDecoder(
 
     private fun parseUsage(usage: JsonObject?): TokenUsage? {
         if (usage == null) return null
+        val input = usage["input_tokens"]?.jsonPrimitive?.intOrNull ?: 0
+        val cached = ((usage["input_tokens_details"] as? JsonObject)?.get("cached_tokens") as? kotlinx.serialization.json.JsonPrimitive)?.intOrNull
         return TokenUsage(
-            promptTokens = usage["input_tokens"]?.jsonPrimitive?.intOrNull ?: 0,
+            promptTokens = input,
             completionTokens = usage["output_tokens"]?.jsonPrimitive?.intOrNull ?: 0,
             totalTokens = usage["total_tokens"]?.jsonPrimitive?.intOrNull ?: 0,
-            cachedTokens = usage["input_tokens_details"]?.jsonObjectOrNull
-                ?.get("cached_tokens")?.jsonPrimitive?.intOrNull ?: 0,
+            cachedTokens = if (codexReceipt) cached?.takeIf { it in 0..input } ?: 0 else cached ?: 0,
+            cacheReported = if (codexReceipt) cached != null && cached in 0..input else null,
             // v297：思考 token 单列（Responses API 放在 output_tokens_details 下）
             reasoningTokens = usage["output_tokens_details"]?.jsonObjectOrNull
                 ?.get("reasoning_tokens")?.jsonPrimitive?.intOrNull ?: 0,
@@ -278,6 +473,52 @@ internal class ResponseApiStreamDecoder(
     }
 
     private class ResponseStreamState {
+        // Each local batch tag is unrelated to an account, the server id and a child thread.
+        var replay = false
+        private val batch by lazy { kotlin.uuid.Uuid.random().toString() }
+        fun stampBatch(items: List<StreamChunk>): List<StreamChunk> {
+            if (!replay || items.isEmpty()) return items
+            fun meta(fields: JsonObject?) = JsonObject(fields.orEmpty() +
+                ("_codexBatch" to kotlinx.serialization.json.JsonPrimitive(batch)))
+            return items.map { part -> when (part) {
+                is StreamChunk.TextStart -> part.copy(metadata=meta(part.metadata))
+                is StreamChunk.ReasoningStart -> part.copy(metadata=meta(part.metadata))
+                is StreamChunk.ReasoningDelta -> if (part.metadata == null) part else part.copy(metadata=meta(part.metadata))
+                is StreamChunk.ReasoningEnd -> if (part.metadata == null) part else part.copy(metadata=meta(part.metadata))
+                is StreamChunk.ImageStart -> part.copy(metadata=meta(part.metadata))
+                is StreamChunk.ImageSnapshot -> part.copy(metadata=meta(part.metadata))
+                is StreamChunk.ServerToolStart -> part.copy(metadata=meta(part.metadata))
+                is StreamChunk.ServerToolEnd -> part.copy(metadata=meta(part.metadata))
+                else -> part
+            } }
+        }
+        val confirmedCipher = mutableMapOf<String, String>()
+        fun cipherPatch() = batch to confirmedCipher.toMap()
+        val calls = mutableSetOf<String>()
+        val outputClaims = mutableSetOf<String>()
+        val earlyCipher = mutableMapOf<String, String>()
+        val results = linkedMapOf<String,String>()
+        val confirmedOutputs = mutableMapOf<String,String>()
+        fun stageResult(key: String, item: JsonObject) {
+            results[key] = item.functionCallOutputText()
+        }
+        private val messageIds = mutableMapOf<String, String>()
+        private val phases = mutableMapOf<String, String>()
+        private fun messageKey(id: String) = messageIds.getOrPut(id) { "$batch:${messageIds.size}" }
+        fun noteMessage(id: String, item: JsonObject) {
+            if (!replay) return
+            val key = messageKey(id)
+            val phase = (item["phase"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+            if (phase == "commentary" || phase == "final_answer") phases[key] = phase
+        }
+        private fun textMeta(id: String): JsonObject? {
+            if (!replay) return null
+            val key = messageKey(id.substringBeforeLast(":text:"))
+            return kotlinx.serialization.json.buildJsonObject {
+                put("_codexMessage", kotlinx.serialization.json.JsonPrimitive(key))
+                phases[key]?.let { put("_codexPhase", kotlinx.serialization.json.JsonPrimitive(it)) }
+            }
+        }
         val toolCallIdsByItemId = mutableMapOf<String, String>()
         val toolCallIdsByOutputIndex = mutableMapOf<Int, String>()
         val toolIdsWithInput = mutableSetOf<String>()
@@ -306,7 +547,7 @@ internal class ResponseApiStreamDecoder(
                 val segment = textSegmentCounts.merge(id, 1, Int::plus)!! - 1
                 val partId = if (segment == 0) id else "$id#$segment"
                 openTexts[id] = partId
-                add(StreamChunk.TextStart(partId))
+                add(StreamChunk.TextStart(partId, textMeta(id)))
             }
         }
         fun textDelta(id: String, text: String) = startText(id) + StreamChunk.TextDelta(openTexts.getValue(id), text)
@@ -318,6 +559,15 @@ internal class ResponseApiStreamDecoder(
         // 正文之后追加了新的 part，正文再有内容就得写到新 part 里
         private fun interruptTexts() {
             interruptedTextIds += openTexts.keys
+        }
+
+        fun reserveEarlierReasoning(confirmed: Set<String>? = null): List<StreamChunk> = buildList {
+            for ((id, metadata) in reasoningMetadata) {
+                if (confirmed != null && id !in confirmed) continue
+                if (openReasoningIds.none { it.startsWith("$id:reasoning:") }) {
+                    addAll(startReasoning("$id:reasoning:metadata:0", metadata, ReasoningType.REASONING_TEXT))
+                }
+            }
         }
 
         fun startReasoning(id: String, metadata: JsonObject?, reasoningType: ReasoningType) =
@@ -354,17 +604,20 @@ internal class ResponseApiStreamDecoder(
             emptyList()
         }
         fun endImage(id: String) = if (openImageIds.remove(id)) listOf(StreamChunk.ImageEnd(id)) else emptyList()
+        private fun toolMeta() = if (!replay) null else JsonObject(mapOf(
+            "_codexBatch" to kotlinx.serialization.json.JsonPrimitive(batch),
+        ))
         fun startTool(id: String, name: String, initialInput: String): List<StreamChunk> = buildList {
             if (openToolIds.add(id)) {
                 interruptTexts()
-                add(StreamChunk.ToolCallStart(id, name))
+                add(StreamChunk.ToolCallStart(id, name, toolMeta()))
             }
             if (initialInput.isNotEmpty()) addAll(toolDelta(id, initialInput))
         }
         fun toolDelta(id: String, input: String): List<StreamChunk> = buildList {
             if (openToolIds.add(id)) {
                 interruptTexts()
-                add(StreamChunk.ToolCallStart(id))
+                add(StreamChunk.ToolCallStart(id, metadata = toolMeta()))
             }
             if (input.isNotEmpty()) {
                 toolIdsWithInput += id
@@ -425,7 +678,10 @@ internal class ResponseApiStreamDecoder(
                 openImageIds.toList().forEach { addAll(endImage(it)) }
                 openToolIds.toList().forEach { addAll(endTool(it)) }
                 openServerToolIds.clear()
-                add(StreamChunk.Finish(finishReason, responseId, model, terminatedWithoutSentinel))
+                add(StreamChunk.Finish(finishReason, responseId, model, terminatedWithoutSentinel).also {
+                    if (replay && phases.isNotEmpty()) it.codexPhases = phases.toMap()
+                    if (replay && confirmedCipher.isNotEmpty()) it.codexCipherUpdates = batch to confirmedCipher.toMap()
+                })
             }
         }
     }

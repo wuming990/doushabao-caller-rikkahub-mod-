@@ -296,6 +296,9 @@ internal fun editMessageNodes(
             messages = node.messages + UIMessage(
                 role = node.role,
                 parts = parts,
+                // v1099: editing the standalone smart summary still creates a new
+                // version, but must not turn it into a typed instruction on the next fork.
+                isSmartCompressionSummary = original.isSmartCompressionSummary,
             ),
             selectIndex = node.messages.size
         )

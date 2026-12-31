@@ -122,11 +122,15 @@ class V1017ToolOutputGuardTest {
     fun `远程工作区不许拿到写文件与改文件工具`() {
         assertTrue(
             "必须按 fileWriteTools 能力过滤",
-            workspaceTools.contains("filterNot { !canUseFileWriteTools && it.name in WorkspaceFileWriteToolNames }"),
+            workspaceTools.contains("val writable = targets { it.entity.capabilities().fileWriteTools }") &&
+                workspaceTools.contains("add(createWriteFileTool(writable, workspaceRepository))") &&
+                workspaceTools.contains("add(createEditFileTool(writable, workspaceRepository))") &&
+                !me.rerere.workspace.WorkspaceType.SSH.capabilities.fileWriteTools,
         )
         assertTrue(
             "本地工作区（能力查不到时）必须保持现状，不许顺手少给工具",
-            workspaceTools.contains("?: true"),
+            me.rerere.workspace.WorkspaceType.LOCAL.capabilities.fileWriteTools &&
+                workspaceTools.contains("if (writable.workspaces.isNotEmpty())"),
         )
     }
 
@@ -158,7 +162,8 @@ class V1017ToolOutputGuardTest {
         assertTrue("新建按钮必须先开类型选择", page.contains("FloatingActionButton(onClick = { showTypeSheet = true })"))
         assertTrue("本地与 SSH 两个选项都要在",
             page.contains("workspace_page_type_local") && page.contains("workspace_page_type_ssh"))
-        assertTrue("列表图标必须按类型区分", page.contains("if (workspace.isSsh()) HugeIcons.CloudServer else HugeIcons.FolderCode"))
+        assertTrue("列表图标必须按类型区分", page.contains("workspace.isSsh() -> HugeIcons.CloudServer") &&
+            page.contains("workspace.isSandbox() -> HugeIcons.Codesandbox") && page.contains("else -> HugeIcons.FolderCode"))
     }
 
     @Test
@@ -181,15 +186,18 @@ class V1017ToolOutputGuardTest {
     fun `远程工作区必须按远程实际环境注入说明不许套用本机口径`() {
         // v1017 修正：原本这里钉的是「SSH 直接不注入」，那是我为了少给错误情报做的临时闸门；
         // 后来按官方 3.1.1 的正规机制融合（远程探测 shell 与发行版并缓存），断言跟着换成核真实机制。
-        assertTrue("SSH 分支必须存在", reminder.contains("if (workspace.isSsh()) {"))
+        assertTrue("SSH 分支必须存在", reminder.contains("if (!workspace.entity.isRemote()) {") &&
+            reminder.contains("if (workspace.entity.isSandbox()) return buildSandboxWorkspacePrompt(") &&
+            reminder.contains("remoteEnvironments.get(id, workspace.entity.sshConfig)"))
         assertTrue("必须走远程专用提示词", reminder.contains("buildSshWorkspacePrompt("))
         assertTrue("shell 与发行版必须按工作区分发取（不是本机 rootfs 硬路径）",
-            reminder.contains("workspaceRepository.shell(workspaceId)"))
+            reminder.contains("workspaceRepository.shell(id)") && reminder.contains("readDistroName(id)"))
         assertTrue("探测结果要有缓存，避免每轮重连", reminder.contains("RemoteEnvironmentCache()"))
         assertTrue("连不上时要如实说明而不是抛错卡住对话", reminder.contains("buildUnreachablePrompt("))
         // 本机口径仍然只能用在本地分支上
-        val sshBranch = reminder.indexOf("if (workspace.isSsh()) {")
-        val localPrompt = reminder.indexOf("buildWorkspacePrompt(", sshBranch)
-        assertTrue("本地口径必须在 SSH 分支之后（即走 else 分支）", sshBranch in 1 until localPrompt)
+        val localBranch = reminder.indexOf("if (!workspace.entity.isRemote()) {")
+        val localPrompt = reminder.indexOf("buildWorkspacePrompt(", localBranch)
+        val sshBranch = reminder.indexOf("return remoteEnvironments.get(id, workspace.entity.sshConfig)")
+        assertTrue("本地口径只能在本地分支，随后才执行 SSH 探测", localBranch in 1 until localPrompt && localPrompt < sshBranch)
     }
 }

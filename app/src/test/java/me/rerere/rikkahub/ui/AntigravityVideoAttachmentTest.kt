@@ -171,8 +171,8 @@ class AntigravityVideoAttachmentTest {
     }
 
     @Test
-    fun `Gemini Web provider cannot attach video`() {
-        assertFalse(canAttachVideo(ProviderSetting.GeminiWeb()))
+    fun `Gemini Web video is available independently of Google OAuth and audio`() {
+        assertTrue(canAttachVideo(ProviderSetting.GeminiWeb()))
     }
 
     @Test

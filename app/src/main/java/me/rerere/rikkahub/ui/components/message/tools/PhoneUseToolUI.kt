@@ -3,6 +3,8 @@ package me.rerere.rikkahub.ui.components.message.tools
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Camera01
 import me.rerere.hugeicons.stroke.GridView
@@ -30,7 +32,7 @@ object PhoneUseToolUI : ToolUIRenderer {
 
     override fun icon(context: ToolUIContext): ImageVector =
         when (context.arguments.getStringContent("action")) {
-            "observe" -> HugeIcons.View
+            "observe", "find" -> HugeIcons.View
             "screenshot" -> HugeIcons.Camera01
             "tap" -> HugeIcons.Tap01
             "long_press" -> HugeIcons.Touch01
@@ -49,6 +51,12 @@ object PhoneUseToolUI : ToolUIRenderer {
         // 参数还在流式输出, 或模型给了未知动作/参数时用通用标题
         val generic = stringResource(R.string.chat_message_tool_call_generic, toolName)
         return when (args.getStringContent("action")) {
+            "batch" -> {
+                val steps = (args as? JsonObject)?.get("steps") as? JsonArray ?: return generic
+                stringResource(R.string.assistant_page_local_tools_phone_use_title) + " · " +
+                    stringResource(R.string.chat_message_usage_steps, steps.size)
+            }
+            "find" -> stringResource(R.string.chat_message_tool_phone_use_find)
             "observe" -> stringResource(R.string.chat_message_tool_phone_use_observe)
             "screenshot" -> stringResource(R.string.chat_message_tool_phone_use_screenshot)
             "tap" -> target(context)
@@ -109,7 +117,8 @@ object PhoneUseToolUI : ToolUIRenderer {
 
     /** 点击目标: 优先元素编号, 否则网格坐标 */
     private fun target(context: ToolUIContext): String? =
-        context.arguments.getStringContent("element")?.let { "#${it.trimNumber()}" }
+        context.arguments.getStringContent("target")
+            ?: context.arguments.getStringContent("element")?.let { "#${it.trimNumber()}" }
             ?: point(context, "x", "y")
 
     private fun point(context: ToolUIContext, xKey: String, yKey: String): String? {

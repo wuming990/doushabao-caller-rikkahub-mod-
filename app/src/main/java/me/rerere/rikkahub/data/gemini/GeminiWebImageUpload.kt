@@ -40,6 +40,9 @@ private data class GeminiImagePayload(
 
 private data class GeminiImageUploadTag(val name: String)
 
+// v1089: cache by the bytes that were actually encoded, not just by the local path.
+internal class WebAttachmentDigest(val value: String)
+
 /**
  * Builds the one-image request shared by the Gemini web upload paths.
  *
@@ -65,6 +68,12 @@ internal fun buildGeminiImageUpload(
     }
     val name = "image-$ordinal.${payload.format.extension}"
     val part = payload.bytes.toRequestBody(payload.format.mimeType.toMediaType())
+    return buildGeminiFileUpload(name, part, pushId).newBuilder()
+        .tag(WebAttachmentDigest::class.java, WebAttachmentDigest(webFingerprint(payload.bytes))).build()
+}
+
+// v1088: videos have a streaming file body. Keep the image wire shape and the isolated upload host.
+internal fun buildGeminiFileUpload(name: String, part: okhttp3.RequestBody, pushId: String): Request {
     val multipart = MultipartBody.Builder()
         .setType(MultipartBody.FORM)
         .addFormDataPart("file", name, part)
@@ -151,6 +160,24 @@ internal fun parseGeminiImageRef(response: Response): String {
         invalidUploadReceipt()
     }
     return reference
+}
+
+internal fun parseGeminiVideoRef(response: Response): String {
+    if (!response.isSuccessful) {
+        val detail = "Gemini 网页版视频上传失败，HTTP ${response.code}"
+        if (response.code in setOf(400, 413, 415, 422)) throw VideoUploadRefused(detail)
+        error(detail)
+    }
+    return try {
+        parseGeminiImageRef(response).also { ref ->
+            // A plain error word such as ERROR or null is not a Google attachment path.
+            require('/' in ref.removePrefix("/"))
+        }
+    } catch (stop: java.util.concurrent.CancellationException) {
+        throw stop
+    } catch (_: IllegalArgumentException) {
+        throw VideoUploadRefused("Gemini 网页版视频上传回执无效，请稍后重试。")
+    }
 }
 
 private fun readDataImage(value: String, tempDir: File?): GeminiImagePayload {
@@ -273,7 +300,7 @@ private fun convertWithFileEncoder(file: File): GeminiImagePayload {
     return GeminiImagePayload(bytes, GeminiImageFormat.JPEG)
 }
 
-private fun resolveTrustedFile(value: String, trustedImageRoots: List<File>): File {
+internal fun resolveTrustedFile(value: String, trustedImageRoots: List<File>): File {
     val uri = try {
         URI(value)
     } catch (_: Exception) {

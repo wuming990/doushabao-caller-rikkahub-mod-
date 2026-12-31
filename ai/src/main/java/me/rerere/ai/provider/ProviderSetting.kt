@@ -1,6 +1,8 @@
 package me.rerere.ai.provider
 
 import androidx.compose.runtime.Composable
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
@@ -14,18 +16,34 @@ data class OAuthCredential(
     val refreshToken: String? = null,
     // access token 过期时间（毫秒时间戳），0 表示未知
     val expiresAt: Long = 0L,
-    // 厂商侧的账号/工作区 ID，ChatGPT 请求需要带上
+    // 厂商侧的账号 ID，只用于区分账号
     val accountId: String? = null,
-    // 以下仅用于界面展示
+    // 仅用于界面展示
     val email: String? = null,
     val plan: String? = null,
 ) {
     override fun toString(): String =
         "OAuthCredential(accessToken=${accessToken.masked()}, refreshToken=${refreshToken?.masked()}, " +
-            "expiresAt=$expiresAt, accountId=$accountId, email=$email, plan=$plan)"
+            "expiresAt=$expiresAt, accountId=$accountId, email=$email)"
 
     private fun String.masked(): String = if (length <= 8) "***" else "${take(4)}***${takeLast(4)}"
 }
+
+/**
+ * RikkaHub 在某个 ChatGPT 账号的某个工作区下的客户端注册，首次登录时由 OpenAI 签发。
+ * 同一个邮箱可以有多份，用 [clientId] 区分。
+ *
+ * 里面没有密钥。退出登录后也保留，再次登录同一账号时沿用，用户在 ChatGPT 里设置的用量上限才不会丢。
+ */
+@Serializable
+data class ChatGPTRegistration(
+    val clientId: String,
+    // ID token 的 sub，重新登录时用来确认还是同一个账号。已经签发、但登录没走完时还不知道
+    val subject: String? = null,
+    val email: String? = null,
+    // 用户是否允许使用套餐额度，没允许时下次登录要重新征求同意
+    val planUsageGranted: Boolean = true,
+)
 
 @Serializable
 enum class ClaudePromptCacheTtl(val apiValue: String?) {
@@ -269,6 +287,7 @@ sealed class ProviderSetting {
         @Transient override val description: @Composable (() -> Unit) = {},
         @Transient override val shortDescription: @Composable (() -> Unit) = {},
         override val credential: OAuthCredential? = null,
+        val registration: ChatGPTRegistration? = null,
     ) : Account() {
         override fun withCredential(credential: OAuthCredential?): Account = copy(credential = credential)
 
@@ -349,7 +368,16 @@ sealed class ProviderSetting {
         @Transient override val builtIn: Boolean = true,
         @Transient override val description: @Composable (() -> Unit) = {},
         @Transient override val shortDescription: @Composable (() -> Unit) = {},
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        val uploadCompression: Boolean = false,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        val incrementalTransfer: Boolean = false,
     ) : ProviderSetting() {
+        // v1093: only on a generation-local copy. Not a cache key or persistent setting.
+        @Transient var transferLane: String? = null
+        @Transient var transferMeter: me.rerere.ai.core.IncrementalMeter? = null
 
         override fun copyProvider(
             id: Uuid,
@@ -452,6 +480,11 @@ sealed class ProviderSetting {
         val userAgent: String = "",
         // v1060：仅 Gemini 网页版生成请求试用。缺少此字段的旧设置继续走原方式。
         val useNewWebRequest: Boolean = false,
+        // v1089：仅普通网页版对话按需转换工具指令，旧配置默认关。
+        val enableWebTools: Boolean = false,
+        // v1090: encrypted local card state. The selected login retains the v1089 wire fields.
+        val localLogins: String = "",
+        @Transient val connectionProbe: Boolean = false,
     ) : ProviderSetting() {
 
         override fun copyProvider(
@@ -473,6 +506,7 @@ sealed class ProviderSetting {
                 builtIn = builtIn,
                 description = description,
                 shortDescription = shortDescription,
+                localLogins = if (id == this.id) localLogins else "",
             )
         }
     }
@@ -484,6 +518,7 @@ sealed class ProviderSetting {
         override val id: Uuid = Uuid.random(),
         override val enabled: Boolean = false,
         override val name: String = "反重力 ACP",
+        @Transient val connectionProbe: Boolean = false,
         override val models: List<Model> = emptyList(),
         override val customHeaders: List<CustomHeader> = emptyList(),
         @Transient override val builtIn: Boolean = true,

@@ -71,7 +71,10 @@ import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.logResponseContent
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.parseErrorDetail
+import me.rerere.ai.util.sseFailure
 import me.rerere.ai.util.streamFailureFallback
+import me.rerere.ai.util.toHttpException
+import me.rerere.ai.util.toJsonRequestBody
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.common.http.await
@@ -79,10 +82,8 @@ import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
 import me.rerere.common.http.sse.newEventSource
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
@@ -297,6 +298,7 @@ internal class ResponsesEndpoint(
 ) {
     // Set only on this physical Codex child request, after its credential was selected.
     internal var codexStep: me.rerere.ai.provider.CodexWireStep? = null
+    internal var codexTransport: CodexTransport? = null
 }
 
 /**
@@ -323,7 +325,11 @@ internal class KeyRotation(
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
         if (error !is ResponseKeyFailure) return false
         roulette.markFailed(providerId, currentKey)
-        if (!canRetryWithNextKey(tried.size, poolSize, emittedAny)) return false
+        if (!canRetryWithNextKey(tried.size, poolSize, emittedAny)) {
+            // 先按原判据结束轮询，再把非 2xx 的状态码和限流信息交给上层。
+            error.httpFailure?.let { throw it }
+            return false
+        }
         tried += currentKey
         currentKey = roulette.untriedKey(pool, providerId, tried)
         return true
@@ -332,7 +338,7 @@ internal class KeyRotation(
 
 // v1073: distinguish a provider's actual rejection from an echoed request field such as
 // "unknown parameter: quota". The generic multi-provider matcher also matches bare nouns.
-private class ResponseKeyFailure(message: String) : RuntimeException(message)
+private class ResponseKeyFailure(message: String, val httpFailure: HttpException? = null) : RuntimeException(message)
 
 private val responseRejection = Regex(
     """(?i)\b(?:invalid[_ -]api[_ -]key|unauthorized|authentication[_ -](?:failed|error)|insufficient[_ -](?:quota|balance|credits?|funds)|rate[_ -]limit(?:ed|[_ -](?:exceeded|reached))|too many requests|(?:tpm|rpm|qpm|quota|credits?|balance|tokens? per (?:minute|day)|requests? per (?:minute|day)) (?:is |has been )?(?:exhausted|exceeded|depleted|insufficient)|throttled)\b|exceeded (?:your |the )?(?:current )?(?:rate limit|quota)\b|(?:余额|额度|配额)(?:已)?(?:不足|耗尽|用完|超限)|欠费|权重不可用"""
@@ -382,7 +388,8 @@ private fun JsonObject.isFailureEnvelope(): Boolean {
     return hasFailure() || (this["response"] as? JsonObject)?.hasFailure() == true
 }
 
-private fun responseFailure(root: JsonObject?, fallback: String, status: Int? = null): Exception {
+private fun responseFailure(root: JsonObject?, fallback: String, response: Response? = null): Exception {
+    val status = response?.code
     val details = root?.get("response") as? JsonObject ?: root
     val failure = (details?.get("error") ?: root?.get("error"))?.takeUnless { it is JsonNull } ?: details
     val info = failure as? JsonObject
@@ -410,7 +417,11 @@ private fun responseFailure(root: JsonObject?, fallback: String, status: Int? = 
     val display = if (keyCode == null || detail.contains(keyCode)) detail else "$keyCode: $detail"
     val keyFailure = hardFailure == null && (rejected != null || keyCode != null ||
         (!invalid && rejectionInMessage(message)))
-    return if (keyFailure) ResponseKeyFailure(display) else HttpException(display, hardFailure ?: statuses.firstOrNull())
+    val httpFailure = response?.takeUnless { it.isSuccessful }?.toHttpException(fallback, display)
+    if (keyFailure) return ResponseKeyFailure(display, httpFailure)
+    // 保留网关错误体中 5xx 优先的判据，不把它降为外层的 4xx。
+    if (httpFailure != null && (hardFailure == null || hardFailure == status)) return httpFailure
+    return HttpException(display, hardFailure ?: statuses.firstOrNull(), httpFailure?.retryAfter, httpFailure?.limitSource)
 }
 
 class ResponseAPI(
@@ -483,7 +494,7 @@ class ResponseAPI(
             val request = Request.Builder()
                 .url(endpoint.url)
                 .apply { endpoint.configureRequest(this) }
-                .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+                .post(requestBody.toJsonRequestBody())
                 .addHeader("Content-Type", "application/json")
                 .build()
 
@@ -496,9 +507,13 @@ class ResponseAPI(
                         val raw = response.body.string()
                         if (rotation != null) {
                             val failure = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
-                            throw responseFailure(failure, raw, response.code)
+                            throw responseFailure(failure, raw, response)
                         }
-                        throw Exception("Failed to get response: ${response.code} $raw")
+                        val message = "Failed to get response: ${response.code} $raw"
+                        if (endpoint.capabilities === me.rerere.ai.provider.providers.chatgpt.CODEX_CAPABILITIES) {
+                            throw Exception(message)
+                        }
+                        throw response.toHttpException(raw, message)
                     }
 
                     val bodyStr = response.body.string()
@@ -540,7 +555,7 @@ class ResponseAPI(
         val initialRequest = Request.Builder()
             .url(endpoint.url)
             .apply { endpoint.configureRequest(this) }
-            .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+            .post(requestBody.toJsonRequestBody())
             .addHeader("Content-Type", "application/json")
             .build()
 
@@ -553,7 +568,22 @@ class ResponseAPI(
         }
 
         val cacheReceipt = endpoint.codexStep?.receipt ?: params.agentCodexCache?.prepareRequest()
-        val decoder = ResponseApiStreamDecoder(cacheReceipt?.let { it::usage })
+        val decoder = ResponseApiStreamDecoder(cacheReceipt?.let { it::usage }).apply {
+            codexReceipt = endpoint.capabilities === me.rerere.ai.provider.providers.chatgpt.CODEX_CAPABILITIES
+            codexReplay = codexReceipt && params.agentCodexCache == null && endpoint.codexStep == null
+            val current = params.codexInputTrace
+            if (codexReplay && current != null) {
+                trace = current
+                if (!current.summary) {
+                    current.prepared(requestBody, initialRequest.body?.contentLength() ?: -1L)
+                    onFailedOutput = { output -> trySend(output) }
+                    onFailedUsage = { usage ->
+                        current.failureUsage = usage
+                        trySend(StreamChunk.Usage(usage))
+                    }
+                }
+            }
+        }
 
         fun sendChunks(chunks: Iterable<StreamChunk>) {
             // v290：只要对用户发出去过内容就标记 —— 换 key 重发的双保险之一（见 trySwitchKey）
@@ -654,6 +684,15 @@ class ResponseAPI(
 
                 val keyErrorBody = endpoint.keyRotation != null && response != null &&
                     (response.code >= 400 || response.body.contentType()?.subtype?.endsWith("json") == true)
+                // Codex 继续走下面的原有兜底和子请求 401 分流；密钥拒绝先交给轮询判据。
+                if (!keyErrorBody && endpoint.codexStep == null &&
+                    endpoint.capabilities !== me.rerere.ai.provider.providers.chatgpt.CODEX_CAPABILITIES
+                ) {
+                    val failure = if (t is CancellationException) t else sseFailure(t, response)
+                    logResponseContent(TAG) { "onFailure: $failure" }
+                    close(failure)
+                    return
+                }
                 val bodyRaw = if (keyErrorBody) {
                     try { response.body.string() } catch (_: java.io.IOException) { null }
                 } else response?.body?.stringSafe()
@@ -663,7 +702,7 @@ class ResponseAPI(
                         if (code < 400 && detail?.isFailureEnvelope() != true) {
                             close(t ?: HttpException("Invalid streaming response: HTTP $code", code))
                         } else {
-                            close(responseFailure(detail, bodyRaw?.takeIf { it.isNotBlank() } ?: "HTTP $code", code))
+                            close(responseFailure(detail, bodyRaw?.takeIf { it.isNotBlank() } ?: "HTTP $code", response))
                         }
                     }
                     return
@@ -697,8 +736,13 @@ class ResponseAPI(
             override fun onClosed(eventSource: EventSource) {
                 turnStateAborted = true
                 pendingTurnStates = emptyList()
-                sendChunks(decoder.onClosed())
-                close()
+                try {
+                    sendChunks(decoder.onClosed())
+                    close()
+                } catch (failure: Exception) {
+                    // Never throw on the network callback thread or strand the consumer.
+                    close(failure)
+                }
             }
         }
 
@@ -713,6 +757,24 @@ class ResponseAPI(
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
         val codexStep = endpoint.codexStep
         val codexMeter = params.agentCodexCache
+        // v1093: wrap the final, credential-bound request only. Keep the exact shared stream
+        // decoder, tool ordering, usage/child metering and normal SSE cancellation contract.
+        var deferredSubmission = false
+        fun openStream(post: Request): EventSource {
+            val transport = endpoint.codexTransport
+            if (transport == null || endpoint.keyRotation != null ||
+                endpoint.capabilities !== me.rerere.ai.provider.providers.chatgpt.CODEX_CAPABILITIES
+            ) return client.newEventSource(post, listener).also { decoder.trace?.submitted = true }
+            deferredSubmission = true
+            val segment = codexStep?.turnStateLease?.let { it.segment }
+            return transport.open(this, client, post, requestBody, listener, {
+                decoder.trace?.submitted = true
+                cacheReceipt?.submitted()
+            }, segment) {
+                callerJob?.isActive != false && codexStep?.isTurnStateOwnerActive?.invoke() != false &&
+                    turnStateOrigin.get()?.isLeaseActive() != false
+            }
+        }
         fun cleanupActiveStream() {
             if (codexMeter != null) {
                 codexStep?.turnStateLease?.let { codexMeter.revokeTurnStateLease(it) }
@@ -729,7 +791,7 @@ class ResponseAPI(
                         val cleaned = firstRequest.newBuilder()
                             .removeHeader(me.rerere.ai.provider.CODEX_TURN_STATE_HEADER)
                             .build()
-                        client.newEventSource(cleaned, listener)
+                        openStream(cleaned)
                     } else {
                         val lease = codexMeter.beginTurnStateRequest(
                             owner = codexStep.turnStateOwner,
@@ -753,19 +815,19 @@ class ResponseAPI(
                                 lease.token?.let { header(me.rerere.ai.provider.CODEX_TURN_STATE_HEADER, it) }
                             }
                         }.build()
-                        client.newEventSource(wired, listener)
+                        openStream(wired)
                     }
                 }
             } else if (codexStep != null && codexMeter != null) {
                 codexMeter.withTurnStateLock {
                     callerJob?.ensureActive()
                     codexMeter.resetTurnState()
-                    client.newEventSource(firstRequest, listener)
+                    openStream(firstRequest)
                 }
             } else {
-                client.newEventSource(firstRequest, listener)
+                openStream(firstRequest)
             }
-            cacheReceipt?.submitted() // only after handing the request to OkHttp; never a billing event
+            if (!deferredSubmission) cacheReceipt?.submitted() // only after handing the request to OkHttp; never a billing event
         } catch (t: Throwable) {
             cleanupActiveStream()
             throw t
@@ -810,8 +872,17 @@ class ResponseAPI(
             val systemRole = capabilities.systemMessageRole
             if (systemPrompt != null && systemRole == null) put("instructions", systemPrompt)
 
+            val useFunctionTools = ModelAbility.TOOL in params.model.abilities && params.tools.isNotEmpty()
+
             // messages
             putJsonArray("input") {
+                if (capabilities.functionToolsInInput && useFunctionTools) {
+                    add(buildJsonObject {
+                        put("type", "additional_tools")
+                        put("role", "developer")
+                        put("tools", buildJsonArray { addFunctionTools(params) })
+                    })
+                }
                 val frame = params.agentCodexCache?.promptFrame?.takeIf { systemRole == "developer" }
                 val suffix = frame?.suffixOf(systemPrompt)
                 if (frame != null && suffix != null) {
@@ -831,7 +902,9 @@ class ResponseAPI(
                 } ?: messages
                 val codexVideo = capabilities === me.rerere.ai.provider.providers.chatgpt.CODEX_CAPABILITIES &&
                     params.agentCodexCache == null && supportsCodexVideoModel(params.model.modelId)
-                buildMessages(effectiveMessages, params.agentCodexCache, owner, codexVideo).forEach { add(it) }
+                val replay = capabilities === me.rerere.ai.provider.providers.chatgpt.CODEX_CAPABILITIES &&
+                    params.agentCodexCache == null && owner == null
+                buildMessages(effectiveMessages, params.agentCodexCache, owner, codexVideo, replay).forEach { add(it) }
             }
 
             // reasoning
@@ -857,28 +930,10 @@ class ResponseAPI(
             // tools
             // Response API 的 tools 是扁平数组, 函数工具和内置工具可以共存, 必须写在同一个 key 下,
             // 否则后写入的会覆盖前者
-            val useFunctionTools =
-                params.model.abilities.contains(ModelAbility.TOOL) && params.tools.isNotEmpty()
-            if (useFunctionTools || params.model.tools.isNotEmpty()) {
-                putJsonArray("tools") {
-                    if (useFunctionTools) {
-                        params.tools.forEach { tool ->
-                            add(buildJsonObject {
-                                put("type", "function")
-                                put("name", tool.name)
-                                put("description", tool.description)
-                                put(
-                                    "parameters",
-                                    json.encodeToJsonElement(
-                                        tool.parameters()
-                                    )
-                                )
-                                // Response API 不传 strict 时默认按严格模式处理, 会把 schema 里的可选字段全部变成必填,
-                                // 模型只能给本应省略的字段硬填默认值 (0 / "" / []), 导致工具参数校验失败
-                                put("strict", false)
-                            })
-                        }
-                    }
+            val topLevelFunctions = useFunctionTools && !capabilities.functionToolsInInput
+            if (topLevelFunctions || params.model.tools.isNotEmpty()) {
+                val topLevelTools = buildJsonArray {
+                    if (topLevelFunctions) addFunctionTools(params)
                     // built-in tools
                     params.model.tools.forEach { builtInTool ->
                         when (builtInTool) {
@@ -890,7 +945,7 @@ class ResponseAPI(
 
                             BuiltInTools.UrlContext -> {} // not supported
 
-                            BuiltInTools.ImageGeneration -> {
+                            BuiltInTools.ImageGeneration -> if (capabilities.supportsImageGenerationTool) {
                                 add(buildJsonObject {
                                     put("type", "image_generation")
                                     put("model", "gpt-image-2.5-sunburst")
@@ -899,17 +954,47 @@ class ResponseAPI(
                         }
                     }
                 }
+                // 仅套餐路由省略过滤后为空的 tools；旧通道只选 UrlContext 时仍发空数组。
+                if (topLevelTools.isNotEmpty() || !capabilities.functionToolsInInput) put("tools", topLevelTools)
             }
-        }.mergeCustomBody(params.customBody).let { body ->
+        }.let { original ->
+            // v1099: only smart Codex summaries have no execution loop. Keep historical
+            // calls/results and the tool schema, but request a text reply. Never let a
+            // chat-level forced call or stale input replace this specific summary request.
+            if (capabilities !== me.rerere.ai.provider.providers.chatgpt.CODEX_CAPABILITIES ||
+                params.agentCodexCache != null || params.codexInputTrace?.summary != true) {
+                original.mergeCustomBody(params.customBody)
+            } else {
+                val merged = original.mergeCustomBody(params.customBody.filterNot { it.key in setOf(
+                    "input", "model", "stream", "store", "tool_choice", "previous_response_id", "conversation",
+                ) })
+                if ((merged["tools"] as? JsonArray).isNullOrEmpty()) merged
+                else JsonObject(merged + ("tool_choice" to JsonPrimitive("none")))
+            }
+        }.let { body ->
             // v1054: only the explicitly opted-in Codex agent has a private thread cache key.
             val meter = params.agentCodexCache ?: return@let body
             JsonObject(body + ("prompt_cache_key" to kotlinx.serialization.json.JsonPrimitive(meter.sessionId)))
         }
     }
 
+    private fun JsonArrayBuilder.addFunctionTools(params: TextGenerationParams) {
+        params.tools.forEach { tool ->
+            add(buildJsonObject {
+                put("type", "function")
+                put("name", tool.name)
+                put("description", tool.description)
+                put("parameters", json.encodeToJsonElement(tool.parameters()))
+                // Response API 不传 strict 时默认按严格模式处理, 会把 schema 里的可选字段全部变成必填,
+                // 模型只能给本应省略的字段硬填默认值 (0 / "" / []), 导致工具参数校验失败
+                put("strict", false)
+            })
+        }
+    }
+
     internal fun buildMessages(messages: List<UIMessage>) = buildMessages(messages, null, null)
 
-    private fun buildMessages(messages: List<UIMessage>, meter: me.rerere.ai.provider.CodexAgentCache?, owner: String?, codexVideo: Boolean = false) = buildJsonArray {
+    private fun buildMessages(messages: List<UIMessage>, meter: me.rerere.ai.provider.CodexAgentCache?, owner: String?, codexVideo: Boolean = false, replay: Boolean = false) = buildJsonArray {
         messages
             .filter { message ->
                 message.role != MessageRole.SYSTEM && (
@@ -921,8 +1006,9 @@ class ResponseAPI(
             }
             .forEach { message ->
                 if (message.role == MessageRole.ASSISTANT) {
-                    if (owner == null) addAssistantItems(message, meter, codexVideo)
-                    else addScopedCodexItems(message, owner)
+                    if (owner != null) addScopedCodexItems(message, owner)
+                    else if (replay) addRecordedItems(message, codexVideo)
+                    else addAssistantItems(message, meter, codexVideo)
                 } else {
                     addUserItems(message, codexVideo)
                 }
@@ -951,7 +1037,36 @@ class ResponseAPI(
         }
     }
 
-    private fun JsonArrayBuilder.addAssistantItems(message: UIMessage, meter: me.rerere.ai.provider.CodexAgentCache?, codexVideo: Boolean = false) {
+    // v1096: the complete response precedes the local results, even when a progress
+    // message or a reasoning item came between two simultaneous calls. Only use recorded
+    // boundaries. Unmarked legacy calls keep the original grouping, not a guessed split.
+    private fun JsonArrayBuilder.addRecordedItems(message: UIMessage, codexVideo: Boolean) {
+        var start = 0
+        fun emitRange(end: Int, deferResults: Boolean) {
+            if (end <= start) return
+            val section = message.copy(parts = message.parts.subList(start,end))
+            if (!deferResults) addAssistantItems(section, null, codexVideo, true)
+            else {
+                val items = buildJsonArray { addAssistantItems(section, null, codexVideo, true) }
+                val (outputs, generated) = items.partition { (it as? JsonObject)?.get("type") == JsonPrimitive("function_call_output") }
+                generated.forEach { add(it) }
+                outputs.forEach { add(it) }
+            }
+            start = end
+        }
+        fun batchOf(part: UIMessagePart) = part.metadata?.get("_codexBatch") as? JsonPrimitive
+        var batch = message.parts.firstOrNull()?.let(::batchOf)
+        message.parts.forEachIndexed { i, part ->
+            val marker = batchOf(part)
+            if (marker != batch) {
+                emitRange(i, batch != null)
+                batch = marker
+            }
+        }
+        emitRange(message.parts.size, batch != null)
+    }
+
+    private fun JsonArrayBuilder.addAssistantItems(message: UIMessage, meter: me.rerere.ai.provider.CodexAgentCache?, codexVideo: Boolean = false, replay: Boolean = false) {
         val original = groupPartsByToolBoundary(message.parts)
         // v1058: parallel calls remain together; a later model request cannot move already-sent results.
         val groups = if (meter == null) original else original.flatMap { group ->
@@ -959,6 +1074,20 @@ class ResponseAPI(
             else listOf(group)
         }
         val contentBuffer = mutableListOf<UIMessagePart>()
+        fun flushText() {
+            if (!replay) return addContentItem(MessageRole.ASSISTANT, contentBuffer)
+            var start = 0
+            while (start < contentBuffer.size) {
+                val part = contentBuffer[start]
+                val mark = part.metadata?.get("_codexMessage")
+                var end = start + 1
+                while (end < contentBuffer.size && contentBuffer[end].metadata?.get("_codexMessage") == mark) end++
+                val phase = (part.metadata?.get("_codexPhase") as? JsonPrimitive)?.contentOrNull
+                    ?.takeIf { mark != null && (it == "commentary" || it == "final_answer") }
+                addContentItem(MessageRole.ASSISTANT, contentBuffer.subList(start, end), phase)
+                start = end
+            }
+        }
 
         for (group in groups) {
             when (group) {
@@ -974,7 +1103,7 @@ class ResponseAPI(
                                 }
                                 // 先输出累积的文本/图片内容
                                 if (contentBuffer.isNotEmpty()) {
-                                    addContentItem(MessageRole.ASSISTANT, contentBuffer)
+                                    flushText()
                                     contentBuffer.clear()
                                 }
                                 // 输出 reasoning item
@@ -1020,7 +1149,7 @@ class ResponseAPI(
 
                             is UIMessagePart.Image -> {
                                 if (contentBuffer.isNotEmpty()) {
-                                    addContentItem(MessageRole.ASSISTANT, contentBuffer)
+                                    flushText()
                                     contentBuffer.clear()
                                 }
                                 addContentItem(MessageRole.USER, listOf(part))
@@ -1032,7 +1161,7 @@ class ResponseAPI(
 
                             is UIMessagePart.ServerTool -> {
                                 if (contentBuffer.isNotEmpty()) {
-                                    addContentItem(MessageRole.ASSISTANT, contentBuffer)
+                                    flushText()
                                     contentBuffer.clear()
                                 }
                                 addServerToolItem(part)
@@ -1046,7 +1175,7 @@ class ResponseAPI(
                 is PartGroup.Tools -> {
                     // 先输出累积的内容
                     if (contentBuffer.isNotEmpty()) {
-                        addContentItem(MessageRole.ASSISTANT, contentBuffer)
+                        flushText()
                         contentBuffer.clear()
                     }
 
@@ -1106,7 +1235,7 @@ class ResponseAPI(
 
         // 输出剩余内容
         if (contentBuffer.isNotEmpty()) {
-            addContentItem(MessageRole.ASSISTANT, contentBuffer)
+            flushText()
         }
     }
 
@@ -1148,11 +1277,12 @@ class ResponseAPI(
         }
     }
 
-    private fun JsonArrayBuilder.addContentItem(role: MessageRole, parts: List<UIMessagePart>) {
+    private fun JsonArrayBuilder.addContentItem(role: MessageRole, parts: List<UIMessagePart>, phase: String? = null) {
         if (parts.isEmpty()) return
 
         add(buildJsonObject {
             put("role", JsonPrimitive(role.name.lowercase()))
+            if (phase != null && role == MessageRole.ASSISTANT) put("phase", phase)
 
             if (parts.isOnlyTextPart() && parts.none { it is UIMessagePart.Audio }) {
                 put("content", (parts.first() as UIMessagePart.Text).text)
@@ -1393,6 +1523,10 @@ internal data class ResponseProviderCapabilities(
     val supportsSamplingParams: Boolean = true,
     // 非推理模型也请求加密推理内容：不保存会话时，自带推理的模型要靠它接上多轮推理
     val alwaysIncludeEncryptedContent: Boolean = false,
+    // 函数工具放在 input 开头的 additional_tools 里，不放进顶层 tools
+    val functionToolsInInput: Boolean = false,
+    // 是否支持服务端的 image_generation 工具
+    val supportsImageGenerationTool: Boolean = true,
     // 推理档位对应的 reasoning.effort（参数依次是档位、模型 id），返回 null 时不带
     val reasoningEffort: (
         ReasoningLevel,

@@ -33,7 +33,9 @@ dependencies {
     // v1017: official SSH workspace dependencies.
     implementation(libs.jsch)
     implementation(libs.bouncycastle.bcprov)
+    implementation(libs.okhttp)
     testImplementation(libs.junit)
+    testImplementation(libs.okhttp.mockwebserver)
     // v1017: official embedded SSH/SFTP server used only by workspace unit tests.
     testImplementation(libs.apache.sshd.core)
     testImplementation(libs.apache.sshd.sftp)

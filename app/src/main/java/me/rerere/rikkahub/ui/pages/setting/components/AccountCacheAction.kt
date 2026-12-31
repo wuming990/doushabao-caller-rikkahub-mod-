@@ -28,7 +28,10 @@ internal data class AccountChoice(val current: Boolean, val pending: Boolean, va
 internal val LocalAccountChoice = compositionLocalOf<AccountChoice?> { null }
 
 @Composable
-internal fun AccountCacheAction() {
+internal fun AccountCacheAction() = AccountCacheAction(enabled = true)
+
+@Composable
+internal fun AccountCacheAction(enabled: Boolean) {
     val choice = LocalAccountChoice.current ?: return
     if ((choice.current && !choice.switching) || choice.pending) {
         Text(
@@ -37,7 +40,7 @@ internal fun AccountCacheAction() {
             style = MaterialTheme.typography.labelLarge,
         )
     } else {
-        TextButton(onClick = choice.onSelect, modifier = Modifier.accountDragAction()) {
+        TextButton(onClick = choice.onSelect, enabled = enabled, modifier = Modifier.accountDragAction()) {
             Text(stringResource(if (choice.current) R.string.account_cache_keep else R.string.account_cache_switch))
         }
     }

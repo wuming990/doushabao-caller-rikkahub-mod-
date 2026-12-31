@@ -29,13 +29,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -53,7 +51,8 @@ import me.rerere.ai.provider.UsageWindow
 import me.rerere.ai.provider.supportsQuota
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.account.AccountLoginStatus
-import me.rerere.rikkahub.data.ai.account.ChatGPTAuth
+import me.rerere.ai.provider.ChatGPTRegistration
+import me.rerere.rikkahub.data.datastore.chatGPTAccountsFor
 import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
 import me.rerere.rikkahub.data.ai.account.ProviderAccountManager
 import me.rerere.ai.provider.ProviderManager
@@ -63,6 +62,9 @@ import me.rerere.rikkahub.data.gemini.GeminiWebProvider
 import me.rerere.rikkahub.data.gemini.normalizeGeminiWebCookie
 import me.rerere.rikkahub.data.gemini.verifyAndCommitGeminiWebLogin
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import me.rerere.rikkahub.data.gemini.webLoginSnapshot
+import me.rerere.rikkahub.data.gemini.webVideoRoute
 import me.rerere.rikkahub.ui.activity.GeminiWebLoginActivity
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
@@ -83,6 +85,7 @@ import me.rerere.rikkahub.ui.components.ui.CardGroupScope
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceLabel
 import me.rerere.rikkahub.ui.components.ui.switchItem
+import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -94,6 +97,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.koin.compose.koinInject
+import me.rerere.rikkahub.utils.openUrl
 import me.rerere.rikkahub.utils.toMessageTimeString
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -108,6 +112,7 @@ fun ProviderConfigure(
     allowTypeSwitch: Boolean = false,
     onVerifiedGeminiLogin: (suspend (ProviderSetting.GeminiWeb) -> Unit)? = null,
     accountPageScrollState: ScrollState? = null,
+    savedWeb: ProviderSetting.GeminiWeb? = null,
     onEdit: (provider: ProviderSetting) -> Unit
 ) {
     Column(
@@ -144,8 +149,7 @@ fun ProviderConfigure(
                 is ProviderSetting.ChatGPT -> ProviderConfigureAccount(
                     provider = provider,
                     onEdit = onEdit,
-                    serviceName = "ChatGPT",
-                    plan = provider.credential?.plan?.let { "ChatGPT ${ChatGPTAuth.planDisplayName(it)}" },
+                    signInLabel = stringResource(R.string.setting_provider_page_continue_with_chatgpt),
                     disclaimer = stringResource(R.string.setting_provider_page_chatgpt_disclaimer),
                 )
 
@@ -155,7 +159,7 @@ fun ProviderConfigure(
                 is ProviderSetting.Codex -> CodexProviderConfigure(provider, onEdit)
                 is ProviderSetting.GeminiOAuth -> GeminiProviderConfigure(provider, onEdit)
                 is ProviderSetting.AntigravityAcp -> AcpConfigure(provider, onEdit)
-                is ProviderSetting.GeminiWeb -> GeminiWebProviderConfigure(provider, onEdit, onVerifiedGeminiLogin)
+                is ProviderSetting.GeminiWeb -> GeminiWebProviderConfigure(provider, onEdit, onVerifiedGeminiLogin, savedWeb ?: provider)
             }
         }
     }
@@ -386,13 +390,15 @@ private fun ProviderConfigureOpenAI(
     }
 }
 
+// 套餐用量、应用的用量上限和断开连接都在这里管理
+private const val CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage"
+
 // 账号类提供商：登录状态、用量和说明
 @Composable
 private fun ProviderConfigureAccount(
     provider: ProviderSetting.Account,
     onEdit: (provider: ProviderSetting) -> Unit,
-    serviceName: String,
-    plan: String?,
+    signInLabel: String,
     disclaimer: String,
 ) {
     val context = LocalContext.current
@@ -401,6 +407,11 @@ private fun ProviderConfigureAccount(
     val loginStatus by accountManager.loginStatus.collectAsStateWithLifecycle()
     val status = loginStatus[provider.id]
     val credential = provider.credential
+    // 以前登录过的 ChatGPT 账号，可以直接登录回去
+    val settings = LocalSettings.current
+    val savedAccounts = (provider as? ProviderSetting.ChatGPT)?.let { settings.chatGPTAccountsFor(it) }.orEmpty()
+    val toaster = LocalToaster.current
+    val sessionNotRevokedWarning = stringResource(R.string.setting_provider_page_chatgpt_session_not_revoked)
 
     CardGroup {
         nameItem(provider, onEdit)
@@ -410,11 +421,16 @@ private fun ProviderConfigureAccount(
         if (credential != null) {
             item(
                 leadingContent = { CardGroupIcon(HugeIcons.UserCircle) },
-                supportingContent = plan?.let { { Text(it) } },
                 headlineContent = { Text(credential.email ?: stringResource(R.string.setting_provider_page_signed_in)) },
             )
             item(
-                onClick = { scope.launch { accountManager.logout(provider.id) } },
+                onClick = {
+                    scope.launch {
+                        if (!accountManager.logout(provider.id)) {
+                            toaster.show(sessionNotRevokedWarning, type = ToastType.Warning)
+                        }
+                    }
+                },
                 leadingContent = {
                     CardGroupIcon(
                         icon = HugeIcons.Logout03,
@@ -451,20 +467,51 @@ private fun ProviderConfigureAccount(
                 headlineContent = { Text(stringResource(R.string.setting_provider_page_waiting_authorization)) },
             )
         } else {
+            val lastAccount = savedAccounts.firstOrNull()
             item(
-                onClick = { accountManager.startLogin(provider.id, context) },
+                onClick = { accountManager.startLogin(provider.id, context, lastAccount) },
                 leadingContent = { CardGroupIcon(HugeIcons.Login03) },
-                supportingContent = (status as? AccountLoginStatus.Failed)?.let { failed ->
-                    { Text(failed.message, color = MaterialTheme.colorScheme.error) }
+                supportingContent = when (status) {
+                    is AccountLoginStatus.Failed -> {
+                        { Text(status.message, color = MaterialTheme.colorScheme.error) }
+                    }
+
+                    else -> lastAccount?.let { { Text(it.label(savedAccounts)) } }
                 },
                 trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
-                headlineContent = { Text(stringResource(R.string.setting_provider_page_sign_in_with, serviceName)) },
+                headlineContent = { Text(signInLabel) },
             )
+            savedAccounts.drop(1).forEach { account ->
+                item(
+                    onClick = { accountManager.startLogin(provider.id, context, account) },
+                    leadingContent = { CardGroupIcon(HugeIcons.Login03) },
+                    supportingContent = { Text(account.label(savedAccounts)) },
+                    trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                    headlineContent = { Text(signInLabel) },
+                )
+            }
+            if (lastAccount != null) {
+                item(
+                    onClick = { accountManager.startLogin(provider.id, context) },
+                    leadingContent = { CardGroupIcon(HugeIcons.UserCircle) },
+                    trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                    headlineContent = { Text(stringResource(R.string.setting_provider_page_chatgpt_other_account)) },
+                )
+            }
         }
     }
 
     if (provider.supportsQuota) {
         AccountUsage(provider)
+    } else if (provider is ProviderSetting.ChatGPT && credential != null) {
+        CardGroup(title = { Text(stringResource(R.string.setting_provider_page_usage)) }) {
+            item(
+                onClick = { context.openUrl(CHATGPT_USAGE_URL) },
+                leadingContent = { CardGroupIcon(HugeIcons.DashboardSpeed02) },
+                trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                headlineContent = { Text(stringResource(R.string.setting_provider_page_chatgpt_manage_usage)) },
+            )
+        }
     }
 
     Text(
@@ -473,6 +520,12 @@ private fun ProviderConfigureAccount(
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(horizontal = 4.dp),
     )
+}
+
+// 同一个邮箱在不同工作区下是不同的注册，邮箱重复时带上 client_id 的末尾几位区分
+private fun ChatGPTRegistration.label(accounts: List<ChatGPTRegistration>): String {
+    val email = email ?: return clientId
+    return if (accounts.count { it.email == email } > 1) "$email (${clientId.takeLast(6)})" else email
 }
 
 // 订阅用量：每个窗口一条进度和重置时间
@@ -768,6 +821,7 @@ private fun GeminiWebProviderConfigure(
     provider: ProviderSetting.GeminiWeb,
     onEdit: (provider: ProviderSetting) -> Unit,
     onVerifiedGeminiLogin: (suspend (ProviderSetting.GeminiWeb) -> Unit)?,
+    saved: ProviderSetting.GeminiWeb,
 ) {
     val context = LocalContext.current
     val toaster = LocalToaster.current
@@ -776,13 +830,14 @@ private fun GeminiWebProviderConfigure(
     val latestProvider by rememberUpdatedState(provider)
     val latestOnEdit by rememberUpdatedState(onEdit)
     var verifyingLogin by remember { mutableStateOf(false) }
+    val book = if (onVerifiedGeminiLogin != null) koinInject<me.rerere.rikkahub.data.gemini.WebAccounts>() else null
 
     /**
      * v1050：登录窗口只负责收集候选 Cookie，不能直接写入设置。
      * 先用同一份候选值请求 Gemini 首页，确认 Google 没有把请求送回登录页后才保存；
      * 这样“抓到了 Cookie”与“这个 Cookie 真能用”不会再混成一件事。
      */
-    fun verifyAndSaveLogin(cookie: String, userAgent: String?) {
+    fun verifyAndSaveLogin(cookie: String, userAgent: String?, renew:Boolean=false) {
         if (verifyingLogin) return
         val candidate = provider.copy(
             cookie = cookie,
@@ -796,16 +851,20 @@ private fun GeminiWebProviderConfigure(
                 if (verifier !is GeminiWebProvider) {
                     error("Gemini 网页版验证通道未准备好")
                 }
+                var accountEmail: String? = null
                 verifyAndCommitGeminiWebLogin(
                     candidate = candidate,
-                    verify = { verifier.verifyLoginHome(it) },
+                    verify = { accountEmail = verifier.verifyLoginHome(it) },
                     commit = { verified ->
                         check(latestProvider.id == provider.id &&
                             latestProvider.cookie == provider.cookie && latestProvider.userAgent == provider.userAgent) {
                             "验证期间登录配置已改变，请用当前配置重新验证"
                         }
-                        if (onVerifiedGeminiLogin != null) {
-                            onVerifiedGeminiLogin(verified)
+                        if(renew && webVideoRoute(verified)!=webVideoRoute(saved)) {
+                            error("浏览器中不是当前登录，请使用重新登录或添加账号")
+                        }
+                        if (book!=null) {
+                            book.verified(saved,verified,switching=!renew,email=accountEmail)
                         } else {
                             // v1051：模型覆盖弹窗只改它自己的草稿，不得改全局供应商。
                             latestOnEdit(latestProvider.copy(cookie = verified.cookie, userAgent = verified.userAgent))
@@ -832,11 +891,14 @@ private fun GeminiWebProviderConfigure(
 
     // v1016：一键登录回传的 Cookie，**连同登录时用的那个浏览器标识**一起写进本供应商。
     // v1050：回传后必须先做首页验证，失败时绝不覆盖原来的登录信息。
+    var launchMark by rememberSaveable(provider.id.toString()) { mutableStateOf<String?>(null) }
+    var renewing by rememberSaveable(provider.id.toString()) { mutableStateOf(false) }
     val webLoginLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         // v1016：这里**不能**先按 resultCode 提前 return —— 用户带着"为什么没成功"离开时
         // resultCode 是 CANCELED，提前 return 会把那句原因整条丢掉（审查位抓到的死代码）。
+        val start=launchMark;launchMark=null
         val data = result.data
         val cookie = data?.getStringExtra(GeminiWebLogin.EXTRA_COOKIE)
         val userAgent = data?.getStringExtra(GeminiWebLogin.EXTRA_USER_AGENT)
@@ -846,10 +908,27 @@ private fun GeminiWebProviderConfigure(
             if (!failure.isNullOrBlank()) {
                 toaster.show(failure, type = ToastType.Error)
             }
+        } else if (start!=webLoginSnapshot(saved)+webLoginSnapshot(provider)) {
+            toaster.show("登录配置已改变，请重新打开登录页", type=ToastType.Error)
         } else {
-            verifyAndSaveLogin(cookie, userAgent)
+            verifyAndSaveLogin(cookie, userAgent,renewing)
         }
     }
+    fun launchWeb(intent:Intent?=null, renewal:Boolean=false) {
+        if(verifyingLogin || launchMark!=null) return
+        launchMark=webLoginSnapshot(saved)+webLoginSnapshot(provider)
+        renewing=renewal
+        try {
+            if (intent==null) webLoginLauncher.launch(GeminiWebLoginActivity.createIntent(context))
+            else webLoginLauncher.launch(intent)
+        } catch (_:Exception) {
+            launchMark=null;toaster.show("无法打开登录页", type=ToastType.Error)
+        }
+    }
+    val allPaused = if (book!=null && (saved.cookie.isNotBlank() || saved.localLogins.isNotBlank())) {
+        val service=providerManager.getProviderByType(provider) as? GeminiWebProvider
+        service != null && WebAccountPanel(saved,book,service,verifyingLogin || launchMark!=null)
+    } else false
     CardGroup {
         formItem(
             headlineContent = { Text(stringResource(R.string.setting_provider_page_name)) },
@@ -869,6 +948,12 @@ private fun GeminiWebProviderConfigure(
             supportingContent = {
                 Text("仅用于 Gemini 4 Neon / Carbon。若回复失败可打开试试，关闭即恢复旧方式。Google 可能按普通档回答，也可能在网页版留下聊天记录。更改后请点保存。")
             },
+        )
+        switchItem(
+            checked = provider.enableWebTools,
+            onCheckedChange = { onEdit(provider.copy(enableWebTools = it)) },
+            headlineContent = { Text("兼容工具调用") },
+            supportingContent = { Text("工具结果会发给 Google。") },
         )
         formItem(
             headlineContent = { Text("Cookie") },
@@ -899,26 +984,26 @@ private fun GeminiWebProviderConfigure(
                 // 否则轮询会把上次那颗 Cookie 当成本次成果抓走，第二个账号根本没机会登。
                 if (provider.cookie.isBlank()) {
                     Button(
-                        onClick = { webLoginLauncher.launch(GeminiWebLoginActivity.createIntent(context)) },
+                        onClick = { launchWeb() },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("一键登录 Google") }
                 } else {
                     Button(
                         onClick = {
-                            webLoginLauncher.launch(
+                            launchWeb(
                                 GeminiWebLoginActivity.createIntent(context, requireFreshLogin = true),
                             )
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("重新登录 / 换账号（先清掉旧登录态）") }
                     OutlinedButton(
-                        onClick = { webLoginLauncher.launch(GeminiWebLoginActivity.createIntent(context)) },
+                        onClick = { launchWeb(renewal=true) },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("一键续期（复用已登录状态，不重登）") }
                 }
                 OutlinedButton(
                     onClick = {
-                        webLoginLauncher.launch(
+                        launchWeb(
                             GeminiWebLoginActivity.createIntent(
                                 context,
                                 GeminiWebLogin.START_URL_YOUTUBE_BRIDGE,
@@ -997,7 +1082,9 @@ private fun GeminiWebProviderConfigure(
             supportingContent = {
                 val present = GeminiWebLogin.presentKeys(provider.cookie)
                 Text(
-                    if (present.isEmpty()) {
+                    if (allPaused && provider.cookie.isBlank()) {
+                        "所有账号已停用，打开账号开关即可恢复使用。"
+                    } else if (present.isEmpty()) {
                         "还没有登录态：按上面「一键登录 Google」，或用备用方式粘贴 Cookie。"
                     } else {
                         "已有：" + present.joinToString("、") +

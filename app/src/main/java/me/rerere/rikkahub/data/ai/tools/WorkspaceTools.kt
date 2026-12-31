@@ -1,11 +1,13 @@
 package me.rerere.rikkahub.data.ai.tools
 
-import kotlinx.serialization.json.JsonArray
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -14,16 +16,18 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.DiffMetadata
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.toMetadata
-import android.net.Uri
 import androidx.core.net.toUri
+import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.repository.BoundWorkspace as WorkspaceBinding
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.BackgroundShellTask
 import me.rerere.rikkahub.utils.generateUnifiedDiff
 import me.rerere.workspace.WorkspaceCommandResult
 import me.rerere.workspace.WorkspaceFileEntry
+import me.rerere.workspace.WorkspaceLayout
 import me.rerere.workspace.WorkspaceManager
 import org.koin.java.KoinJavaComponent.getKoin
 import java.io.ByteArrayOutputStream
@@ -60,93 +64,221 @@ suspend fun createWorkspaceTools(
     backgroundShellManager: BackgroundShellManager? = null,
 ): List<Tool> {
     if (workspaceId.isNullOrBlank()) return emptyList()
-    val workspaceEntity = workspaceRepository.getById(workspaceId)
-    val approvalOverrides = workspaceEntity?.toolApprovalOverrides().orEmpty()
-    fun needsApproval(name: String) = resolveWorkspaceToolApproval(name, approvalOverrides)
+    val workspace = workspaceRepository.getById(workspaceId) ?: return emptyList()
+    val layout = workspaceRepository.layoutOf(workspace)
+        // Keep legacy SSH declarations for an incomplete profile, never a local execution fallback.
+        ?: if (workspace.isSsh()) WorkspaceLayout("/", emptyList()) else return emptyList()
+    return createWorkspaceTools(listOf(BoundWorkspace(workspace, layout, cwd)), workspaceRepository,
+        conversationId, backgroundShellManager, defaultTimeoutSeconds)
+}
 
-    val shellCwd = cwd?.removePrefix("/workspace/")?.removePrefix("/workspace")
+// v1082: only ChatService's regular chat uses this route. Keep the shared factory unchanged.
+internal suspend fun createPrimaryWorkspaceTools(
+    workspaceId: String,
+    workspaceRepository: WorkspaceRepository,
+    cwd: String? = null,
+    defaultTimeoutSeconds: Int = 0,
+    knownWorkspace: WorkspaceEntity? = null,
+): List<Tool> {
+    val workspace = knownWorkspace ?: workspaceRepository.getById(workspaceId)
+    if (workspace == null || workspace.id != workspaceId || workspace.shellStatus != me.rerere.workspace.WorkspaceShellStatus.READY.name) return emptyList()
+    val layout = workspaceRepository.layoutOf(workspace)
+        // Keep legacy SSH declarations for an incomplete profile, never a local execution fallback.
+        ?: if (workspace.isSsh()) WorkspaceLayout("/", emptyList()) else return emptyList()
+    return createWorkspaceTools(listOf(BoundWorkspace(workspace, layout, cwd)), workspaceRepository,
+        defaultTimeoutSeconds = defaultTimeoutSeconds, primaryChat = true)
+}
+
+/** 有多个工作区时，工具多一个必填的 workspace 参数，由模型指明在哪个里执行。 */
+fun createWorkspaceTools(
+    workspaces: List<BoundWorkspace>,
+    workspaceRepository: WorkspaceRepository,
+    conversationId: Uuid? = null,
+    backgroundShellManager: BackgroundShellManager? = null,
+    defaultTimeoutSeconds: Int = 0,
+    primaryChat: Boolean = false,
+): List<Tool> {
+    if (workspaces.isEmpty()) return emptyList()
+    val selectable = workspaces.size > 1
+    val all = WorkspaceTargets(workspaces.toList(), selectable)
+    // 在按能力过滤前排除标识冲突，避免同名目标只剩一个时误选。
+    require(all.workspaces.distinctBy { it.label }.size == all.workspaces.size) { "Ambiguous workspace labels" }
+    fun targets(predicate: (BoundWorkspace) -> Boolean) = WorkspaceTargets(all.workspaces.filter(predicate), selectable)
 
     // v1017 合并官方 3.1.1：按工作区能力装配。远程 SSH 的 fileWriteTools=false ——
     // SFTP 覆盖写入时服务器打开文件就清空原内容，写到一半断线会留下残缺文件；
     // 那种工作区里改文件应当走 shell，不该拿到「直接写 / 直接改」两颗工具。
-    val canUseFileWriteTools = workspaceEntity?.capabilities()?.fileWriteTools ?: true
+    val writable = targets { it.entity.capabilities().fileWriteTools }
+    val publishable = targets { !it.entity.isSandbox() }
     // 官方 3.1.2：后台命令按会话归属，没有会话或环境不支持时不提供
     val background = backgroundShellManager
-        ?.takeIf { workspaceEntity?.capabilities()?.backgroundShell == true }
+        ?.takeIf { !primaryChat && all.workspaces.any { it.entity.capabilities().backgroundShell } }
         ?.let { manager -> conversationId?.let { BackgroundShell(manager, it) } }
-    val tools = listOf(
-        createReadFileTool(workspaceId, ::needsApproval, workspaceRepository),
-        createWriteFileTool(workspaceId, ::needsApproval, workspaceRepository),
-        createEditFileTool(workspaceId, ::needsApproval, workspaceRepository),
-        createShellTool(workspaceId, ::needsApproval, workspaceRepository, shellCwd, defaultTimeoutSeconds, background),
-        createPublishFileTool(workspaceId, ::needsApproval, workspaceRepository),
-    ).filterNot { !canUseFileWriteTools && it.name in WorkspaceFileWriteToolNames }.toMutableList()
-    if (background != null) {
-        tools += createShellOutputTool(background)
-        tools += createShellKillTool(background)
+    return buildList {
+        add(createReadFileTool(all, workspaceRepository, primaryChat))
+        if (writable.workspaces.isNotEmpty()) {
+            add(createWriteFileTool(writable, workspaceRepository))
+            add(createEditFileTool(writable, workspaceRepository))
+        }
+        add(createShellTool(all, workspaceRepository, defaultTimeoutSeconds, background))
+        if (publishable.workspaces.isNotEmpty()) add(createPublishFileTool(publishable, workspaceRepository))
+        if (background != null) {
+            add(createShellOutputTool(background))
+            add(createShellKillTool(background))
+        }
+        if (primaryChat) addAll(createLocalQueryTools(targets { it.entity.capabilities().localFiles }, workspaceRepository))
     }
-    return tools
+}
+
+/** [workspaces] 只含当前工具支持的目标；即使只剩一个，也要按原绑定列表决定是否必填。 */
+internal class WorkspaceTargets(val workspaces: List<BoundWorkspace>, val selectable: Boolean) {
+    private val labels: String get() = workspaces.joinToString { "\"${it.label}\"" }
+
+    fun resolve(input: JsonElement): BoundWorkspace {
+        val params = input.jsonObject
+        if (!selectable && "workspace" !in params) return workspaces.single()
+        val label = params.string("workspace")?.takeIf { it.isNotBlank() }
+            ?: error("workspace is required. Available workspaces for this tool: $labels")
+        return workspaces.singleOrNull { it.label == label }
+            ?: error("Workspace \"$label\" is not available for this tool. Available workspaces: $labels")
+    }
+
+    fun needsApproval(
+        toolName: String,
+        input: JsonElement,
+        extraCheck: (BoundWorkspace) -> Boolean = { false },
+    ): Boolean {
+        val workspace = runCatching { resolve(input) }.getOrNull() ?: return false
+        return resolveWorkspaceToolApproval(toolName, workspace.entity.toolApprovalOverrides()) || extraCheck(workspace)
+    }
+
+    // v1082：把审批时选中的行绑定到实际 I/O；不要把首个工作区的绑定套到其他目标上。
+    fun execute(block: suspend (BoundWorkspace, JsonObject) -> List<UIMessagePart>): suspend (JsonElement) -> List<UIMessagePart> = { input ->
+        val workspace = resolve(input)
+        withContext(WorkspaceBinding(workspace.entity)) { block(workspace, input.jsonObject) }
+    }
+
+    fun required(vararg names: String): List<String> =
+        if (selectable) listOf("workspace") + names else names.toList()
+
+    fun putWorkspaceProperty(builder: JsonObjectBuilder) {
+        if (!selectable) return
+        builder.put("workspace", buildJsonObject {
+            put("type", "string")
+            put("enum", buildJsonArray { workspaces.forEach { add(it.label) } })
+            put(
+                "description",
+                "Identifier of the workspace to operate in. Workspace directories: " +
+                    workspaces.joinToString { "${it.label} = ${it.layout.workspaceDir}" }
+            )
+        })
+    }
+
+    fun putPathProperty(builder: JsonObjectBuilder) {
+        builder.put("path", buildJsonObject {
+            put("type", "string")
+            put(
+                "description",
+                if (selectable) "Absolute path inside the selected workspace."
+                else "Absolute path inside the workspace. Use ${workspaces.single().layout.workspaceDir} for the workspace files area."
+            )
+        })
+    }
+
+    fun describeFileTool(action: String): String =
+        if (selectable) {
+            "$action in the workspace selected with the workspace parameter. Paths must be absolute inside that workspace."
+        } else {
+            "$action using the assistant's bound workspace. Paths must be absolute. " +
+                "Use ${workspaces.single().layout.workspaceDir} for the workspace files area."
+        }
+}
+
+/** 沿用六项本地查询的参数、审批和实现，只在外层选择并绑定工作区。 */
+private fun createLocalQueryTools(targets: WorkspaceTargets, repository: WorkspaceRepository): List<Tool> {
+    if (targets.workspaces.isEmpty()) return emptyList()
+    val byWorkspace = targets.workspaces.associateWith { workspace ->
+        val approval = resolveWorkspaceToolApproval("workspace_read_file", workspace.entity.toolApprovalOverrides())
+        localQueryTools(workspace.id, repository, approval).associateBy { it.name }
+    }
+    fun JsonObject.localArgs() = if ("workspace" in this) JsonObject(this - "workspace") else this
+    return byWorkspace.values.first().values.map { tool ->
+        fun selected(workspace: BoundWorkspace) = byWorkspace.getValue(workspace).getValue(tool.name)
+        tool.copy(
+            parameters = {
+                val schema = tool.parameters() as? InputSchema.Obj
+                if (!targets.selectable) schema else InputSchema.Obj(
+                    properties = buildJsonObject {
+                        targets.putWorkspaceProperty(this)
+                        schema?.properties?.forEach { (key, value) -> put(key, value) }
+                    },
+                    required = listOf("workspace") + schema?.required.orEmpty(),
+                )
+            },
+            needsApproval = { input ->
+                val workspace = runCatching { targets.resolve(input) }.getOrNull()
+                workspace != null && selected(workspace).needsApproval(input.jsonObject.localArgs())
+            },
+            execute = targets.execute { workspace, params ->
+                selected(workspace).execute(params.localArgs())
+            },
+        )
+    }
 }
 
 private val IMAGE_EXTENSIONS = setOf(
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "heic", "heif", "avif", "ico",
 )
 
-private fun String.isImagePath(): Boolean =
+internal fun String.isImagePath(): Boolean =
     substringAfterLast('.', "").lowercase() in IMAGE_EXTENSIONS
 
 private fun createReadFileTool(
-    workspaceId: String,
-    needsApproval: (String) -> Boolean,
+    targets: WorkspaceTargets,
     workspaceRepository: WorkspaceRepository,
+    primaryChat: Boolean,
 ) = Tool(
     name = "workspace_read_file",
-    description = """
-        Read a file using the assistant's bound workspace Rootfs. Paths must be absolute inside Rootfs.
-        Use /workspace for the workspace files area.
-        Supports UTF-8 text files and image files (png, jpg, jpeg, gif, webp, bmp, svg, heic, heif, avif, ico).
-    """.trimIndent().replace("\n", " "),
+    description = targets.describeFileTool("Read a file") +
+        " Supports UTF-8 text files and image files (png, jpg, jpeg, gif, webp, bmp, svg, heic, heif, avif, ico).",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(required = true)
+                targets.putWorkspaceProperty(this)
+                targets.putPathProperty(this)
             },
-            required = listOf("path"),
+            required = targets.required("path"),
         )
     },
-    needsApproval = { needsApproval("workspace_read_file") },
-    execute = {
-        val path = it.jsonObject.absolutePath("path")
+    needsApproval = { targets.needsApproval("workspace_read_file", it) },
+    execute = targets.execute { workspace, params ->
+        val workspaceId = workspace.id
+        val localChat = primaryChat && workspace.entity.capabilities().localFiles
+        val path = params.absolutePath("path")
         if (path.isImagePath()) {
             workspaceRepository.readImageInRootfs(workspaceId, path)
         } else {
-            val text = workspaceRepository.readTextInRootfs(workspaceId, path)
-            listOf(
-                UIMessagePart.Text(
-                    buildJsonObject {
-                        put("path", path)
-                        put("text", text)
-                    }.toString()
-                )
-            )
+            fun result(text: String) = listOf(UIMessagePart.Text(buildJsonObject {
+                put("path",path);put("text",text)
+            }.toString()))
+            if (localChat) workspaceRepository.localQuery(workspaceId, path) { file, _ ->
+                file.withStablePath { result(it.readWorkspaceText(MAX_READ_FILE_BYTES)) }
+            } else result(workspaceRepository.readTextInRootfs(workspaceId, path))
         }
     },
 )
 
 private fun createWriteFileTool(
-    workspaceId: String,
-    needsApproval: (String) -> Boolean,
+    targets: WorkspaceTargets,
     workspaceRepository: WorkspaceRepository,
 ) = Tool(
     name = "workspace_write_file",
-    description = """
-        Write a UTF-8 text file using the assistant's bound workspace Rootfs. Paths must be absolute inside Rootfs.
-        Use /workspace for the workspace files area.
-    """.trimIndent().replace("\n", " "),
+    description = targets.describeFileTool("Write a UTF-8 text file"),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(required = true)
+                targets.putWorkspaceProperty(this)
+                targets.putPathProperty(this)
                 put("text", buildJsonObject {
                     put("type", "string")
                     put("description", "UTF-8 text content to write")
@@ -156,36 +288,34 @@ private fun createWriteFileTool(
                     put("description", "Whether to overwrite an existing file. Defaults to true.")
                 })
             },
-            required = listOf("path", "text"),
+            required = targets.required("path", "text"),
         )
     },
-    needsApproval = { needsApproval("workspace_write_file") || it.pathOutsideWritableRoots("path") },
-    execute = {
-        val params = it.jsonObject
+    needsApproval = { input ->
+        targets.needsApproval("workspace_write_file", input) { input.pathOutsideWritableRoots(it.layout, "path") }
+    },
+    execute = targets.execute { workspace, params ->
         val path = params.absolutePath("path")
         val text = params.string("text") ?: error("text is required")
         val overwrite = params["overwrite"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true
-        val entry = workspaceRepository.writeTextInRootfs(workspaceId, path, text, overwrite)
+        val entry = workspaceRepository.writeTextInRootfs(workspace, path, text, overwrite)
         listOf(UIMessagePart.Text(entry.toJson().toString()))
     },
 )
 
 private fun createEditFileTool(
-    workspaceId: String,
-    needsApproval: (String) -> Boolean,
+    targets: WorkspaceTargets,
     workspaceRepository: WorkspaceRepository,
 ) = Tool(
     name = "workspace_edit_file",
-    description = """
-        Edit a UTF-8 text file using the assistant's bound workspace Rootfs. Paths must be absolute inside Rootfs.
-        Use /workspace for the workspace files area.
-        Provide old_text and new_text. By default old_text must occur exactly once; set replace_all=true to replace every occurrence.
-        If no exact match is found, whitespace-tolerant line matching is attempted automatically.
-    """.trimIndent().replace("\n", " "),
+    description = targets.describeFileTool("Edit a UTF-8 text file") +
+        " Provide old_text and new_text. By default old_text must occur exactly once; set replace_all=true to replace every occurrence." +
+        " If no exact match is found, whitespace-tolerant line matching is attempted automatically.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(required = true)
+                targets.putWorkspaceProperty(this)
+                targets.putPathProperty(this)
                 put("old_text", buildJsonObject {
                     put("type", "string")
                     put("description", "Exact text to replace")
@@ -199,26 +329,27 @@ private fun createEditFileTool(
                     put("description", "Whether to replace every occurrence. Defaults to false.")
                 })
             },
-            required = listOf("path", "old_text", "new_text"),
+            required = targets.required("path", "old_text", "new_text"),
         )
     },
-    needsApproval = { needsApproval("workspace_edit_file") || it.pathOutsideWritableRoots("path") },
-    execute = {
-        val params = it.jsonObject
+    needsApproval = { input ->
+        targets.needsApproval("workspace_edit_file", input) { input.pathOutsideWritableRoots(it.layout, "path") }
+    },
+    execute = targets.execute { workspace, params ->
         val path = params.absolutePath("path")
         val oldText = params.string("old_text") ?: error("old_text is required")
         val newText = params.string("new_text") ?: error("new_text is required")
         val replaceAll = params["replace_all"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
         require(oldText.isNotEmpty()) { "old_text must not be empty" }
 
-        val original = workspaceRepository.readTextInRootfs(workspaceId, path)
+        val original = workspaceRepository.readTextInRootfs(workspace.id, path)
         // 逐级尝试 exact -> line_trimmed -> block_anchor 替换器, 见 TextReplacers.kt
         val result = try {
             replaceText(original, oldText, newText, replaceAll)
         } catch (e: IllegalArgumentException) {
             error("${e.message} (path: $path)")
         }
-        val entry = workspaceRepository.writeTextInRootfs(workspaceId, path, result.updated, overwrite = true)
+        val entry = workspaceRepository.writeTextInRootfs(workspace, path, result.updated, overwrite = true)
         val diff = generateUnifiedDiff(original, result.updated, entry.path)
         listOf(
             UIMessagePart.Text(
@@ -237,8 +368,7 @@ private fun createEditFileTool(
 )
 
 private fun createPublishFileTool(
-    workspaceId: String,
-    needsApproval: (String) -> Boolean,
+    targets: WorkspaceTargets,
     workspaceRepository: WorkspaceRepository,
 ) = Tool(
     name = "workspace_publish_file",
@@ -246,7 +376,7 @@ private fun createPublishFileTool(
         append("Publish a file from the workspace into the conversation so the user can see it directly under the message, and open, export or share it. ")
         append("Use this AFTER writing or generating a deliverable file (report, script, document, archive, APK, etc.) so the user can access it without opening the workspace file manager. ")
         append("Large binaries such as APK installers are streamed, so files far beyond the read-file limit can be published. ")
-        append("Paths must be absolute inside Rootfs, e.g. /workspace/report.md. ")
+        append("Use an absolute path in the source workspace. ")
         // v288：图片直显。真机实测（用户截图确认）：Markdown 的 ![](file://...) 一定空白 ——
         // markdown 库的 XssSafeLinks 把 file:/data: 协议列入黑名单（放行例外只有
         // data:image/(gif|png|jpeg|webp)，但那条路真机也没渲染出来）。
@@ -259,15 +389,16 @@ private fun createPublishFileTool(
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(required = true)
+                targets.putWorkspaceProperty(this)
+                targets.putPathProperty(this)
             },
-            required = listOf("path"),
+            required = targets.required("path"),
         )
     },
-    needsApproval = { needsApproval("workspace_publish_file") },
-    execute = {
-        val path = it.jsonObject.absolutePath("path")
-        val published = workspaceRepository.publishFileInRootfs(workspaceId, path)
+    needsApproval = { targets.needsApproval("workspace_publish_file", it) },
+    execute = targets.execute { workspace, params ->
+        val path = params.absolutePath("path")
+        val published = workspaceRepository.publishFileInRootfs(workspace.id, path)
         // v288：图片直显。以前一律只产出 Document（文件卡片），图片文件也只能看到一张卡片。
         // 现在图片额外产出一个 Image 部件（工具卡片里的缩略图，点开放大），
         // 并把本地地址回给模型 —— 不回地址的话模型只能靠手工推算宿主机路径，极易算错成空白。
@@ -361,20 +492,26 @@ private fun guessWorkspaceMime(fileName: String): String = when (fileName.substr
     else -> "application/octet-stream"
 }
 
+private val BoundWorkspace.shellCwd: String?
+    get() = cwd?.let(layout::relativeToWorkspace)
+
 private fun createShellTool(
-    workspaceId: String,
-    needsApproval: (String) -> Boolean,
+    targets: WorkspaceTargets,
     workspaceRepository: WorkspaceRepository,
-    defaultCwd: String? = null,
     defaultTimeoutSeconds: Int = 0,
     background: BackgroundShell? = null,
 ) = Tool(
     name = "workspace_shell",
     description = buildString {
-        append("Run a shell command in the assistant's bound workspace Rootfs. The workspace files area is mounted at /workspace. ")
-        append("Use cwd for a path relative to the workspace files root. ")
-        if (!defaultCwd.isNullOrBlank()) {
-            append("Defaults to '$defaultCwd'. ")
+        if (targets.selectable) {
+            append("Run a shell command in the workspace selected with the workspace parameter. ")
+            append("Use cwd for a path relative to that workspace's directory. ")
+        } else {
+            val workspace = targets.workspaces.single()
+            val defaultCwd = workspace.shellCwd
+            append("Run a shell command in the assistant's bound workspace. The workspace directory is ${workspace.layout.workspaceDir}. ")
+            append("Use cwd for a path relative to the workspace files root. ")
+            if (!defaultCwd.isNullOrBlank()) append("Defaults to '$defaultCwd'. ")
         }
         if (background != null) {
             append(
@@ -382,11 +519,12 @@ private fun createShellTool(
                     "processes left running with `&` are killed when the command returns. "
             )
         }
-        append("Requires Rootfs to be installed and ready.")
-    },
+        if (targets.workspaces.singleOrNull()?.entity?.isRemote() == false) append("Requires Rootfs to be installed and ready.")
+    }.trim(),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
+                targets.putWorkspaceProperty(this)
                 put("command", buildJsonObject {
                     put("type", "string")
                     put("description", "Shell command to run")
@@ -400,13 +538,15 @@ private fun createShellTool(
                     )
                 })
                 put("cwd", buildJsonObject {
+                    val defaultCwd = targets.workspaces.singleOrNull()?.shellCwd
                     put("type", "string")
                     put(
                         "description",
-                        if (!defaultCwd.isNullOrBlank()) {
-                            "Working directory relative to the workspace files root. Defaults to '$defaultCwd'."
-                        } else {
-                            "Working directory relative to the workspace files root. Defaults to root."
+                        when {
+                            targets.selectable -> "Working directory relative to the selected workspace's directory. " +
+                                "Defaults to that workspace's current working directory."
+                            !defaultCwd.isNullOrBlank() -> "Working directory relative to the workspace files root. Defaults to '$defaultCwd'."
+                            else -> "Working directory relative to the workspace files root. Defaults to root."
                         }
                     )
                 })
@@ -431,22 +571,27 @@ private fun createShellTool(
                             "description",
                             "Start the command in the background and return a task id immediately instead of waiting for it. " +
                                 "You will be notified with its exit code and the last lines of its output when it finishes, so do not poll it. " +
-                                "Use workspace_shell_output to check on it earlier and workspace_shell_kill to stop it. Defaults to false."
+                                "Use workspace_shell_output to check on it earlier and workspace_shell_kill to stop it. Defaults to false." +
+                                if (targets.selectable) {
+                                    " Only supported in: ${targets.workspaces.filter { it.entity.capabilities().backgroundShell }.joinToString { it.label }}."
+                                } else ""
                         )
                     })
                 }
             },
-            required = listOf("command"),
+            required = targets.required("command"),
         )
     },
-    needsApproval = { needsApproval("workspace_shell") },
-    execute = {
-        val params = it.jsonObject
+    needsApproval = { targets.needsApproval("workspace_shell", it) },
+    execute = targets.execute { workspace, params ->
+        val workspaceId = workspace.id
         val command = params.string("command") ?: error("command is required")
-        val cwd = (params.string("cwd") ?: defaultCwd.orEmpty())
-            .removePrefix("/workspace/").removePrefix("/workspace")
+        val cwd = params.string("cwd")?.let(workspace.layout::relativeToWorkspace) ?: workspace.shellCwd.orEmpty()
         val runInBackground = params.string("run_in_background")?.toBooleanStrictOrNull() ?: false
-        val output = if (runInBackground && background != null) {
+        val output = if (runInBackground) {
+            require(background != null && workspace.entity.capabilities().backgroundShell) {
+                "run_in_background is not supported in workspace \"${workspace.label}\""
+            }
             background.manager.start(background.conversationId, workspaceId, command, cwd).toJson()
         } else {
             val timeoutSeconds = params.string("timeout")?.toLongOrNull()?.also {
@@ -593,14 +738,17 @@ private suspend fun WorkspaceRepository.readImageInRootfs(
 }
 
 private suspend fun WorkspaceRepository.writeTextInRootfs(
-    workspaceId: String,
+    workspace: BoundWorkspace,
     path: String,
     text: String,
     overwrite: Boolean,
 ): WorkspaceFileEntry {
+    // 沙箱由后端上传临时文件后覆盖；本地仍通过 executeCommand 保留原有加速与取消路径。
+    if (workspace.entity.isSandbox()) return writeAbsoluteText(workspace.id, path, text, overwrite)
+    require(!workspace.entity.isRemote()) { "Direct file writes are not supported in ${workspace.label}" }
     val pathArg = path.shellQuote()
     val result = runRootfsCommand(
-        workspaceId = workspaceId,
+        workspaceId = workspace.id,
         action = "Write file",
         command = """
             if [ -e $pathArg ] && [ ${(!overwrite).shellFlag()} = 1 ]; then
@@ -611,8 +759,8 @@ private suspend fun WorkspaceRepository.writeTextInRootfs(
               printf '%s\n' ${"Path is not a file: $path".shellQuote()} >&2
               exit 1
             fi
-            parent=${'$'}(dirname -- $pathArg) || exit 1
-            mkdir -p -- "${'$'}parent" || exit 1
+            parent=${path.substringBeforeLast('/').ifEmpty { "/" }.shellQuote()}
+            [ -d "${'$'}parent" ] || mkdir -p -- "${'$'}parent" || exit 1
             cat > $pathArg || exit 1
             ${statEntryCommand(path)}
         """.trimIndent(),
@@ -650,8 +798,9 @@ private fun statEntryCommand(path: String): String {
     val pathArg = path.shellQuote()
     return """
         if [ -d $pathArg ]; then entry_type=d; else entry_type=f; fi
-        entry_size=${'$'}(stat -c '%s' -- $pathArg) || exit 1
-        entry_mtime=${'$'}(stat -c '%Y' -- $pathArg) || exit 1
+        entry_meta=${'$'}(stat -c '%s %Y' -- $pathArg) || exit 1
+        entry_size=${'$'}{entry_meta%% *}
+        entry_mtime=${'$'}{entry_meta#* }
         printf '%s\0%s\0%s\0%s\0' "${'$'}entry_type" "${'$'}entry_size" "${'$'}entry_mtime" $pathArg
     """.trimIndent()
 }
@@ -677,7 +826,7 @@ private fun String.parseRootfsEntries(): List<WorkspaceFileEntry> {
     }
 }
 
-private fun kotlinx.serialization.json.JsonObject.absolutePath(name: String): String {
+internal fun kotlinx.serialization.json.JsonObject.absolutePath(name: String): String {
     val path = string(name)?.replace('\\', '/')?.trim() ?: error("$name is required")
     require(path.isNotBlank()) { "$name is required" }
     require(path.startsWith("/")) { "$name must be an absolute path inside Rootfs" }
@@ -685,20 +834,12 @@ private fun kotlinx.serialization.json.JsonObject.absolutePath(name: String): St
     return path
 }
 
-// 免强制审批的可写安全区: 工作区文件目录、临时目录和技能目录
-private val WRITABLE_ROOT_PREFIXES = listOf("/workspace", "/tmp", "/skills")
-
-private fun kotlinx.serialization.json.JsonElement.pathOutsideWritableRoots(name: String): Boolean =
+// 免强制审批的可写安全区由目标后端给出。含上级目录的路径不能仅凭前缀放行。
+private fun JsonElement.pathOutsideWritableRoots(layout: WorkspaceLayout, name: String): Boolean =
     runCatching {
-        jsonObject.absolutePath(name).isOutsideWritableRoots()
+        val path = jsonObject.absolutePath(name)
+        !layout.isWritable(path) || ".." in path.split('/')
     }.getOrDefault(true)
-
-private fun String.isOutsideWritableRoots(): Boolean {
-    val normalized = trimEnd('/').ifBlank { "/" }
-    return WRITABLE_ROOT_PREFIXES.none { prefix ->
-        normalized == prefix || normalized.startsWith("$prefix/")
-    }
-}
 
 private fun String.rootfsName(): String =
     trimEnd('/').substringAfterLast('/').ifBlank { "/" }
@@ -707,20 +848,6 @@ private fun String.shellQuote(): String =
     "'" + replace("'", "'\"'\"'") + "'"
 
 private fun Boolean.shellFlag(): Int = if (this) 1 else 0
-
-private fun JsonObjectBuilder.putPathProperty(required: Boolean) {
-    put("path", buildJsonObject {
-        put("type", "string")
-        put(
-            "description",
-            if (required) {
-                "Absolute path inside Rootfs. Use /workspace for the workspace files area."
-            } else {
-                "Optional absolute path inside Rootfs. Use /workspace for the workspace files area."
-            }
-        )
-    })
-}
 
 private fun WorkspaceFileEntry.toJson() = buildJsonObject {
     put("path", path)

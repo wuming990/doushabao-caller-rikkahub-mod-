@@ -60,8 +60,15 @@ class V1015SourceGuardTest {
         val real = V1015SourceGuard.source(
             "app/src/main/java/me/rerere/rikkahub/ui/pages/extensions/workspace/WorkspaceDetailVM.kt"
         )
+        // Keep the original nested-template shape after upstream moved the text into resources.
+        val fixture = "failures += \"\${entry.name}：\${error.message ?: \"导出失败\"}\"\n" +
+            "// 只清理本次创建但未完整写入的文件。\nDocumentsContract.deleteDocument(resolver, it)"
+        val parsed = V1015SourceGuard.codeOnly(fixture)
+        assertTrue(parsed.contains("导出失败") && parsed.contains("failures += "))
+        assertFalse(parsed.contains("只清理本次创建但未完整写入的文件"))
+        assertTrue(parsed.contains("DocumentsContract.deleteDocument(resolver, it)"))
         val realCode = V1015SourceGuard.codeOnly(real)
-        assertTrue("真实文件里模板嵌套字符串被误剥", realCode.contains("导出失败"))
+        assertTrue("新版故障说明不得丢失", realCode.contains("error.toWorkspaceError(R.string.workspace_detail_export_failed)"))
         assertTrue("真实文件里失败分支的真代码被抹掉", realCode.contains("failures += "))
         assertFalse("真实文件第 81 行的注释没被剥掉", realCode.contains("只清理本次创建但未完整写入的文件"))
         assertTrue(

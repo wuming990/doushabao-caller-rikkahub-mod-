@@ -168,6 +168,11 @@ internal class AccountCacheRoute(
     @Synchronized fun begin(preview: Boolean = false): CacheAttempt? =
         if (state.enabled) CacheAttempt(this, revision, preview, state) else null
 
+    // v1080: asynchronous Codex status checks must respect manual selection and login replacement.
+    @Synchronized internal fun inRevision(attempt: CacheAttempt) = state.enabled && attempt.revision === revision
+    @Synchronized internal fun owns(attempt: CacheAttempt) = inRevision(attempt) && !attempt.preview &&
+        attempt.owner?.retired == false && attempt.generation === generation
+
     @Synchronized internal fun pick(attempt: CacheAttempt, ids: List<String>, defer: Boolean,
         available: (Int) -> Boolean, livePreflight: Boolean = false): Int? {
         // Only a fresh read under the Codex repository's lock may rebind an UNISSUED

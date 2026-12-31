@@ -65,22 +65,33 @@ class WorkspaceFileSystem(
         return target.toEntry(root)
     }
 
+    fun createDirectory(root: File, path: String): WorkspaceFileEntry {
+        val dir = resolvePath(root, path)
+        if (dir.exists()) throw WorkspacePathExistsException(path)
+        require(dir.mkdir()) { "Failed to create directory: $path" }
+        return dir.toEntry(root)
+    }
+
     private fun resolveConflict(file: File): File {
         val stem = file.nameWithoutExtension
         val ext = file.extension.let { if (it.isNotEmpty()) ".$it" else "" }
         var n = 1
         var candidate: File
-        do { candidate = File(file.parentFile, "$stem ($n)$ext"); n++ } while (candidate.exists())
+        do {
+            candidate = File(file.parentFile, "$stem ($n)$ext")
+            n++
+        } while (candidate.exists())
         return candidate
     }
 
     fun delete(root: File, path: String, recursive: Boolean = false): Boolean {
         require(path.isNotBlank() && path != ".") { "Refusing to delete workspace root" }
-        val file = resolvePath(root, path)
+        val file = workspaceMutationEntry(root, path)
+        if (Files.isSymbolicLink(file.toPath())) return file.delete()
         if (!file.exists()) return false
         return if (file.isDirectory) {
             require(recursive) { "Directory delete requires recursive = true" }
-            file.deleteRecursively()
+            file.deleteRecursivelyNoFollow()
         } else {
             file.delete()
         }
@@ -88,16 +99,16 @@ class WorkspaceFileSystem(
 
     fun move(root: File, source: String, target: String, overwrite: Boolean = false): WorkspaceFileEntry {
         require(source.isNotBlank() && source != ".") { "Refusing to move workspace root" }
-        val sourceFile = resolvePath(root, source)
-        val targetFile = resolvePath(root, target)
-        require(sourceFile.exists()) { "Source does not exist: $source" }
-        if (targetFile.exists()) {
+        val sourceFile = workspaceMutationEntry(root, source)
+        val targetFile = workspaceMutationEntry(root, target)
+        require(Files.exists(sourceFile.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) { "Source does not exist: $source" }
+        if (sourceFile == targetFile && overwrite) return sourceFile.toEntry(root)
+        require(!sourceFile.toPath().startsWith(targetFile.toPath()) && !targetFile.toPath().startsWith(sourceFile.toPath())) {
+            "Source and target overlap"
+        }
+        if (Files.exists(targetFile.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             require(overwrite) { "Target already exists: $target" }
-            if (targetFile.isDirectory) {
-                targetFile.deleteRecursively()
-            } else {
-                targetFile.delete()
-            }
+            check(targetFile.deleteRecursivelyNoFollow()) { "Failed to remove target: $target" }
         }
         targetFile.parentFile?.mkdirs()
         require(sourceFile.renameTo(targetFile)) {
@@ -310,4 +321,24 @@ class WorkspaceFileSystem(
 
     private fun Path.relativeToString(): String =
         joinToString("/") { it.name }
+}
+
+// v1096: for removal and replacement, resolve the containing directory, not the entry.
+// canonicalFile on the final component turns a request to remove a link into a request
+// to recursively erase the directory it points to. Never allow the area root as a child.
+fun workspaceMutationEntry(root: File, path: String): File {
+    // Android's files/ and linux/ have a workspace directory immediately above them.
+    require(!Files.isSymbolicLink(root.toPath()) && root.parentFile?.let { Files.isSymbolicLink(it.toPath()) } != true) {
+        "Invalid workspace area"
+    }
+    val name = path.trim('/')
+    require(name.isNotEmpty() && '\u0000' !in name)
+    val base = root.canonicalFile
+    val entry = File(base, name)
+    require(entry.name !in listOf("", ".", "..")) { "Invalid entry name" }
+    val rawParent = requireNotNull(entry.parentFile)
+    val parent = rawParent.canonicalFile
+    require(rawParent.toPath().normalize() == parent.toPath()) { "Cannot remove through an alias" }
+    require(parent.toPath().startsWith(base.toPath())) { "Path escapes workspace root" }
+    return File(parent, entry.name)
 }

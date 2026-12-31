@@ -2,14 +2,20 @@ package me.rerere.rikkahub.data.ai.transformers
 
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkahub.data.ai.tools.BoundWorkspace
+import me.rerere.rikkahub.data.ai.tools.readWorkspaceText
+import me.rerere.rikkahub.data.ai.tools.readyWorkspacesOf
+import me.rerere.rikkahub.data.model.SandboxWorkspaceSettings
+import me.rerere.rikkahub.data.repository.BoundWorkspace as WorkspaceBinding
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
-import me.rerere.workspace.WorkspaceLayout
+import me.rerere.workspace.WorkspaceBackend
 import me.rerere.workspace.WorkspaceManager
-import me.rerere.workspace.WorkspaceShellStatus
 import java.io.ByteArrayOutputStream
 import java.nio.file.Paths
 import java.util.concurrent.ConcurrentHashMap
@@ -28,6 +34,8 @@ import java.util.concurrent.ConcurrentHashMap
  * 与 v231 的「改成用户消息注入」分支，回到「只有一种口径、只追加到系统提示词」
  * 的原始形态。（这两个分支的参数名不再出现在本文件里 —— 移除门禁按字面扫描。）
  */
+// v1094: additional remote targets append their own labeled instructions. Merely
+// describing a cloud sandbox never starts it. The original local rules above still apply.
 class WorkspaceReminderTransformer(
     private val workspaceRepository: WorkspaceRepository,
 ) : InputMessageTransformer {
@@ -37,30 +45,45 @@ class WorkspaceReminderTransformer(
         ctx: TransformerContext,
         messages: List<UIMessage>,
     ): List<UIMessage> {
-        val workspaceId = ctx.assistant.workspaceId?.toString() ?: return messages
-        val workspace = workspaceRepository.getById(workspaceId) ?: return messages
-        // 与 ChatToolFactory.createWorkspaceToolsIfReady 保持一致: 仅在 shell 就绪时注入
-        if (workspace.shellStatus != WorkspaceShellStatus.READY.name) return messages
-        val layout = workspaceRepository.layout(workspaceId) ?: return messages
-
-        val prompt = if (workspace.isSsh()) {
-            val environment = remoteEnvironments.get(workspaceId, workspace.sshConfig) {
-                // shell 探测需要连接, 失败时不再读发行版, 以免再等一次超时
-                RemoteEnvironment(shell = workspaceRepository.shell(workspaceId), distro = readDistroName(workspaceId))
-            }.getOrElse { e ->
-                Log.w("WorkspaceReminder", "Workspace unreachable: $workspaceId", e)
-                return messages.withPrompt(buildUnreachablePrompt(workspace, layout, e))
-            }
-            buildSshWorkspacePrompt(workspace, layout, environment.shell, environment.distro, ctx.workspaceCwd)
-        } else {
-            buildWorkspacePrompt(
-                workspace = workspace,
-                shell = workspaceRepository.shell(workspaceId),
-                distro = readDistroName(workspaceId),
-                cwd = ctx.workspaceCwd,
-            ) + buildAgentsPrompt(workspaceId, ctx.workspaceCwd)
+        val workspaces = workspaceRepository.readyWorkspacesOf(ctx.assistant, ctx.workspaceCwd)
+        if (workspaces.isEmpty()) return messages
+        // 远程工作区首次探测要等连接，并行进行，按绑定顺序拼接。
+        val prompts = coroutineScope {
+            workspaces.map { workspace ->
+                val name = if (workspaces.size > 1) workspace.label else workspace.entity.name
+                // 界面只在主工作区里找链接指向的文件，不能将首个就绪目标当成主工作区。
+                val primary = workspace.id == ctx.assistant.workspaceId?.toString()
+                async(WorkspaceBinding(workspace.entity)) { buildPrompt(workspace, name, primary) }
+            }.awaitAll()
         }
-        return messages.withPrompt(prompt)
+        val overview = if (workspaces.size > 1) listOf(buildOverviewPrompt(workspaces)) else emptyList()
+        return messages.withPrompt((overview + prompts).joinToString("\n\n"))
+    }
+
+    private suspend fun buildPrompt(workspace: BoundWorkspace, name: String, primary: Boolean): String {
+        val id = workspace.id
+        if (workspace.entity.isSandbox()) return buildSandboxWorkspacePrompt(workspace, name, primary)
+        if (!workspace.entity.isRemote()) {
+            // v1082: one live row and backend per pass, including AGENTS and distro probes. Never
+            // cache mutable file contents by length/mtime: an editor may preserve both.
+            return workspaceRepository.localSnapshot(workspace.entity) { local ->
+                val distro = OS_RELEASE_PATHS.firstNotNullOfOrNull { path ->
+                    local.smallText(path, MAX_OS_RELEASE_BYTES)?.let(::parseOsReleaseName)
+                }
+                buildWorkspacePrompt(workspace, name, primary, local.shell(), distro) +
+                    buildAgentsPrompt(local, workspace.cwd)
+            }
+        }
+        return remoteEnvironments.get(id, workspace.entity.sshConfig) {
+            // shell 探测需要连接, 失败时不再读发行版, 以免再等一次超时
+            RemoteEnvironment(shell = workspaceRepository.shell(id), distro = readDistroName(id))
+        }.fold(
+            onSuccess = { buildSshWorkspacePrompt(workspace, name, primary, it.shell, it.distro) },
+            onFailure = { e ->
+                Log.w("WorkspaceReminder", "Workspace unreachable: $id", e)
+                buildUnreachablePrompt(workspace, name, e)
+            },
+        )
     }
 
     // 追加到第一条 system 消息; 若不存在则插入一条
@@ -77,7 +100,17 @@ class WorkspaceReminderTransformer(
         }
     }
 
-    private suspend fun buildAgentsPrompt(workspaceId: String, cwd: String?): String {
+    private fun WorkspaceBackend.smallText(path: String, max: Long): String? = try {
+        localAbsoluteFile(path)?.takeIf { it.isFile }?.readWorkspaceText(max)?.takeIf { it.isNotBlank() }
+    } catch (e: InterruptedException) {
+        throw e
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null // Missing, oversized or changing instructions are probed anew on the next request.
+    }
+
+    private fun buildAgentsPrompt(local: WorkspaceBackend, cwd: String?): String {
         // ProotShellRunner 将 HOME 固定为 /root；相对 PWD 按 /workspace 解析。
         val workingDirectory = Paths.get(WorkspaceManager.ROOTFS_WORKSPACE_DIR)
             .resolve(cwd?.takeIf { it.isNotBlank() } ?: ".")
@@ -88,7 +121,7 @@ class WorkspaceReminderTransformer(
             workingDirectory.resolve("AGENTS.md").toString(),
         )
         val instructions = paths.mapNotNull { path ->
-            readRootfsText(workspaceId, path, MAX_AGENTS_BYTES)?.let { path to it }
+            local.smallText(path, MAX_AGENTS_BYTES)?.let { path to it }
         }
         if (instructions.isEmpty()) return ""
         return buildString {
@@ -175,15 +208,34 @@ internal class RemoteEnvironmentCache(
     }
 }
 
+internal fun buildOverviewPrompt(workspaces: List<BoundWorkspace>): String = buildString {
+    val names = workspaces.joinToString { "\"${it.label}\"" }
+    appendLine("<workspaces>")
+    appendLine(
+        "You have access to ${workspaces.size} workspaces: $names. Each one is described in its own <workspace> section below."
+    )
+    appendLine(
+        "- Set the `workspace` parameter of the workspace tools to the identifier of the workspace to operate in, exactly as written above including the `#` suffix. The part before the suffix is the name the user knows it by. Choose the one that fits the task, and use several in the same task when it helps."
+    )
+    appendLine(
+        "- Workspaces are separate environments: files, paths, installed software and running processes in one do not exist in the others."
+    )
+    appendLine(
+        "- If it is unclear which workspace the user means and the choice matters, ask before changing anything."
+    )
+    append("</workspaces>")
+}
+
 private fun buildWorkspacePrompt(
-    workspace: WorkspaceEntity,
+    workspace: BoundWorkspace,
+    name: String,
+    primary: Boolean,
     shell: String,
     distro: String?,
-    cwd: String? = null,
 ): String = buildString {
     appendLine("<workspace>")
     appendLine(
-        "You have access to a persistent Linux workspace named \"${workspace.name}\", running in a sandboxed proot rootfs environment."
+        "You have access to a persistent Linux workspace named \"$name\", running in a sandboxed proot rootfs environment."
     )
     appendLine(
         "- The workspace files area is mounted at `/workspace`. Use it as your working directory; files written there persist across turns of this conversation."
@@ -203,15 +255,14 @@ private fun buildWorkspacePrompt(
         "  - `workspace_write_file` / `workspace_edit_file`: create files, or make precise edits to existing files."
     )
     appendLine("  - `workspace_shell`: run shell commands (the files area is mounted at /workspace).")
-    appendLine(
-        "  - `workspace_shell_output` / `workspace_shell_kill`: read the output of, or stop, a command started with `run_in_background`."
-    )
-    appendLine(
-        "- Start long-running commands such as dev servers, watchers or long builds with `run_in_background` instead of appending `&`: processes left running with `&` are killed when the shell call returns. When a background command finishes you are notified with its exit code and the last lines of its output, so do not poll it; keep working on anything that does not depend on it, or end your reply if there is nothing else to do."
-    )
+    appendLine("  - `workspace_publish_file`: attach a deliverable to the conversation for the user to open, export or share.")
     appendLine(
         "- Prefer `workspace_shell` for tasks that standard Unix tools handle well, and prefer `workspace_edit_file` for targeted edits over rewriting whole files."
     )
+    appendLine(
+        "- Processes left running with `&` are killed when the shell call returns. Only use `run_in_background` if the shell tool explicitly offers it."
+    )
+    appendLine(fileLinksLine("/workspace", canOpen = primary, showsImages = true))
     appendLine(
         "- The skills directory is mounted at `/skills`. Each skill is a subdirectory `/skills/<skill-name>/` containing a `SKILL.md` (with `name` and `description` frontmatter) plus any supporting files. Read a skill's `SKILL.md` before using it, and follow its instructions."
     )
@@ -221,6 +272,7 @@ private fun buildWorkspacePrompt(
     appendLine(
         "- Files the user uploaded are mounted at `/upload`. Treat `/upload` as READ-ONLY: read uploaded files from `/upload/<file-name>`, but never modify, overwrite, or delete anything there. If you need to change an uploaded file, copy it into `/workspace` first and edit the copy."
     )
+    val cwd = workspace.cwd
     if (!cwd.isNullOrBlank()) {
         appendLine(
             "- Current working directory: `$cwd`. Use this as the default context for file operations and shell commands."
@@ -230,16 +282,17 @@ private fun buildWorkspacePrompt(
 }
 
 private fun buildSshWorkspacePrompt(
-    workspace: WorkspaceEntity,
-    layout: WorkspaceLayout,
+    workspace: BoundWorkspace,
+    name: String,
+    primary: Boolean,
     shell: String,
     distro: String?,
-    cwd: String?,
 ): String = buildString {
-    val address = workspace.sshSettings()?.let { "${it.username}@${it.host}" } ?: "the remote host"
+    val layout = workspace.layout
+    val address = workspace.entity.sshSettings()?.let { "${it.username}@${it.host}" } ?: "the remote host"
     appendLine("<workspace>")
     appendLine(
-        "You have access to a persistent remote workspace named \"${workspace.name}\" on a real machine, reached over SSH as `$address`."
+        "You have access to a persistent remote workspace named \"$name\" on a real machine, reached over SSH as `$address`."
     )
     appendLine(
         "- The workspace directory is `${layout.workspaceDir}`. Use it as your working directory; files written there persist across turns of this conversation."
@@ -257,9 +310,12 @@ private fun buildSshWorkspacePrompt(
     appendLine("- Available tools:")
     appendLine("  - `workspace_read_file`: read file contents.")
     appendLine("  - `workspace_shell`: run shell commands on the remote machine (defaults to the workspace directory).")
+    appendLine("  - `workspace_publish_file`: attach a remote deliverable to the conversation for the user to open, export or share.")
     appendLine(
         "- There are no file write or edit tools in this workspace. Create and modify files with `workspace_shell`, for example a quoted heredoc (`cat > file <<'EOF'`) for new content, or `sed`, `patch` or a short script for targeted edits. Prefer targeted edits over rewriting whole files."
     )
+    appendLine(fileLinksLine(layout.workspaceDir, canOpen = primary, showsImages = false))
+    val cwd = workspace.cwd
     if (!cwd.isNullOrBlank()) {
         appendLine(
             "- Current working directory: `$cwd`. Use this as the default context for file operations and shell commands."
@@ -268,17 +324,89 @@ private fun buildSshWorkspacePrompt(
     append("</workspace>")
 }
 
-private fun buildUnreachablePrompt(workspace: WorkspaceEntity, layout: WorkspaceLayout, error: Throwable): String =
+private fun buildSandboxWorkspacePrompt(workspace: BoundWorkspace, name: String, primary: Boolean): String = buildString {
+    val dir = workspace.layout.workspaceDir
+    val settings = workspace.entity.sandboxSettings()
+    val keepsFiles = settings?.autoPause ?: true
+    appendLine("<workspace>")
+    appendLine(
+        "You have access to a Linux workspace named \"$name\", running in an isolated cloud sandbox. It is separate from the user's phone and computers, so you can install packages and experiment freely."
+    )
+    appendLine("- The workspace directory is `$dir`. Use it as your working directory.")
+    appendLine(
+        "- All paths passed to workspace tools must be absolute paths inside the sandbox (for example `$dir/notes.md`)."
+    )
+    appendLine(
+        "- The sandbox starts when you first use a workspace tool, so do not call tools just to check on it: the user pays for the time it runs."
+    )
+    appendLine(
+        if (keepsFiles) {
+            "- It is paused after a few idle minutes and resumes on the next call with its files and running processes. While it is paused nothing runs, and servers in it are unreachable."
+        } else {
+            "- It is deleted after a few idle minutes together with all its files. Finish and deliver results in the same turn, and do not rely on files from earlier turns."
+        }
+    )
+    appendLine(
+        "- If a tool reports that the previous sandbox no longer exists, its files are lost. Tell the user, and recreate what is needed."
+    )
+    appendShellLine("/bin/bash")
+    appendLine("- Available tools:")
+    appendLine("  - `workspace_read_file`: read file contents.")
+    appendLine(
+        "  - `workspace_write_file` / `workspace_edit_file`: create files, or make precise edits to existing files."
+    )
+    appendLine("  - `workspace_shell`: run shell commands (defaults to the workspace directory).")
+    appendLine(
+        "- To keep a long-running process alive, redirect its output and detach it (`nohup cmd > out.log 2>&1 &`); without the redirection the call waits until it times out."
+    )
+    appendLine(fileLinksLine(dir, canOpen = primary, showsImages = false))
+    settings?.let { appendLine(sandboxPortsLine(it)) }
+    val cwd = workspace.cwd
+    if (!cwd.isNullOrBlank()) {
+        appendLine(
+            "- Current working directory: `$cwd`. Use this as the default context for file operations and shell commands."
+        )
+    }
+    append("</workspace>")
+}
+
+/** 只有主工作区可以直接打开路径链接；远程图片没有宿主机文件，不能用路径内联显示。 */
+internal fun fileLinksLine(dir: String, canOpen: Boolean, showsImages: Boolean): String {
+    if (!canOpen) {
+        return "- The user cannot open links to files in this workspace, so do not write any. Mention the file path as plain text instead."
+    }
+    val images = if (showsImages) {
+        "Show images inline with `![description]($dir/chart.png)`."
+    } else {
+        "Images in this workspace cannot be shown inline by path, so link to them as well."
+    }
+    return "- To reference a workspace file, link to it in your reply with its absolute path, for example `[report.html]($dir/report.html)`. " +
+        "The user can tap the link to open the file. " +
+        "Put paths that contain spaces in angle brackets: `[my report](<$dir/my report.html>)`. $images"
+}
+
+internal fun sandboxPortsLine(settings: SandboxWorkspaceSettings): String = if (settings.publicAccess) {
+    "- A server listening on a port in the sandbox can be opened at `https://<port>-<sandbox host>`. " +
+        "Get the host with `echo \$SANDBOX_HOST`, make the server listen on 0.0.0.0, and give the user the complete link. " +
+        "Anyone who has the link can open it, so never serve secrets or an unprotected admin interface. " +
+        "The link stops working about ${settings.idleMinutes} minutes after your last tool call, because visits do not keep the sandbox running. Tell the user this."
+} else {
+    "- Servers in the sandbox cannot be reached from outside it, so do not give the user links to them. " +
+        "If the user wants to open one, tell them to turn on public port access in the settings of this workspace. " +
+        "An existing sandbox has to be reset first, which deletes its files."
+}
+
+private fun buildUnreachablePrompt(workspace: BoundWorkspace, name: String, error: Throwable): String =
     buildString {
-        val address = workspace.sshSettings()?.let { "${it.username}@${it.host}" }
+        val address = workspace.entity.sshSettings()?.let { "${it.username}@${it.host}" }
         appendLine("<workspace>")
         appendLine(
-            "You are bound to a workspace named \"${workspace.name}\"" +
+            "You are bound to a workspace named \"$name\"" +
                 (address?.let { " on `$it`" } ?: "") +
-                " with directory `${layout.workspaceDir}`, but it is currently unreachable: ${error.message}"
+                " with directory `${workspace.layout.workspaceDir}`, but it is currently unreachable: ${error.message}"
         )
         appendLine(
-            "- Workspace tools will fail until the connection is restored. If the user asks you to work in the workspace, tell them it is unreachable."
+            "- Workspace tools will fail in it until the connection is restored. If the user asks you to work in this workspace, tell them it is unreachable."
         )
         append("</workspace>")
     }

@@ -51,7 +51,8 @@ data class Assistant(
      * 默认 true，所以升级后行为与旧版（只看全局开关）完全一致，不会有助手突然少了子代理。
      */
     val enableAgentTools: Boolean = true,
-    val workspaceId: Uuid? = null,
+    val workspaceId: Uuid? = null, // 主工作区，会话的工作目录属于它
+    val extraWorkspaceIds: Set<Uuid> = emptySet(), // 附加工作区，只能是远程的
     val background: String? = null, // 聊天页背景图地址(本地文件 URI 或网络 URL), 为 null 时无背景
     val backgroundOpacity: Float = 1.0f, // 背景图不透明度(0~1)
     val useGradientBackground: Boolean = false, // 开启后聊天页使用动态渐变背景

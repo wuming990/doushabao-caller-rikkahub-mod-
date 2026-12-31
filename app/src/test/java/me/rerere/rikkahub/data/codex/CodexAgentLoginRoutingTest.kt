@@ -52,7 +52,7 @@ class CodexAgentLoginRoutingTest {
         generate(); assertTrue(runCatching { stream(child) }.isFailure)
         assertEquals(3, requestCount)
         stream(); generate(child)
-        assertRoutes("a", "b", "b", "c", "c")
+        assertRoutes("a", "b", "b", "b", "b")
     }
 
     @Test fun cacheModeUsesTheDisplayedLoginAcrossWholeAndStreamingCallsAndAgents() = withFixture {
@@ -73,10 +73,10 @@ class CodexAgentLoginRoutingTest {
         repository.cacheRoute.setEnabled(false)
         stream(child); stream()
         assertRoutesWithOrdinaryCalls(listOf("a" to "a", "c" to "c", "c" to "c", "c" to "c",
-            "b" to "b", "b" to "b", "a" to "a", null to "b"))
+            "b" to "b", "b" to "b", "a" to "a", "b" to "b"))
     }
 
-    @Test fun upstreamErrorDoesNotResubmitAndChangesTheNextLoginOnce() = withFixture(beforeReply = {
+    @Test fun isolatedErrorsDoNotResubmitOrChangeTheNextLogin() = withFixture(beforeReply = {
         if (requestCount == 2 || requestCount == 4) throw IOException("synthetic failure")
     }) {
         repository.cacheRoute.setEnabled(true)
@@ -88,7 +88,7 @@ class CodexAgentLoginRoutingTest {
         assertTrue(runCatching { generate() }.isFailure)
         assertEquals(4, requestCount)
         generate(meter);stream()
-        assertRoutes("a", "a", "b", "b", "c", "c")
+        assertRoutes("a", "a", "a", "a", "a", "a")
     }
 
     @Test fun previousLoginWithRestoredQuotaDoesNotStealTheCurrentOne() = withFixture {
@@ -144,9 +144,11 @@ class CodexAgentLoginRoutingTest {
         generate(meter)
         generate()
         stream()
+        // v1093: the following comment describes the old behavior only. A first POST now must
+        // include the login matching its workspace; this still advances the cursor exactly once.
         // The intercepted status is 200 before any auth challenge. Unmarked first requests
         // retain v1057's exact physical headers (including its empty bearer) and advance the cursor.
-        assertRoutesWithOrdinaryCalls(listOf("a" to "a", null to "b", "a" to "a", null to "c", null to "a"))
+        assertRoutesWithOrdinaryCalls(listOf("a" to "a", "b" to "b", "a" to "a", "c" to "c", "a" to "a"))
     }
 
     @Test fun `no available account fails without sending another request`() = withFixture {
@@ -273,6 +275,10 @@ class CodexAgentLoginRoutingTest {
                 request.body?.writeTo(body)
                 runCatching { Json.parseToJsonElement(body.readUtf8()).jsonObject["prompt_cache_key"] }.getOrNull()
             } else null
+            // v1080: distinguish an empty, read-only quota check from a model replay.
+            if (request.method == "GET" && request.url.encodedPath.endsWith("/wham/usage") && request.body == null) {
+                throw IOException("quota service offline")
+            }
             sent += SentRequest(
                 authorization = request.headers.values("Authorization"),
                 workspace = request.headers.values("ChatGPT-Account-ID"),

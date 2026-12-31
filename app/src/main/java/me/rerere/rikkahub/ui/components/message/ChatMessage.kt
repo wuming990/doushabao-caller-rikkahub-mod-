@@ -28,6 +28,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import me.rerere.rikkahub.service.LiveTools
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -44,6 +47,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.LinkAnnotation
@@ -92,6 +96,7 @@ import me.rerere.rikkahub.ui.components.ui.Favicon
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.modifier.shimmer
 import me.rerere.rikkahub.ui.context.LocalSettings
+import me.rerere.rikkahub.ui.context.LocalWorkspaceId
 import me.rerere.rikkahub.ui.theme.LocalChatFontFamily
 import me.rerere.rikkahub.ui.theme.rememberChatFontFamily
 import me.rerere.rikkahub.ui.theme.extendColors
@@ -123,6 +128,9 @@ fun ChatMessage(
     onClearTranslation: (UIMessage) -> Unit = {},
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
+    toolConversation: kotlin.uuid.Uuid? = null,
+    firstMessage: Boolean = false,
+    onQuote: ((String) -> Unit)? = null,
 ) {
     val message = node.messages[node.selectIndex]
     // v1019：官方 3.1.1 的检查点卡片（分隔线 + 可折叠摘要 + 编辑/删除入口）。
@@ -131,6 +139,7 @@ fun ChatMessage(
     if (message.isContextCheckpoint) {
         ChatMessageContextCheckpoint(
             message = message,
+            hasEarlierMessages = !firstMessage,
             onEdit = onEdit,
             onDelete = onDelete,
             modifier = modifier,
@@ -187,18 +196,29 @@ fun ChatMessage(
                 )
             }
         }
-        ProvideTextStyle(textStyle) {
-            MessagePartsBlock(
-                assistant = assistant,
-                role = message.role,
-                parts = message.parts,
-                annotations = message.annotations,
-                loading = loading,
-                model = model,
-                onToolApproval = onToolApproval,
-                onToolAnswer = onToolAnswer,
-                onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
-            )
+        val workspaceId = assistant?.workspaceId?.toString()
+        CompositionLocalProvider(
+            LocalTextStyle provides textStyle,
+            LocalWorkspaceId provides workspaceId,
+            LocalUriHandler provides rememberWorkspaceUriHandler(workspaceId),
+        ) {
+            val partsBlock = @Composable {
+                MessagePartsBlock(
+                    assistant = assistant,
+                    role = message.role,
+                    parts = if (toolConversation != null && message.parts.any { it is UIMessagePart.Tool && !it.isExecuted && !it.isPending }) {
+                        val frames by LiveTools.view.collectAsState()
+                        if (frames.containsKey(toolConversation to node.id)) LiveTools.parts(toolConversation, node.id, message) else message.parts
+                    } else message.parts,
+                    annotations = message.annotations,
+                    loading = loading,
+                    model = model,
+                    onToolApproval = onToolApproval,
+                    onToolAnswer = onToolAnswer,
+                    onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
+                )
+            }
+            if (onQuote != null) QuotableContent(onQuote = onQuote, content = partsBlock) else partsBlock()
 
             message.translation?.let { translation ->
                 CollapsibleTranslationText(
@@ -382,9 +402,11 @@ private fun MessagePartsBlock(
                     val pendingStepCount = if (firstPendingStepIndex < 0) 0 else block.steps.size - firstPendingStepIndex
                     val chainOfThoughtStyle = settings.displaySetting.chainOfThoughtStyle
                     val isSingleStep = block.steps.size == 1
-                    val collapsedVisibleCount = when (chainOfThoughtStyle) {
-                        ChainOfThoughtStyle.CARD -> maxOf(COLLAPSED_VISIBLE_STEPS, pendingStepCount)
-                        ChainOfThoughtStyle.TEXT -> if (isSingleStep) 1 else pendingStepCount
+                    val collapsedVisibleCount = when {
+                        // 完全折叠模式只预览最后一步；待操作的步骤由 minVisibleTailCount 兜底。
+                        settings.displaySetting.collapseThinkingCardFully -> 1
+                        chainOfThoughtStyle == ChainOfThoughtStyle.CARD -> maxOf(COLLAPSED_VISIBLE_STEPS, pendingStepCount)
+                        else -> if (isSingleStep) 1 else pendingStepCount
                     }
                     ChainOfThought(
                         modifier = Modifier.animateContentSize(),
@@ -395,15 +417,17 @@ private fun MessagePartsBlock(
                         collapsedSummary = if (isSingleStep && !settings.displaySetting.collapseThinkingCardFully) {
                             null
                         } else {
-                            { ThinkingStepsSummary(steps = block.steps, loading = loading && index == lastGroupedIndex) }
+                            {
+                                ThinkingStepsSummary(
+                                    steps = block.steps,
+                                    loading = loading && index == lastGroupedIndex,
+                                    assistant = assistant,
+                                )
+                            }
                         },
                         fullyCollapsible = settings.displaySetting.collapseThinkingCardFully,
                         previewTail = previewTail,
-                        minVisibleTailCount = if (firstPendingStepIndex >= 0) {
-                            block.steps.size - firstPendingStepIndex
-                        } else {
-                            0
-                        },
+                        minVisibleTailCount = pendingStepCount,
                         cardColors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
                         ),
@@ -424,7 +448,8 @@ private fun MessagePartsBlock(
                                 key(step.tool.toolCallId.ifBlank { step.hashCode().toString() }) {
                                     ChatMessageToolStep(
                                         tool = step.tool,
-                                        loading = loading && !step.tool.isExecuted,
+                                        loading = (loading || step.tool.startedAt != null) && !step.tool.isExecuted,
+                                        assistant = assistant,
                                         onToolApproval = onToolApproval,
                                         onToolAnswer = onToolAnswer,
                                     )
@@ -488,7 +513,9 @@ private fun MessagePartsBlock(
                                         paragraphs.fastForEachIndexed { index, paragraph ->
                                             key(index) {
                                                 Surface(
-                                                    modifier = Modifier.animateContentSize(),
+                                                    modifier = Modifier
+                                                        .then(if (split) Modifier.quotableParagraph(paragraph) else Modifier)
+                                                        .animateContentSize(),
                                                     shape = RoundedCornerShape(16.dp),
                                                     color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
                                                 ) {

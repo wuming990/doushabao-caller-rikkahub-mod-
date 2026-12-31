@@ -49,6 +49,14 @@ class CodexReceiptDeliveryTest {
             val codec=CodexAccountState.serializer();val encoded=legacyJson ?: Json.encodeToString(codec,store.read())
             store.write(Json.decodeFromString(codec,encoded));repo=CodexAccountRepository(store,client,Json);provider=CodexProvider(client,repo,Json,scope)
         }
+        suspend fun awaitReceipts() = withTimeout(10000) {
+            val parent = scope.coroutineContext[Job]!!
+            while (true) {
+                val children = parent.children.toList()
+                if (children.isEmpty()) break
+                children.joinAll()
+            }
+        }
         suspend fun send(m:CodexAgentCache?)=provider.streamText(ProviderSetting.Codex(),listOf(UIMessage.user("test")),TextGenerationParams(model=Model(modelId="test")).withCodexAgentCache(m)).toList()
         override fun close(){server.close();client.dispatcher.cancelAll();accept.join(1000);workers.forEach{it.join(1500)};client.dispatcher.executorService.shutdown();scope.cancel()}
     }
@@ -62,10 +70,55 @@ class CodexReceiptDeliveryTest {
             }.use { f ->
                 f.repo.cacheRoute.setEnabled(true)
                 val err = runCatching { withTimeout(8_000) { f.send(meter) } }.exceptionOrNull()
-                assertEquals(1, f.seen.size)
-                assertTrue(f.seen.single().first.endsWith("/responses"))
+                val calls = f.seen.toList()
+                assertEquals(1, calls.count { it.first.endsWith("/responses") })
+                assertTrue(calls.all { it.first.endsWith("/responses") || it.first == "/backend-api/wham/usage" })
                 assertNotNull(err);assertFalse(err is CancellationException)
             }
+        }
+    }
+
+    @Test fun completeQuotaOnGenerationFailureIsEnoughAndDoesNotProbe(): Unit = runBlocking {
+        val first = AtomicBoolean(true)
+        val enough = "x-codex-primary-used-percent: 12\r\nx-codex-secondary-used-percent: 37\r\n"
+        Fixture { _, _ -> if (first.getAndSet(false)) Reply(429,"application/json",enough,"{}") else Reply() }.use { f ->
+            f.repo.cacheRoute.setEnabled(true)
+            assertTrue(runCatching { f.send(null) }.isFailure)
+            f.awaitReceipts();assertEquals(1,f.seen.size)
+            withTimeout(10000) { f.send(null) }
+            assertEquals(2, f.seen.size)
+            assertTrue(f.seen.all { it.first.endsWith("/responses") && it.second == "Bearer fake-a" })
+            assertEquals(37.0, f.repo.accounts.value.first().usage!!.secondary!!.usedPercent,0.0)
+        }
+    }
+
+    @Test fun oneExhaustedWindowIsEnoughWithoutAProbe(): Unit = runBlocking {
+        val first = AtomicBoolean(true)
+        Fixture { _, _ -> if (first.getAndSet(false)) Reply(429,"application/json",used,"{}") else Reply() }.use { f ->
+            f.repo.cacheRoute.setEnabled(true)
+            val reset=System.currentTimeMillis()/1000+3600
+            f.repo.updateUsage("a",CodexUsageSnapshot(primary=CodexUsageWindow(12.0,300,reset)))
+            assertTrue(runCatching { f.send(CodexAgentCache("only")) }.isFailure)
+            f.awaitReceipts();assertEquals(1,f.seen.size)
+            assertEquals(CodexUsageWindow(100.0,300,reset),f.repo.accounts.value.first().usage!!.primary)
+            assertTrue(f.repo.accounts.value.first().isAvailable(reset*1000+1))
+            withTimeout(10000) { f.send(null) }
+            assertEquals(listOf("Bearer fake-a","Bearer fake-b"), f.seen.map { it.second })
+        }
+    }
+
+    @Test fun partialHeadersAreKeptWhenTheProbeFindsAnExhaustedWeek(): Unit = runBlocking {
+        val first = AtomicBoolean(true)
+        Fixture { path, _ -> when {
+            path.endsWith("/usage") -> Reply(type="application/json",body="""{"rate_limit":{"secondary_window":{"used_percent":100,"limit_window_seconds":604800}}}""")
+            first.getAndSet(false) -> Reply(503,"application/json","x-codex-primary-used-percent: 7\r\n","{}")
+            else -> Reply()
+        } }.use { f ->
+            f.repo.cacheRoute.setEnabled(true)
+            assertTrue(runCatching { f.send(null) }.isFailure)
+            withTimeout(10000) { f.repo.accounts.first { it.first().usage?.secondary?.usedPercent == 100.0 }; f.send(null) }
+            assertEquals(7.0,f.repo.accounts.value.first().usage!!.primary!!.usedPercent,0.0)
+            assertEquals(listOf("Bearer fake-a","Bearer fake-a","Bearer fake-b"), f.seen.map { it.second })
         }
     }
 
@@ -258,12 +311,18 @@ class CodexReceiptDeliveryTest {
                     val failure = sending.await(); assertNotNull(failure); assertFalse(failure is CancellationException)
                 }
                 val after = route.position.value
+                // v1080: the freshly joined login is retained until its third actual failure.
+                repeat(2) {
+                    val failure = runCatching { withTimeout(12000) { f.send(null) } }.exceptionOrNull()
+                    assertNotNull(failure);assertFalse(failure is CancellationException)
+                }
+                assertTrue(route.position.value.advance)
                 val nextFailure = runCatching { withTimeout(12000) { f.send(null) } }.exceptionOrNull()
                 assertEquals(1,f.refreshForms.size)
                 val issued = f.seen.filter { it.first.endsWith("/responses") }.map { it.second }
-                assertEquals(listOf("Bearer fake-b","Bearer joined-a","Bearer fake-c"), issued)
+                assertEquals(listOf("Bearer fake-b","Bearer joined-a","Bearer joined-a","Bearer joined-a","Bearer fake-c"), issued)
                 assertNull(nextFailure)
-                assertEquals("a", after.current);assertTrue(after.advance);assertNull(after.pending)
+                assertEquals("a", after.current);assertFalse(after.advance);assertNull(after.pending)
                 assertEquals("c", route.position.value.current)
             } finally { finish.countDown(); sending.cancel() }
         }
@@ -384,7 +443,7 @@ class CodexReceiptDeliveryTest {
                 assertEquals(1,joiningImport.await().successCount);assertEquals(different,x.await().isSuccess);f.reopenSyntheticStore();assertEquals("joined-R1",f.repo.accounts.value.first{it.id=="a"}.refreshToken)
                 val child=runCatching{f.send(CodexAgentCache("new-child"))};assertEquals(different,child.isSuccess);val ordinary=runCatching{f.send(null)}
                 assertTrue("A verified join must have the same ordinary-routing result as an independent import",ordinary.isSuccess)
-                assertEquals(listOf("rt-a"),f.refreshForms.toList());assertEquals(if(different)listOf("Bearer fake-a","Bearer joined-new","Bearer joined-new","Bearer","Bearer joined-new") else listOf("Bearer fake-a","Bearer","Bearer fake-a"),f.seen.filter{it.first.endsWith("/responses")}.map{it.second})
+                assertEquals(listOf("rt-a"),f.refreshForms.toList());assertEquals(if(different)listOf("Bearer fake-a","Bearer joined-new","Bearer joined-new","Bearer joined-new") else listOf("Bearer fake-a","Bearer fake-a"),f.seen.filter{it.first.endsWith("/responses")}.map{it.second})
             }finally{releasePost.countDown();releaseToken.countDown()}
         }
     }
@@ -401,7 +460,7 @@ class CodexReceiptDeliveryTest {
             assertEquals(1,f.repo.importJsonAccounts("""{"refresh_token":"new-independent"}""").successCount);f.reopenSyntheticStore()
             assertTrue(runCatching{f.send(CodexAgentCache("child-still-rejected"))}.isFailure);assertEquals(1,calls.get())
             assertTrue("A verified import should restore ordinary routing even after a failed status check",runCatching{f.send(null)}.isSuccess)
-            assertEquals(listOf("Bearer fake-a","Bearer","Bearer fake-a"),f.seen.filter{it.first.endsWith("/responses")}.map{it.second});assertEquals(listOf("rt-a","new-independent"),f.refreshForms.toList())
+            assertEquals(listOf("Bearer fake-a","Bearer fake-a"),f.seen.filter{it.first.endsWith("/responses")}.map{it.second});assertEquals(listOf("rt-a","new-independent"),f.refreshForms.toList())
         }
     }
 
@@ -481,7 +540,7 @@ class CodexReceiptDeliveryTest {
             f.repo.refreshAccount("a");assertEquals(1,f.repo.importJsonAccounts("""{"refresh_token":"independently-verified"}""").successCount);f.reopenSyntheticStore()
             assertTrue(runCatching{f.send(CodexAgentCache("still-blocked"))}.isFailure);assertEquals(2,calls.get())
             assertTrue("Unmarked ordinary calls retain their existing usable account",runCatching{f.send(null)}.isSuccess)
-            assertEquals(listOf("Bearer fake-a","Bearer child-rejected","Bearer","Bearer child-rejected"),f.seen.filter{it.first.endsWith("/responses")}.map{it.second});assertEquals(2,n.get())
+            assertEquals(listOf("Bearer fake-a","Bearer child-rejected","Bearer child-rejected"),f.seen.filter{it.first.endsWith("/responses")}.map{it.second});assertEquals(2,n.get())
         }
     }
 
@@ -821,7 +880,18 @@ class CodexReceiptDeliveryTest {
 
     @Test fun ordinaryUnmarkedCodexKeepsShippedPhysicalFirstRequestAnd401Fallback()=runBlocking {
         Fixture { _,h-> if(h["authorization"]=="Bearer")Reply(401,"application/json",body="{}") else Reply() }.use { f->
-            withTimeout(15000){ f.send(null) };assertEquals(listOf("Bearer","Bearer fake-b"),f.seen.map{it.second});assertNull(f.serverFailure.get())
+            // v1093: the old empty first upload and accidental 401 cursor advance are no longer allowed.
+            withTimeout(15000){ f.send(null) };assertEquals(listOf("Bearer fake-a"),f.seen.map{it.second});assertNull(f.serverFailure.get())
+            withTimeout(15000){ f.send(null) };assertEquals(listOf("Bearer fake-a","Bearer fake-b"),f.seen.map{it.second})
+        }
+        Fixture { path,h -> when {
+            path.endsWith("/token") -> Reply(200,"application/json",body="""{"access_token":"new-a","expires_in":3600}""")
+            h["authorization"]=="Bearer fake-a" -> Reply(401,"application/json",body="{}")
+            else -> Reply()
+        } }.use { f ->
+            withTimeout(15000){ f.send(null) }
+            assertEquals(listOf("Bearer fake-a","Bearer new-a"),f.seen.filter{it.first.endsWith("/responses")}.map{it.second})
+            assertEquals(listOf("rt-a"),f.refreshForms.toList());assertNull(f.serverFailure.get())
         }
     }
     @Test fun quotaBookkeepingDiskFaultCannotThrowAwayAnAlreadyPaidAnswer()=runBlocking {

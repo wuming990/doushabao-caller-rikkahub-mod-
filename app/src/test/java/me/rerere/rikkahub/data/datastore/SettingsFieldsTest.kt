@@ -8,6 +8,7 @@ import kotlinx.serialization.descriptors.elementNames
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.ChatGPTRegistration
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.asr.ASRProviderSetting
 import me.rerere.mediagen.provider.MediaGenerationProviderSetting
@@ -83,6 +84,7 @@ class SettingsFieldsTest {
         assertEquals(null, settings.memoryModelId)
         assertEquals(true, settings.dynamicColor)
         assertEquals(8080, settings.webServerPort)
+        assertEquals(false, settings.enableToolAutoApproval)
     }
 
     @Test
@@ -178,6 +180,7 @@ private val SAMPLE = Settings(
     memoryModelReasoningLevel = ReasoningLevel.HIGH,
     imageGenerationModelId = id(3),
     enableAutoTitle = false,
+    enableToolAutoApproval = true,
     titlePrompt = "title",
     translateModeId = id(4),
     translatePrompt = "translate",
@@ -192,6 +195,7 @@ private val SAMPLE = Settings(
     autoCompressThreshold = 0.9f,
     assistantId = id(20),
     providers = listOf(ProviderSetting.OpenAI(id = id(31), name = "Provider")),
+    chatGPTRegistrations = listOf(ChatGPTRegistration(clientId = "oaiapp_1", subject = "account")),
     assistants = listOf(Assistant(id = id(20), name = "Assistant")),
     assistantTags = listOf(Tag(id = id(7), name = "tag")),
     searchServices = listOf(
@@ -248,6 +252,9 @@ private val SAMPLE = Settings(
     agentFallbackModelIds = listOf(id(47)),
     compressModelId = id(48),
     compressPrompt = "compress",
+    replySummaryCommon = "common v1097",
+    replySummaryTools = "tools v1097",
+    replySummaryBody = "body v1097",
     sharedStorageTreeUris = listOf("content://tree/1"),
     launchCount = 9,
     autoCompressModelOverrides = listOf(AutoCompressModelOverride(modelId = id(49), triggerTokens = 1000)),
@@ -271,6 +278,7 @@ private val STORED_KEYS = setOf(
     "translate_model",
     "enable_suggestion",
     "enable_auto_title",
+    "enable_tool_auto_approval",
     "image_generation_model",
     "title_prompt",
     "translation_prompt",
@@ -283,6 +291,7 @@ private val STORED_KEYS = setOf(
     "prefer_local_reply_compression",
     "auto_compress_threshold",
     "providers",
+    "chatgpt_registrations",
     "select_assistant",
     "assistants",
     "assistant_tags",
@@ -335,6 +344,9 @@ private val STORED_KEYS = setOf(
     "agent_fallback_models",
     "compress_model",
     "compress_prompt",
+    "reply_summary_common",
+    "reply_summary_tools",
+    "reply_summary_body",
     "shared_storage_tree_uris",
     "launch_count",
     "auto_compress_model_overrides",

@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.pages.setting
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -28,6 +29,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
@@ -82,7 +84,9 @@ import me.rerere.hugeicons.stroke.Tick02
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.ui.QRCodeScannerDialog
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.data.datastore.ProviderCategory
 import me.rerere.rikkahub.data.datastore.RECOMMENDED_PROVIDERS
+import me.rerere.rikkahub.data.datastore.category
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.utils.providerIconName
@@ -109,6 +113,8 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
     val navController = LocalNavController.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     var searchQuery by remember { mutableStateOf("") }
+    // null 表示全部；进详情页再返回时保留筛选
+    var selectedCategory by rememberSaveable { mutableStateOf<ProviderCategory?>(null) }
     var deleteTarget by remember { mutableStateOf<ProviderSetting?>(null) }
     val lazyListState = rememberLazyListState()
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
@@ -118,15 +124,20 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
         vm.updateSettings { it.copy(providers = newProviders) }
     }
 
-    val filteredProviders = remember(settings.providers, searchQuery) {
-        if (searchQuery.isBlank()) {
-            settings.providers
-        } else {
-            settings.providers.filter { provider ->
-                provider.name.contains(searchQuery, ignoreCase = true)
-            }
+    val availableCategories = remember(settings.providers) {
+        val present = settings.providers.map { it.category }.toSet()
+        ProviderCategory.entries.filter { it in present }
+    }
+    // 该类别的最后一个提供商被删掉后回到全部
+    val activeCategory = selectedCategory?.takeIf { it in availableCategories }
+    val filteredProviders = remember(settings.providers, searchQuery, activeCategory) {
+        settings.providers.filter { provider ->
+            (activeCategory == null || provider.category == activeCategory) &&
+                (searchQuery.isBlank() || provider.name.contains(searchQuery, ignoreCase = true))
         }
     }
+    // 拖动按完整列表的下标写回，列表被过滤时下标对不上
+    val canReorder = searchQuery.isBlank() && activeCategory == null
 
     // v1017: official async-write-safe navigation. It does not alter provider storage.
     var pendingScrollId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -140,6 +151,7 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
     }
 
     fun addProvider(provider: ProviderSetting) {
+        selectedCategory = null
         searchQuery = ""
         pendingScrollId = provider.id.toString()
         vm.updateSettings { latest ->
@@ -213,6 +225,11 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                 ),
             )
 
+            ProviderCategoryFilter(
+                categories = availableCategories,
+                selected = activeCategory,
+                onSelect = { selectedCategory = it },
+            )
 
             LazyColumn(
                 modifier = Modifier
@@ -232,7 +249,7 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                         ProviderItem(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .then(longPressReorder(isDragging, enabled = searchQuery.isBlank())),
+                                .then(longPressReorder(isDragging, enabled = canReorder)),
                             provider = provider,
                             onClick = {
                                 navController.navigate(Screen.SettingProviderDetail(providerId = provider.id.toString()))
@@ -263,6 +280,41 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
         Text(stringResource(R.string.setting_provider_page_delete_dialog_text))
     }
 }
+
+@Composable
+private fun ProviderCategoryFilter(
+    categories: List<ProviderCategory>,
+    selected: ProviderCategory?,
+    onSelect: (ProviderCategory?) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        (listOf(null) + categories).forEach { category ->
+            FilterChip(
+                selected = category == selected,
+                onClick = { onSelect(category) },
+                label = { Text(category.label()) },
+                shape = CircleShape,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProviderCategory?.label(): String = stringResource(
+    when (this) {
+        null -> R.string.setting_provider_page_category_all
+        ProviderCategory.OFFICIAL -> R.string.setting_provider_page_category_official
+        ProviderCategory.AGGREGATOR -> R.string.setting_provider_page_category_aggregator
+        ProviderCategory.THIRD_PARTY -> R.string.setting_provider_page_category_third_party
+        ProviderCategory.CUSTOM -> R.string.setting_provider_page_category_custom
+    }
+)
 
 @Composable
 private fun RecommendProviderButton(

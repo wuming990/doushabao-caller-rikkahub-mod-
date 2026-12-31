@@ -367,7 +367,9 @@ class TruncationAutoResumeGuardTest {
         )
         assertTrue(
             "v305 等待时间未走封顶函数",
-            src.contains("val retryDelay = providerNetworkRetryDelayMs(retryCount)")
+            src.contains("val retryDelay = providerNetworkRetryDelayMs(retryCount)") &&
+                src.contains(".coerceAtMost(MAX_PROVIDER_NETWORK_RETRY_DELAY_MS)") &&
+                src.contains("val actualDelay = upstreamWait ?: retryDelay") && src.contains("delay(actualDelay)")
         )
         // 反向断言：等待时间在调用点直接由起始常量算出来（不经过封顶函数）的旧写法不许复活。
         // 注意不要写成「起始常量 shl retryCount」——封顶函数内部本来就是这个形态，会误伤自己。
@@ -500,7 +502,7 @@ class TruncationAutoResumeGuardTest {
         assertTrue("缺强制指令注入段", tools.contains("<mandatory_skill_review>"))
         assertTrue("注入必须是条件式的（默认零注入）", tools.contains("if (forceReview)"))
         // 无已开启 skill 时零注入（原有早退逻辑必须还在）
-        assertTrue("空清单早退逻辑被改坏", tools.contains("if (available.isEmpty()) return emptyList()"))
+        assertTrue("空清单早退逻辑被改坏", tools.contains("if (available.isEmpty() && mcpSkills.isEmpty()) return emptyList()"))
         val prefs = source(prefsPath) + "\n" + source(settingsPath) // v323：官方 3.1 把 Settings 字段拆到 Settings.kt，判据改读两个文件（断言内容未改）
         assertTrue("DisplaySetting 缺默认关闭的字段", prefs.contains("val forceSkillReview: Boolean = false"))
         // 两处调用点都必须接线

@@ -119,6 +119,7 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
         plain(ENABLE_SUGGESTION, Settings::enableSuggestion) { copy(enableSuggestion = it) },
         uuid(IMAGE_GENERATION_MODEL, Settings::imageGenerationModelId) { copy(imageGenerationModelId = it) },
         plain(ENABLE_AUTO_TITLE, Settings::enableAutoTitle) { copy(enableAutoTitle = it) },
+        plain(ENABLE_TOOL_AUTO_APPROVAL, Settings::enableToolAutoApproval) { copy(enableToolAutoApproval = it) },
         plain(TITLE_PROMPT, Settings::titlePrompt) { copy(titlePrompt = it) },
         plain(TRANSLATION_PROMPT, Settings::translatePrompt) { copy(translatePrompt = it) },
         plain(TRANSLATE_THINKING_BUDGET, Settings::translateThinkingBudget) { copy(translateThinkingBudget = it) },
@@ -134,6 +135,7 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
 
         // 提供商
         json(PROVIDERS, Settings::providers) { copy(providers = it) },
+        json(CHATGPT_REGISTRATIONS, Settings::chatGPTRegistrations) { copy(chatGPTRegistrations = it) },
 
         // 助手
         uuid(SELECT_ASSISTANT, Settings::assistantId) { copy(assistantId = it) },
@@ -272,6 +274,9 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
         ),
         uuid(COMPRESS_MODEL, Settings::compressModelId) { copy(compressModelId = it) },
         plain(COMPRESS_PROMPT, Settings::compressPrompt) { copy(compressPrompt = it) },
+        plain(REPLY_SUMMARY_COMMON, Settings::replySummaryCommon) { copy(replySummaryCommon = it) },
+        plain(REPLY_SUMMARY_TOOLS, Settings::replySummaryTools) { copy(replySummaryTools = it) },
+        plain(REPLY_SUMMARY_BODY, Settings::replySummaryBody) { copy(replySummaryBody = it) },
         json(SHARED_STORAGE_TREE_URIS, Settings::sharedStorageTreeUris) { copy(sharedStorageTreeUris = it) },
         plain(LAUNCH_COUNT, Settings::launchCount) { copy(launchCount = it) },
         json(AUTO_COMPRESS_MODEL_OVERRIDES, Settings::autoCompressModelOverrides) {

@@ -193,6 +193,10 @@ sealed class StreamChunk {
          */
         val terminatedWithoutSentinel: Boolean = false,
     ) : StreamChunk() {
+        // v1096: some streams only supply the assistant phase in the final item.
+        @kotlinx.serialization.Transient internal var codexPhases: Map<String, String> = emptyMap()
+        // v1098: patch only the corresponding locally stamped parts, never a past turn with a reused id.
+        @kotlinx.serialization.Transient internal var codexCipherUpdates: Pair<String, Map<String, String>>? = null
         // Runtime evidence for the isolated agent consumer only. Not a message/history field.
         @kotlinx.serialization.Transient var agentInteractionIssue: String? = null
             internal set

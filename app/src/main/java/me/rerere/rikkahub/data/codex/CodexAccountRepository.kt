@@ -33,6 +33,7 @@ class CodexAccountRepository internal constructor(
     internal val cacheRoute: AccountCacheRoute = AccountCacheRoute(),
 ) {
     private val mutex = Mutex()
+    internal val cacheRecovery = CodexCacheRecovery(cacheRoute)
     // v1052: imports serialize with each other, never across the shared account pool network wait.
     private val jsonImportMutex = Mutex()
     // v1053: only competing redemptions of the SAME local identity are mutually exclusive.
@@ -289,7 +290,10 @@ class CodexAccountRepository internal constructor(
         )
     }
 
-    suspend fun acquireAccount(): CodexAccount = withCodexAccountStateLock { _ ->
+    suspend fun acquireAccount(): CodexAccount = acquireOrdinaryLogin().account
+
+    internal suspend fun acquireOrdinaryLogin(): IssuedAgentLogin = withCodexAccountStateLock { _ ->
+        checkAgentReceiptFenceLocked()
         if (state.accounts.isEmpty()) error("No Codex account is signed in")
         val pending = mutableListOf<CodexImportPending>()
         repeat(state.accounts.size) {
@@ -312,7 +316,7 @@ class CodexAccountRepository internal constructor(
             } catch (_: Exception) {
                 return@repeat
             }
-            return@withCodexAccountStateLock fresh
+            return@withCodexAccountStateLock issueChildLogin(fresh)
         }
         pending.firstOrNull()?.let { throw it }
         error("No available Codex account")
@@ -488,11 +492,28 @@ class CodexAccountRepository internal constructor(
         loginLifetimes.getOrPut(account.id) { LoginLifetime(nextLifetimeId.incrementAndGet()) },
         observedAccess.getOrPut(account.id) { ObservedAccess() })
 
+    // The ordinary provider must not inherit a child-only preference or refusal. Re-resolve
+    // exactly this row under the lock even after waiting on another refresh. Never advance it.
+    internal suspend fun refreshOrdinaryLogin(first: IssuedAgentLogin, rejected: String): IssuedAgentLogin =
+        refreshSelectedLogin(first, rejected, catalog = false, ordinary = true)
+
+    // v1093: look up the exact selected ticket, without advancing the pool or refreshing again.
+    internal suspend fun transportLogin(ticket: String, workspace: String?): IssuedAgentLogin? = mutex.withLock {
+        state.accounts.singleOrNull { it.enabled && it.tokenStatus != CodexTokenStatus.INVALID &&
+            it.accessToken == ticket && it.chatgptAccountId == workspace }?.let(::issueChildLogin)
+    }
+
     /** Resolve this physical request's rejected ACCESS credential, not the outcome of some other
      * operation. A successful import may have changed only RT, and a superseded import may fail
      * while the actual account already has a perfectly valid new AT. Never replay a submitted RT. */
     internal suspend fun refreshAgentCredential(
         issued: IssuedAgentLogin, rejected: String, catalog: Boolean = false,
+    ): IssuedAgentLogin = refreshSelectedLogin(issued, rejected, catalog, ordinary = false)
+
+    // v1093: both paths must join a pending exchange, keep its spent-refresh fence and never
+    // retry a successful short-lived duplicate ticket. Only child/cache-mode uses its hard marker.
+    private suspend fun refreshSelectedLogin(
+        issued: IssuedAgentLogin, rejected: String, catalog: Boolean, ordinary: Boolean,
     ): IssuedAgentLogin {
         // A directory denial is not proof that this login is barred from generating responses.
         val rejectedByModel = rejected.takeUnless { catalog }
@@ -514,7 +535,9 @@ class CodexAccountRepository internal constructor(
                         ?: error("Codex account no longer available")
                     check(loginLifetimes[current.id] === issued.lifetime) { "Codex account changed during authentication" }
                     awaitingRefresh = current.refreshToken
-                    val hard = current.modelAccessRejected || (current.tokenStatus == CodexTokenStatus.INVALID && current.id !in probeOnlyInvalid)
+                    check(!ordinary || current.userId == issued.account.userId) { "Codex login owner changed" }
+                    val hard = if (ordinary) current.tokenStatus == CodexTokenStatus.INVALID else
+                        current.modelAccessRejected || (current.tokenStatus == CodexTokenStatus.INVALID && current.id !in probeOnlyInvalid)
                     if (hard) {
                         observeOnly = true
                         unusableAccess += current.accessToken
@@ -555,7 +578,8 @@ class CodexAccountRepository internal constructor(
     }
 
     internal suspend fun recordAgentAccountResult(pin: me.rerere.ai.provider.CodexAgentAccountPin,
-            issued: IssuedAgentLogin, status: Int, received: CodexUsageSnapshot?, renewed: Boolean, stamp:Long) = mutex.withLock {
+            issued: IssuedAgentLogin, status: Int, received: CodexUsageSnapshot?, renewed: Boolean, stamp:Long,
+            cacheMode: Boolean = false) = mutex.withLock {
         val account = issued.account
         if (loginLifetimes[account.id] !== issued.lifetime) return@withLock
         val owner = account.agentAffinityFingerprint()
@@ -586,7 +610,7 @@ class CodexAccountRepository internal constructor(
         var accountWriteFailure: Exception? = null
         try {
             if (usage != null || definitive401) replaceAccount(current.id) {
-                it.copy(usage = mergeCodexAgentUsage(it.usage, usage),
+                it.copy(usage = if (cacheMode) mergeCodexCacheUsage(it.usage, usage) else mergeCodexAgentUsage(it.usage, usage),
                     tokenStatus = if (definitive401) CodexTokenStatus.INVALID else it.tokenStatus,
                     modelAccessRejected = definitive401 || it.modelAccessRejected)
             }
@@ -992,6 +1016,68 @@ class CodexAccountRepository internal constructor(
         return chain.proceed(request).also { request.tag(HeaderArrival::class.java)?.sequence = nextObservation() }
     }
     private val usageStatusClient by lazy { client.newBuilder().addNetworkInterceptor(::stampCodexHeaderArrival).build() }
+
+    // v1080: same status endpoint, but NOT the interactive refresh path. Never rotate the
+    // login, replay a prompt, join the ordered receipt queue or lock the pool over the GET.
+    private val recoveryClient by lazy {
+        client.newBuilder().followRedirects(false).followSslRedirects(false)
+            .retryOnConnectionFailure(false).dispatcher(okhttp3.Dispatcher()).build()
+    }
+
+    internal fun probeCachedUsage(probe: CodexCacheRecovery.Probe, issued: IssuedAgentLogin,
+                                  scope: kotlinx.coroutines.CoroutineScope) {
+        val original = issued.account
+        fun current(): CodexAccount? = state.accounts.singleOrNull {
+            it.id == original.id && it.chatgptAccountId == original.chatgptAccountId &&
+                it.accessToken == original.accessToken && it.enabled && !it.modelAccessRejected &&
+                it.tokenStatus != CodexTokenStatus.INVALID && issued.lifetime.active &&
+                loginLifetimes[it.id] === issued.lifetime
+        }
+        scope.launch(Dispatchers.IO) {
+            try {
+                val stamp = mutex.withLock {
+                    val live = current() ?: return@launch
+                    if (!cacheRecovery.active(probe) || !live.isAvailable() ||
+                        live.expiresAt <= System.currentTimeMillis()) return@launch
+                    nextObservation()
+                }
+                val request = Request.Builder().url("$CODEX_BASE_URL/wham/usage").codexHeaders(original).get().build()
+                val call = recoveryClient.newCall(request)
+                if (!probe.attach(call, scope) || !cacheRecovery.active(probe)) return@launch
+                val unregister = issued.lifetime.registerOnRetire { probe.retire() }
+                val usage = try {
+                    if (!issued.lifetime.active) return@launch
+                    call.execute().use { response ->
+                        if (!response.isSuccessful) return@launch
+                        parseCodexUsage(json.parseToJsonElement(response.body.string()).jsonObject)
+                    }
+                } finally { unregister() }
+                mutex.withLock {
+                    val live = current() ?: return@launch
+                    if (!cacheRecovery.active(probe)) return@launch
+                    val owner = live.agentAffinityFingerprint()
+                    val barrier = authoritativeWindows[owner] ?: (0L to 0L)
+                    // A late GET is never allowed to clear a model denial, a full window,
+                    // or a more recent manual refresh. Missing windows are not zeros.
+                    fun valid(window: CodexUsageWindow?, barrierStamp: Long) = window?.takeIf {
+                        stamp > barrierStamp && it.usedPercent.isFinite() && it.usedPercent >= 0 &&
+                            (it.resetsAt == null || it.resetsAt > System.currentTimeMillis() / 1000)
+                    }
+                    val received = usage.copy(primary = valid(usage.primary, barrier.first),
+                        secondary = valid(usage.secondary, barrier.second))
+                    if (received.primary != null || received.secondary != null) {
+                        replaceAccount(live.id) { it.copy(usage = mergeCodexCacheUsage(it.usage, received)) }
+                    }
+                }
+            } catch (stop: CancellationException) {
+                throw stop
+            } catch (_: Exception) {
+                // Unavailable/invalid status = unknown. Keep the ORIGINAL failed generation count.
+            } finally {
+                cacheRecovery.release(probe)
+            }
+        }
+    }
 
     private suspend fun fetchUsageLocked(account: CodexAccount): CodexAccount {
         val arrival = HeaderArrival()

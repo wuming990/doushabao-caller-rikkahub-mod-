@@ -75,8 +75,12 @@ class LocalTools(
 
     val chartDisplayTool by lazy { buildChartDisplayTool() }
 
-    val phoneUseTool by lazy {
-        buildPhoneUseTool(
+    // v1081：一次生成复用同一工具，新的任务必须从完整屏幕开始，不能跨对话比较。
+    val phoneUseTool
+        get() = phoneTool(false)
+
+    private fun phoneTool(textOnly: Boolean) = buildPhoneUseTool(
+            textOnly = textOnly,
             ownPackageName = context.packageName,
             manager = phoneUseManager,
             isFloatingWindowOn = { isFloatingChatWindowOn(context, settingsStore.settingsFlow.value) },
@@ -89,7 +93,6 @@ class LocalTools(
                 ).first().toString()
             },
         )
-    }
 
     // v300：host/modelId 默认 null —— 不传参数的调用点行为与改前一字不差。
     fun getTools(
@@ -126,7 +129,7 @@ class LocalTools(
         }
         // 不支持的渠道和系统版本上，之前在别处开过（比如导入的备份）也不提供
         if (options.contains(LocalToolOption.PhoneUse) && PhoneUseManager.isSupported) {
-            tools.add(phoneUseTool)
+            tools.add(if (options.phoneTextOnly()) phoneTool(true) else phoneUseTool)
         }
         return tools
     }

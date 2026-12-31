@@ -37,6 +37,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.CloudServer
 import me.rerere.hugeicons.stroke.Add01
+import me.rerere.hugeicons.stroke.Codesandbox
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.FolderCode
 import me.rerere.hugeicons.stroke.PencilEdit01
@@ -97,6 +98,7 @@ fun WorkspacePage(
 
     val navController = LocalNavController.current
     val workspaces by vm.workspaces.collectAsStateWithLifecycle()
+    val deleteFailure by vm.deleteFailure.collectAsStateWithLifecycle()
     val migrationState by vm.officialMigration.collectAsStateWithLifecycle()
     val importState by vm.officialImport.collectAsStateWithLifecycle()
     // v1015：scrollBehavior / showAddDialog / editTarget / deleteTarget 这四行官方文件里本来就有，
@@ -226,6 +228,15 @@ fun WorkspacePage(
                     supportingContent = { Text(stringResource(R.string.workspace_page_type_ssh_desc)) },
                     headlineContent = { Text(stringResource(R.string.workspace_page_type_ssh)) },
                 )
+                item(
+                    onClick = {
+                        showTypeSheet = false
+                        navController.navigate(Screen.WorkspaceSandboxEditor())
+                    },
+                    leadingContent = { CardGroupIcon(HugeIcons.Codesandbox) },
+                    supportingContent = { Text(stringResource(R.string.workspace_page_type_sandbox_desc)) },
+                    headlineContent = { Text(stringResource(R.string.workspace_page_type_sandbox)) },
+                )
             }
         }
     }
@@ -334,7 +345,37 @@ fun WorkspacePage(
         },
         onDismiss = { deleteTarget = null },
     ) {
-        Text(stringResource(R.string.workspace_page_delete_confirm))
+        Text(
+            stringResource(
+                if (deleteTarget?.isSandbox() == true) {
+                    R.string.workspace_sandbox_delete_confirm
+                } else {
+                    R.string.workspace_page_delete_confirm
+                }
+            )
+        )
+    }
+
+    deleteFailure?.let { failure ->
+        RikkaConfirmDialog(
+            show = true,
+            title = stringResource(R.string.workspace_sandbox_delete_failed),
+            confirmText = stringResource(R.string.workspace_sandbox_delete_anyway),
+            dismissText = stringResource(R.string.common_cancel),
+            onConfirm = {
+                vm.dismissDeleteFailure()
+                vm.delete(failure.workspace, force = true)
+            },
+            onDismiss = vm::dismissDeleteFailure,
+        ) {
+            Text(
+                stringResource(
+                    R.string.workspace_sandbox_delete_failed_message,
+                    failure.error.text(),
+                    failure.workspace.sandboxId.orEmpty(),
+                )
+            )
+        }
     }
 
     if (showOfficialPicker) {
@@ -646,7 +687,13 @@ private fun WorkspaceItem(
                 .padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            CardGroupIcon(if (workspace.isSsh()) HugeIcons.CloudServer else HugeIcons.FolderCode)
+            CardGroupIcon(
+                when {
+                    workspace.isSsh() -> HugeIcons.CloudServer
+                    workspace.isSandbox() -> HugeIcons.Codesandbox
+                    else -> HugeIcons.FolderCode
+                }
+            )
             Column(
                 modifier = Modifier
                     .weight(1f)

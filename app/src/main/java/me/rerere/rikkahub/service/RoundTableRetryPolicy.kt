@@ -137,6 +137,7 @@ internal object RoundTableAutoContinuePolicy {
         partialText: String,
         error: Throwable?,
         timedOut: Boolean,
+        completedTools: Boolean = false,
     ): RoundTableAutoContinueVerdict {
         if (seat.status == RoundTableSeatStatus.STOPPED ||
             seat.status == RoundTableSeatStatus.SKIPPED
@@ -152,7 +153,7 @@ internal object RoundTableAutoContinuePolicy {
         if (isNotRetryable(error)) {
             return RoundTableAutoContinueVerdict.NOT_RETRYABLE
         }
-        if (partialText.isBlank() && !timedOut) {
+        if (partialText.isBlank() && !completedTools && !timedOut) {
             return RoundTableAutoContinueVerdict.NO_PARTIAL
         }
         return RoundTableAutoContinueVerdict.AUTO_CONTINUE

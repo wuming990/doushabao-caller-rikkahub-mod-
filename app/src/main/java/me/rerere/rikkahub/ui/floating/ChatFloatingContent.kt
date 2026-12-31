@@ -38,6 +38,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,6 +66,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
+import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Alert01
@@ -116,6 +118,11 @@ data class FloatingChatUiState(
     val queuePaused: Boolean,
     /** 这一轮出现的错误 */
     val error: ChatError?,
+    // v1084：只认当前实际回复上的本地手机工具，不认旧消息或同名插件。
+    val phoneReply: Uuid? = null,
+    val phoneJob: kotlinx.coroutines.Job? = null,
+    // v1092：只给操控手机的实时小窗回看本次实际回复，普通预览仍用原字段。
+    val phoneText: String? = null,
 ) {
     val failed: Boolean get() = !generating && error != null
 }
@@ -152,7 +159,7 @@ fun ChatFloatingBubble(state: FloatingChatUiState, onClick: () -> Unit) {
 
     val logoShape = logoMorphShape(shapePosition.value, extraRotation = spin.value)
 
-    // 不用 Surface：它会吃掉触摸事件，拖动交给 FloatingX 处理
+    // 不用 Surface：它会吃掉触摸事件，拖动交给 OverlayWindow 处理
     Box(modifier = Modifier.padding(6.dp)) {
         Box(
             modifier = Modifier
@@ -213,6 +220,7 @@ fun ChatFloatingPanel(
     onStop: () -> Unit,
     onSend: (String) -> Unit,
     onResumeQueue: () -> Unit,
+    draft: MutableState<String> = rememberSaveable(state.conversationId) { mutableStateOf("") },
 ) {
     // 窗口和屏幕一样宽，大屏上限制宽度并居中
     Box(modifier = Modifier.fillMaxWidth().heightIn(max = maxHeight), contentAlignment = Alignment.TopCenter) {
@@ -263,7 +271,7 @@ fun ChatFloatingPanel(
                     }
                 }
                 ReplyBar(
-                    conversationId = state.conversationId,
+                    draft = draft,
                     generating = state.generating,
                     onSend = onSend,
                     onStop = onStop,
@@ -394,6 +402,16 @@ private fun PendingToolCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            val reviewReason = (tool.approvalState as? ToolApprovalState.Pending)?.reason.orEmpty()
+            if (reviewReason.isNotEmpty()) {
+                Text(
+                    text = stringResource(R.string.chat_message_tool_review_reason, reviewReason),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
@@ -430,13 +448,13 @@ private fun QueueRow(count: Int, paused: Boolean, onResume: () -> Unit) {
 
 @Composable
 private fun ReplyBar(
-    conversationId: Uuid,
+    draft: MutableState<String>,
     generating: Boolean,
     onSend: (String) -> Unit,
     onStop: () -> Unit,
 ) {
     val focusManager = LocalFocusManager.current
-    var text by rememberSaveable(conversationId) { mutableStateOf("") }
+    var text by draft
 
     fun send() {
         val content = text.trim()

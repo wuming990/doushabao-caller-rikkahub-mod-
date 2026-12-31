@@ -6,14 +6,23 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.FocusRequester
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.ChatDraft
 import kotlin.uuid.Uuid
 
 class ChatInputState {
+    internal val webPickOrder = me.rerere.rikkahub.data.gemini.WebPickOrder()
     val textContent = TextFieldState()
     var messageContent by mutableStateOf(listOf<UIMessagePart>())
     var editingMessage by mutableStateOf<Uuid?>(null)
+
+    /** 要引用回复的文字，显示在输入框上方；[getContents] 时作为 Markdown 引用块拼在正文前面 */
+    var quote by mutableStateOf<String?>(null)
+        private set
+
+    /** 聊天页输入框的焦点 */
+    val focusRequester = FocusRequester()
 
     /** 编辑中的消息允许改思考内容时不为 null，见 [setContents] */
     var editingReasoning by mutableStateOf<TextFieldState?>(null)
@@ -44,6 +53,7 @@ class ChatInputState {
     fun clearInput() {
         textContent.setTextAndPlaceCursorAtEnd("")
         messageContent = emptyList()
+        quote = null
         editingMessage = null
         editingReasoning = null
         editingParts = null
@@ -53,12 +63,29 @@ class ChatInputState {
 
     fun isEditing() = editingMessage != null
 
+    fun quoteText(text: String) {
+        quote = text.trim().ifEmpty { null }
+    }
+
+    fun clearQuote() {
+        quote = null
+    }
+
     /** 退出编辑，保留输入的文字和新加的附件；原消息的附件仍归原消息 */
     // v1067: pending selections belong to the composer that launched the picker.
-    private fun releaseVideoPicks() {
-        if (hasPendingCodexVideo()) pendingAttachments = pendingAttachments.filterValues {
-            it.copyRequest !is me.rerere.rikkahub.data.codex.CodexVideoPick
+    private fun releaseVideoPicks(keepFiles: Boolean = false) {
+        if (pendingAttachments.isNotEmpty()) pendingAttachments = pendingAttachments.filterValues {
+            when (val pick = it.copyRequest) {
+                is me.rerere.rikkahub.data.codex.CodexVideoPick -> false
+                is me.rerere.rikkahub.data.gemini.WebAttachmentPick -> keepFiles && !pick.video
+                else -> true
+            }
         }
+    }
+
+    internal fun hasPendingRoutedVideo() = hasPendingCodexVideo() || pendingAttachments.values.any {
+        val pick = it.copyRequest as? me.rerere.rikkahub.data.gemini.WebAttachmentPick
+        pick != null && (pick.video || it.status == AttachmentPendingStatus.PROCESSING)
     }
 
     internal fun hasPendingCodexVideo() = pendingAttachments.values.any {
@@ -66,7 +93,7 @@ class ChatInputState {
     }
 
     fun exitEditing() {
-        if (isEditing()) releaseVideoPicks()
+        if (isEditing()) releaseVideoPicks(keepFiles = true)
         val original = editingParts.orEmpty()
         messageContent = messageContent.filter { it !in original }
         editingMessage = null
@@ -81,12 +108,14 @@ class ChatInputState {
         editingMessageId = editingMessage,
         editingParts = editingParts.takeIf { editingMessage != null },
         editingReasoning = editingReasoning?.text?.toString(),
+        quote = quote,
     )
 
     fun restoreDraft(draft: ChatDraft) {
         releaseVideoPicks()
         textContent.setTextAndPlaceCursorAtEnd(draft.text)
         messageContent = draft.parts
+        quote = draft.quote
         editingMessage = draft.editingMessageId
         editingParts = draft.editingParts
         editingAttachmentUrls = draft.editingParts.orEmpty().mapNotNull { it.attachmentUrlOrNull() }.toSet()
@@ -117,6 +146,7 @@ class ChatInputState {
             ""
         }
         textContent.setTextAndPlaceCursorAtEnd(text)
+        quote = null
         val reasoning = contents.editableReasoningOrNull()
         editingReasoning = reasoning?.let { TextFieldState(it.reasoning) }
         messageContent =
@@ -126,7 +156,9 @@ class ChatInputState {
     }
 
     fun getContents(): List<UIMessagePart> {
-        val text = textContent.text.toString()
+        // 只有引用、没写别的内容不算一条消息
+        val quoteBlock = quote?.takeUnless { isEmpty() }?.toMarkdownQuote()
+        val text = listOfNotNull(quoteBlock, textContent.text.toString().ifBlank { null }).joinToString("\n\n")
         if (isEditing()) {
             val originalParts = editingParts
             if (originalParts != null) {
@@ -230,6 +262,9 @@ class ChatInputState {
         val reasoning = filterIsInstance<UIMessagePart.Reasoning>().singleOrNull() ?: return null
         return reasoning.takeIf { it.metadata.isNullOrEmpty() }
     }
+
+    private fun String.toMarkdownQuote(): String =
+        lines().joinToString("\n") { if (it.isBlank()) ">" else "> $it" }
 
     private fun UIMessagePart.attachmentUrlOrNull(): String? {
         return when (this) {

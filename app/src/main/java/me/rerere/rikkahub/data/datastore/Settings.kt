@@ -4,6 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.ChatGPTRegistration
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.asr.ASRProviderSetting
 import me.rerere.mediagen.provider.MediaGenerationProviderSetting
@@ -48,6 +49,7 @@ data class Settings(
     val memoryModelReasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
     val imageGenerationModelId: Uuid = Uuid.random(),
     val enableAutoTitle: Boolean = true,
+    val enableToolAutoApproval: Boolean = false, // 需要审批的工具调用先由快速模型审核, 放行的直接执行
     val titlePrompt: String = DEFAULT_TITLE_PROMPT,
     val translateModeId: Uuid = Uuid.random(),
     val translatePrompt: String = DEFAULT_TRANSLATION_PROMPT,
@@ -64,6 +66,8 @@ data class Settings(
     val ocrPrompt: String = DEFAULT_OCR_PROMPT,
     val assistantId: Uuid = DEFAULT_ASSISTANT_ID,
     val providers: List<ProviderSetting> = DEFAULT_PROVIDERS,
+    // 这台设备用过的 ChatGPT 客户端注册，最近用的在最后。不跟着提供商删除，否则重新添加后又要注册一个
+    val chatGPTRegistrations: List<ChatGPTRegistration> = emptyList(),
     val assistants: List<Assistant> = DEFAULT_ASSISTANTS,
     val assistantTags: List<Tag> = emptyList(),
     val searchServices: List<SearchServiceOptions> = listOf(SearchServiceOptions.DEFAULT),
@@ -221,6 +225,10 @@ data class Settings(
     val agentRoleModelOverrides: Map<String, Uuid?> = emptyMap(),
     val agentFallbackModelIds: List<Uuid> = emptyList(),
     val skillOrder: List<String> = emptyList(),
+    // v1097: 单条 AI 精简的三段独立覆写。空串跟随内置版本，不复制到助手或其他压缩。
+    val replySummaryCommon: String = "",
+    val replySummaryTools: String = "",
+    val replySummaryBody: String = "",
 ) {
     /** v248：子代理工具返回上限（KB→字节），主对话不读它。 */
     val toolOutputCharLimit: Int

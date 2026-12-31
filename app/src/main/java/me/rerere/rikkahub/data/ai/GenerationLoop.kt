@@ -20,6 +20,9 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import me.rerere.ai.agent.expandNotices
+import me.rerere.ai.agent.isAdmissionTimeout
+import me.rerere.rikkahub.service.RoundTableProgress
+import me.rerere.rikkahub.service.hasTableOutput
 import me.rerere.rikkahub.service.replyRequestView
 import me.rerere.rikkahub.service.forSmartRequest
 import me.rerere.rikkahub.service.isSmartCard
@@ -28,6 +31,7 @@ import me.rerere.rikkahub.service.limitedWithSummary
 import me.rerere.rikkahub.service.boundReplyKey
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
+import me.rerere.ai.core.CodexInputTrace
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.accumulate
 import me.rerere.ai.core.BillingRequest
@@ -50,10 +54,12 @@ import me.rerere.ai.ui.handleTextGenerationResult
 import me.rerere.ai.ui.limitContext
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
+import me.rerere.rikkahub.data.ai.transformers.ChatExportImages
 import me.rerere.rikkahub.data.ai.transformers.MessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.OutputMessageTransformer
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.gemini.geminiWebRetryMessage
+import me.rerere.rikkahub.data.gemini.webOrigin
 import me.rerere.rikkahub.data.ai.transformers.onGenerationFinish
 import me.rerere.rikkahub.data.ai.transformers.transforms
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
@@ -358,6 +364,16 @@ private fun UIMessage.stripResumeRoundDuplication(preText: String?, prePartCount
     if (newText.length < RESUME_DUP_MIN_CHARS) return this
     val deduped = stripResumeDuplication(preText, newText)
     if (deduped == newText) return this
+    if (newParts.any { it.metadata?.containsKey("_codexMessage") == true }) {
+        var skip = newText.length - deduped.length
+        return copy(parts = parts.take(prePartCount) + newParts.mapNotNull { part ->
+            if (part !is UIMessagePart.Text || skip == 0) part else {
+                val remove = minOf(part.text.length, skip)
+                skip -= remove
+                if (remove == part.text.length) null else part.copy(text = part.text.drop(remove))
+            }
+        })
+    }
     val rebuilt = mutableListOf<UIMessagePart>()
     var textPlaced = false
     newParts.forEach { part ->
@@ -382,7 +398,8 @@ private fun UIMessage.mergeAdjacentTextParts(): UIMessage {
     val merged = mutableListOf<UIMessagePart>()
     parts.forEach { part ->
         val last = merged.lastOrNull()
-        if (part is UIMessagePart.Text && last is UIMessagePart.Text) {
+        if (part is UIMessagePart.Text && last is UIMessagePart.Text &&
+            part.metadata?.containsKey("_codexMessage") != true && last.metadata?.containsKey("_codexMessage") != true) {
             merged[merged.size - 1] = last.copy(text = last.text + part.text)
         } else {
             merged.add(part)
@@ -399,7 +416,17 @@ internal fun buildResumeProviderInput(
     internalMessages: List<UIMessage>,
     partialText: String,
     model: Model,
-): List<UIMessage> = internalMessages +
+    sourceParts: List<UIMessagePart> = emptyList(),
+    trail: CodexResumeTrail? = null,
+    answerId: Uuid? = null,
+): List<UIMessage> {
+    // v1098: only the transient request view gets a continuation boundary. The working
+    // message and stored chat never receive an extra user message or plain-text reasoning.
+    if (trail != null && answerId != null) {
+        val parts = trail.resume(answerId, sourceParts, partialText, model)
+        if (parts != null) return internalMessages + parts
+    }
+    return internalMessages +
     // v295：空正文催答（商汤 deepseek「思考完不给正文」实锤）时不拼空 assistant 消息 ——
     // 部分网关（含商汤）对空 content 的 assistant 消息行为不明示、可能直接拒收；
     // 此时只追加一条「继续」催答即可。
@@ -408,7 +435,9 @@ internal fun buildResumeProviderInput(
             listOf(
                 UIMessage(
                     role = MessageRole.ASSISTANT,
-                    parts = listOf(UIMessagePart.Text(partialText)),
+                    parts = sourceParts.filterIsInstance<UIMessagePart.Text>().takeIf { text ->
+                        text.any { it.metadata?.containsKey("_codexMessage") == true } && text.joinToString("") { it.text } == partialText
+                    } ?: listOf(UIMessagePart.Text(partialText)),
                     modelId = model.id,
                 ),
             )
@@ -421,6 +450,51 @@ internal fun buildResumeProviderInput(
             parts = listOf(UIMessagePart.Text(TRUNCATION_RESUME_INSTRUCTION)),
         ),
     )
+}
+
+// Boundaries are local decoder batch marks, not offsets in a transcript. A removed or
+// edited part cannot be restored. A fresh generation starts with an empty trail.
+internal class CodexResumeTrail {
+    private var owner: Uuid? = null
+    private val cuts = linkedSetOf<String>()
+    private fun stamp(part: UIMessagePart?) = (part?.metadata?.get("_codexBatch") as? JsonPrimitive)?.content
+
+    fun resume(id: Uuid, parts: List<UIMessagePart>, text: String, model: Model): List<UIMessage>? {
+        val end = stamp(parts.lastOrNull()) ?: return null
+        if (end.isBlank() || parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text } != text) return null
+        if (id != owner) { cuts.clear(); owner = id }
+        cuts += end
+        return expand(listOf(UIMessage(id = id, role = MessageRole.ASSISTANT, parts = parts, modelId = model.id)))
+    }
+
+    fun expand(messages: List<UIMessage>): List<UIMessage> {
+        if (cuts.isEmpty()) return messages
+        val seen = mutableSetOf<String>()
+        return buildList {
+            for (m in messages) {
+                if (m.id != owner || m.role != MessageRole.ASSISTANT) { add(m); continue }
+                val range = mutableListOf<UIMessagePart>()
+                for ((i, part) in m.parts.withIndex()) {
+                    val mark = stamp(part)
+                    if (mark == null || mark !in cuts) { range += part; continue }
+                    // Reuse completed, opaque reasoning / results only in their wire form.
+                    when (part) {
+                        is UIMessagePart.Text -> range += part
+                        is UIMessagePart.Reasoning -> if (part.finishedAt != null &&
+                            (part.metadata?.get("encrypted_content") as? JsonPrimitive)?.let { it.isString && it.content.isNotBlank() } == true) range += part
+                        is UIMessagePart.Tool -> if (part.isExecuted) range += part
+                        is UIMessagePart.ServerTool -> if (part.isFinished) range += part
+                        else -> range += part
+                    }
+                    if (stamp(m.parts.getOrNull(i + 1)) == mark || !seen.add(mark)) continue
+                    if (range.isNotEmpty()) { add(m.copy(parts = range.toList())); range.clear() }
+                    add(UIMessage.user(TRUNCATION_RESUME_INSTRUCTION).copy(isSynthetic = true))
+                }
+                if (range.isNotEmpty()) add(m.copy(parts = range))
+            }
+        }
+    }
+}
 
 /**
  * Assistant/model custom Body entries are legacy-compatible by default, but can be
@@ -617,6 +691,27 @@ class GenerationLoop(
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val providerImpl = providerManager.getProviderByType(provider)
         val requestProviderIds = setOf(owningProvider.id, provider.id)
+        // v1090: keep the effective Web login for later tool steps of this same answer.
+        val table = inputTransformers.filterIsInstance<RoundTableProgress>().singleOrNull()
+        var replyWeb = (provider as? ProviderSetting.GeminiWeb)?.let { web ->
+            table?.webLogin?.takeIf { it.id == web.id } ?: web
+        }
+        // v1093: independent run for every discussion participant, even with identical models.
+        // Cache routing stays as before. Only ordinary conversation follow-ups share an idle socket.
+        val transfer = (provider as? ProviderSetting.Codex)?.takeIf { it.incrementalTransfer || (it.uploadCompression && table != null) }
+            ?.copy()?.apply {
+                transferLane = when {
+                    agentCodexCache != null -> "child:${agentCodexCache.threadId}"
+                    useReplyBriefs && conversationId != null -> "chat:$conversationId"
+                    else -> "run:${Uuid.random()}"
+                }
+            }
+        // v1098: one ordinary Codex answer, never a child, another conversation or a different provider.
+        val codexTrail = if (provider is ProviderSetting.Codex && useReplyBriefs && table == null && agentCodexCache == null)
+            CodexResumeTrail() else null
+        val trafficBatches = if (transfer?.incrementalTransfer == true && agentCodexCache == null &&
+            inputTransformers.none { it is me.rerere.rikkahub.service.RoundTableBatches })
+            me.rerere.rikkahub.service.RoundTableBatches() else null
 
         var messages: List<UIMessage> = messages
 
@@ -629,6 +724,18 @@ class GenerationLoop(
                 it.canResumeExecution
             } ?: emptyList()
 
+            // v1089: a stored web approval is not a grant to a different login or transport.
+            if (pendingTools.isNotEmpty()) {
+                val web = replyWeb
+                val origin = if (useReplyBriefs && conversationId != null && web?.enableWebTools == true &&
+                    me.rerere.rikkahub.data.gemini.webPickRoute(web, true, assistant.customHeaders + model.customHeaders) ==
+                    me.rerere.rikkahub.data.gemini.webVideoRoute(web))
+                    me.rerere.rikkahub.data.gemini.webToolOrigin(web, conversationId.toString()) else null
+                check(messages.last().getTools().none { !it.isExecuted && it.webOrigin()?.let { was -> was != origin } == true }) {
+                    "原来的 Gemini 网页账号或工具开关已变化，未在其他通道继续执行。"
+                }
+            }
+            val monitor = if (useReplyBriefs) currentCoroutineContext()[ToolMonitor] else table?.monitor
             val toolsToProcess: List<UIMessagePart.Tool>
 
             // Skip generation if we have approved/denied tool calls to handle
@@ -651,6 +758,7 @@ class GenerationLoop(
                         defaultCwd = workspaceCwd, workspaceId = assistant.workspaceId?.toString())
                 } else null
                 generateInternal(
+                    codexTrail = codexTrail,
                     freshRetryAnswer = separate,
                     onRawFinish = if (onAgentStepEnd == null) null else { reason, missing, body, issue ->
                         stepRawFinish = reason; missingSentinel = missing; nonStreamBody = body; agentProtocolIssue = issue
@@ -678,10 +786,11 @@ class GenerationLoop(
                             )
                         )
                     },
-                    transformers = inputTransformers,
+                    transformers = if (trafficBatches == null) inputTransformers else inputTransformers + trafficBatches,
                     model = model,
                     providerImpl = providerImpl,
-                    provider = provider,
+                    provider = replyWeb ?: transfer ?: provider,
+                    webSwitched = { replyWeb = it; table?.webLogin = it },
                     tools = acpGrant ?: tools,
                     memories = memories ?: emptyList(),
                     stream = assistant.streamOutput,
@@ -727,6 +836,13 @@ class GenerationLoop(
                 onAgentStepEnd?.invoke(stepRawFinish, toolCalls.isNotEmpty(), missingSentinel, nonStreamBody, agentProtocolIssue)
                 // Only an observing agent can receive this signal. Do not execute a tool reconstructed from a broken step.
                 if (agentProtocolIssue != null) break
+                if (table != null && toolCalls.isNotEmpty()) {
+                    val last = messages.last()
+                    if (me.rerere.rikkahub.service.RoundTableFinishReason.isTruncated(last.finishReason) ||
+                        (last.truncatedWithoutSentinel && last.finishReason.isNullOrBlank())) {
+                        throw IllegalStateException("圆桌工具请求在确认前中断，未执行未完成的调用。")
+                    }
+                }
                 if (toolCalls.isEmpty()) {
                     // no tool calls, break
                     break
@@ -734,14 +850,14 @@ class GenerationLoop(
 
                 // Check for tools that need approval
                 var hasPendingApproval = false
-                val updatedTools = toolCalls.map { tool ->
+                val waiting = toolCalls.map { tool ->
                     val toolDef = tools.find { it.name == tool.toolName }
                     when {
                         // Tool needs approval and state is Auto -> set to Pending
                         toolDef?.needsApproval(tool.inputAsJson()) == true &&
                             tool.approvalState is ToolApprovalState.Auto -> {
                             hasPendingApproval = true
-                            tool.copy(approvalState = ToolApprovalState.Pending)
+                            tool.copy(approvalState = ToolApprovalState.Pending())
                         }
                         // State is Pending -> keep waiting
                         tool.approvalState is ToolApprovalState.Pending -> {
@@ -753,17 +869,31 @@ class GenerationLoop(
                     }
                 }
 
-                // If any tools were updated to Pending, update the message and break
-                if (updatedTools != toolCalls) {
-                    val lastMessage = messages.last()
-                    val updatedParts = lastMessage.parts.map { part ->
-                        if (part is UIMessagePart.Tool) {
-                            updatedTools.find { it.toolCallId == part.toolCallId } ?: part
-                        } else {
-                            part
+                // v1094: only newly pending calls, never questions or already exempt tools.
+                val reviewable = if (monitor?.review == null) emptyList() else waiting.filterIndexed { i, item ->
+                    item.isPending && toolCalls[i].approvalState is ToolApprovalState.Auto &&
+                        item.toolName != "ask_user" && tools.firstOrNull { it.name == item.toolName }?.requiresUserInput == false &&
+                        item.toolCallId.isNotBlank() && toolCalls.count { it.toolCallId == item.toolCallId } == 1
+                }
+                val decisions = if (reviewable.isEmpty()) waiting else {
+                    val reviews = monitor?.review?.invoke(messages, tools, reviewable).orEmpty()
+                    currentCoroutineContext().ensureActive()
+                    waiting.map { item ->
+                        val review = reviews[item.toolCallId]?.takeIf { item in reviewable }
+                        when {
+                            review == null -> item
+                            review.approved -> item.copy(approvalState = ToolApprovalState.AutoApproved(review.reason))
+                            else -> item.copy(approvalState = ToolApprovalState.Pending(review.reason))
                         }
-                    }
-                    messages = messages.dropLast(1) + lastMessage.copy(parts = updatedParts)
+                    }.also { batch -> hasPendingApproval = batch.any { it.isPending } }
+                }
+                val updatedTools = if (monitor != null && (hasPendingApproval || decisions.any {
+                        it.approvalState is ToolApprovalState.AutoApproved
+                    })) decisions.map { item ->
+                    item.waitingForBatch(monitor.target(item.toolName), tools.any { it.name == item.toolName })
+                } else decisions
+                if (updatedTools != toolCalls) {
+                    messages = messages.dropLast(1) + messages.last().replaceBatch(toolCalls, updatedTools)
                     emit(GenerationChunk.Messages(messages))
                 }
 
@@ -777,30 +907,60 @@ class GenerationLoop(
             } else {
                 // Resuming after user interaction - use the resumable tools directly.
                 Log.i(TAG, "generateText: resuming with ${pendingTools.size} resumable tools")
-                toolsToProcess = messages.last().getTools().filter { it.canResumeExecution }
+                if (monitor == null) {
+                    toolsToProcess = messages.last().getTools().filter { it.canResumeExecution }
+                } else {
+                    // v1082: old records can contain Auto siblings of an approved call too. Never
+                    // assume a new policy or a different workspace was covered by the original tap.
+                    val waiting = messages.last().getTools().filterNot { it.isExecuted }
+                    val rechecked = waiting.map { call ->
+                        val def = tools.firstOrNull { it.name == call.toolName }
+                        val auto = call.approvalState as? ToolApprovalState.AutoApproved
+                        if (auto != null && (!monitor.autoApprovalEnabled() || def?.requiresUserInput == true)) {
+                            call.copy(approvalState = ToolApprovalState.Pending(auto.reason))
+                        } else if (call.approvalState == ToolApprovalState.Auto && !call.changedTarget(monitor.target(call.toolName)) &&
+                            (call.unboundMutation() || def?.needsApproval(call.inputAsJson()) == true)) {
+                            call.copy(approvalState = ToolApprovalState.Pending())
+                        } else call
+                    }
+                    if (rechecked.any { it.isPending }) {
+                        validateApproval?.invoke()
+                        // Every outstanding slot keeps the first known route, even when a policy
+                        // change causes a second approval cycle for a different member of the batch.
+                        val bound = rechecked.map { item ->
+                            item.waitingForBatch(monitor.target(item.toolName), tools.any { it.name == item.toolName })
+                        }
+                        messages = messages.dropLast(1) + messages.last().replaceBatch(waiting,bound)
+                        emit(GenerationChunk.Messages(messages))
+                        break
+                    }
+                    toolsToProcess = waiting
+                }
+            }
+
+            if (pendingTools.isNotEmpty() && useReplyBriefs) {
+                val reader = inputTransformers.firstOrNull { it is ChatExportImages } as? ChatExportImages
+                if (reader != null && toolsToProcess.any { it.toolName == reader.tool.name }) {
+                    validateApproval?.invoke()
+                    val effective = messages.forSmartRequest().replyRequestView(keepWorkingTail = true)
+                        .expandNotices().limitedWithSummary(assistant.contextMessageLimit)
+                    reader.prepareResumedBatch(toolsToProcess, effective)
+                }
             }
 
             // Handle tools (execute approved tools, handle denied tools)
-            val executedTools = arrayListOf<UIMessagePart.Tool>()
             val approvedBatch = stepIndex == 0 && pendingTools.isNotEmpty() && validateApproval != null
-            fun ensureSelected() {
-                if (!approvedBatch) return
-                try { validateApproval?.invoke() }
-                catch (error: Exception) {
-                    abandonApproval?.invoke(executedTools)
-                    throw error
-                }
-            }
-            toolsToProcess.forEach { tool ->
-                // The producer runs on IO. Recheck after switching dispatcher and before
-                // EACH pending action, outside runCatching so stale input cannot trigger a model.
-                if (approvedBatch) currentCoroutineContext().ensureActive()
-                ensureSelected()
+            // v1082: the producer runs on IO. Recheck each pending action and check the owner again
+            // after the final action, outside runCatching. A stale approval must never run a new model.
+            val executedTools = runToolBatch(
+                messages.last(), toolsToProcess, monitor, toolOutputsReadable == true || table?.localReads == true,
+                if (approvedBatch) validateApproval else null, abandonApproval,
+            ) { tool, meter ->
                 when (tool.approvalState) {
                     is ToolApprovalState.Denied -> {
                         // Tool was denied by user
                         val reason = (tool.approvalState as ToolApprovalState.Denied).reason
-                        executedTools += tool.copy(
+                        tool.copy(
                             output = listOf(
                                 UIMessagePart.Text(
                                     json.encodeToString(
@@ -819,7 +979,7 @@ class GenerationLoop(
                     is ToolApprovalState.Answered -> {
                         // Tool was answered by user (e.g., ask_user tool)
                         val answer = (tool.approvalState as ToolApprovalState.Answered).answer
-                        executedTools += tool.copy(
+                        tool.copy(
                             output = listOf(
                                 UIMessagePart.Text(answer)
                             )
@@ -827,12 +987,16 @@ class GenerationLoop(
                     }
 
                     is ToolApprovalState.Pending -> {
-                        // Should not reach here, but just in case
+                        error("Cannot execute a pending tool")
                     }
 
                     else -> {
                         // Auto or Approved - execute the tool
-                        runCatching {
+                        if (monitor != null && tool.changedTarget(monitor.target(tool.toolName))) {
+                            tool.copy(output=listOf(UIMessagePart.Text(
+                                """{"error":"工具或工作区已变化，本次操作未执行。"}"""
+                            )))
+                        } else runCatching {
                             val toolDef = tools.find { toolDef -> toolDef.name == tool.toolName }
                                 ?: error("Tool ${tool.toolName} not found")
                             val args = runCatching {
@@ -842,24 +1006,25 @@ class GenerationLoop(
                             }
                             Log.i(TAG, "generateText: executing tool ${toolDef.name} with args: $args")
                             val result = toolDef.execute(args)
+                            meter?.resultArrived()
                             // v1017：判据从「工具名里有没有 shell」换成「这个工作区到底能不能把
                             // /tool_outputs 里的文件读回来」。没传值时（圆桌/群/子代理）保持旧判据。
                             val canReadBackToolOutputs = toolOutputsReadable
                                 ?: tools.any { it.name == "workspace_shell" }
-                            executedTools += tool.copy(
+                            tool.copy(
                                 output = maybeTruncateToolOutput(
                                     tool.toolCallId,
                                     tool.toolName,
-                                    result,
+                                    if (monitor != null && result.isEmpty()) listOf(UIMessagePart.Text("{}")) else result,
                                     canReadBackToolOutputs,
                                     toolOutputCharLimit,
                                 )
                             )
-                        }.onFailure {
+                        }.getOrElse {
                             // 取消必须向上传播，否则停止生成会被误报为工具执行错误
                             if (it is CancellationException) throw it
                             it.printStackTrace()
-                            executedTools += tool.copy(
+                            tool.copy(
                                 output = listOf(
                                     UIMessagePart.Text(
                                         json.encodeToString(
@@ -880,22 +1045,11 @@ class GenerationLoop(
                     }
                 }
             }
-
-            // A version can change while the last tool in a batch is running too.
-            ensureSelected()
-            if (executedTools.isEmpty()) {
-                // No results to add (all tools were pending)
-                break
-            }
-
+            if (executedTools.isEmpty()) break
             // Update last message with executed tools (NOT create TOOL message)
             val lastMessage = messages.last()
-            val updatedParts = lastMessage.parts.map { part ->
-                if (part is UIMessagePart.Tool) {
-                    executedTools.find { it.toolCallId == part.toolCallId } ?: part
-                } else part
-            }
-            messages = messages.dropLast(1) + lastMessage.copy(parts = updatedParts)
+            messages = messages.dropLast(1) + lastMessage.replaceBatch(toolsToProcess, executedTools)
+            table?.record(executedTools, messages.last())
             emit(
                 GenerationChunk.Messages(
                     messages.transforms(
@@ -908,15 +1062,29 @@ class GenerationLoop(
                 )
             )
 
+            if (executedTools.any { it.isPending }) break
             // v1034：工具批次刚全部跑完、还没拿结果去请求下一次模型 —— 这是唯一安全的压缩点：
             // 工具都有结果了（不会留下无法续跑的工具调用），模型也还没往下写。
             // 钩子默认 { false }，用户没打开「自动压缩」时这一行不产生任何影响。
+            trafficBatches?.record(executedTools)
             onExecutedBatch?.invoke(executedTools)
             if (messages.lastOrNull()?.let { pauseAfterTools(it) } == true) break
+            if (table != null && stepIndex + 1 == maxSteps) {
+                throw IllegalStateException("本段工具步骤已用完，结果已保留。")
+            }
         }
 
     }.let { upstream ->
-        if (agentCodexCache == null) upstream.flowOn(Dispatchers.IO) else flow {
+        if (inputTransformers.any { it is RoundTableProgress } ||
+            (useReplyBriefs && agentCodexCache == null && model.findProvider(settings.providers) is ProviderSetting.Codex)) flow {
+            // v1095: flowOn cancels its buffered output on failure. Drain confirmed steps first.
+            var interrupted: Exception? = null
+            emitAll(upstream.catch { cause ->
+                if (cause is CancellationException || cause !is Exception) throw cause
+                interrupted = cause
+            }.flowOn(Dispatchers.IO))
+            interrupted?.let { throw it }
+        } else if (agentCodexCache == null) upstream.flowOn(Dispatchers.IO) else flow {
             // An upstream failure must not cancel buffered messages before the agent can persist its
             // checkpoint. Drain successful messages normally, then deliver the same interruption.
             var interrupted: CodexChildInterrupted? = null
@@ -926,6 +1094,7 @@ class GenerationLoop(
     }
 
     private suspend fun generateInternal(
+        codexTrail: CodexResumeTrail?,
         onRawFinish: ((String?, Boolean, Boolean?, String?) -> Unit)? = null,
         assistant: Assistant,
         settings: Settings,
@@ -935,6 +1104,7 @@ class GenerationLoop(
         model: Model,
         providerImpl: Provider<ProviderSetting>,
         provider: ProviderSetting,
+        webSwitched: (ProviderSetting.GeminiWeb) -> Unit,
         tools: List<Tool>,
         memories: List<AssistantMemory>,
         stream: Boolean,
@@ -984,7 +1154,10 @@ class GenerationLoop(
         val videoSession = transformers.firstOrNull { it is me.rerere.rikkahub.data.codex.CodexVideoSession }
             as? me.rerere.rikkahub.data.codex.CodexVideoSession
         videoSession?.beforeWindow(requestHistory)
-        val internalMessages = buildList {
+        val exportImages = transformers.firstOrNull { it is ChatExportImages } as? ChatExportImages
+        exportImages?.beforeWindow(requestHistory)
+        val table = transformers.filterIsInstance<RoundTableProgress>().singleOrNull()
+        val preparedMessages = buildList {
             val system = buildString {
                 val effectiveSystemPrompt =
                     if (assistant.allowConversationSystemPrompt && !conversationSystemPrompt.isNullOrBlank()) {
@@ -1005,6 +1178,7 @@ class GenerationLoop(
                 tools.forEach { tool ->
                     // Its description belongs in tools only. Never add a blank prompt to a text-only window.
                     if (videoSession != null && tool === videoSession.tool) return@forEach
+                    if (exportImages != null && tool === exportImages.tool) return@forEach
                     appendLine()
                     append(tool.systemPrompt(model, requestHistory))
                 }
@@ -1051,7 +1225,8 @@ class GenerationLoop(
                         // message window. Do not switch on main-chat tools or agent bookkeeping.
                         val discussionPrefix = conversationId != null && onRawFinish == null && !useReplyBriefs &&
                             prepared.any { it.isSmartCompressionSummary || it.isForkSummary() }
-                        if (useReplyBriefs || discussionPrefix) prepared.limitedWithSummary(assistant.contextMessageLimit)
+                        if (table != null) table.window(prepared, assistant.contextMessageLimit)
+                        else if (useReplyBriefs || discussionPrefix) prepared.limitedWithSummary(assistant.contextMessageLimit)
                         else prepared.limitContext(assistant.contextMessageLimit)
                     }
             )
@@ -1063,17 +1238,39 @@ class GenerationLoop(
             settings = settings,
             conversationModeInjectionIds = conversationModeInjectionIds,
             conversationLorebookIds = conversationLorebookIds,
+            canReadDocuments = tools.any { it.name == me.rerere.rikkahub.data.ai.tools.READ_DOCUMENT_TOOL },
             processingStatus = processingStatus,
             workspaceCwd = workspaceCwd,
         )
 
+        val internalMessages = codexTrail?.expand(preparedMessages) ?: preparedMessages
         var messages: List<UIMessage> = if (fresh == null) messages else messages + fresh
+        // v1095: only the round table's own read-only list, not the primary chat grant.
+        val tableWeb = table != null && provider is ProviderSetting.GeminiWeb && provider.enableWebTools && tools.isNotEmpty()
+        val webVideoTurn = if ((useReplyBriefs || tableWeb) && conversationId != null && provider is ProviderSetting.GeminiWeb)
+            me.rerere.rikkahub.data.gemini.WebVideoTurn().apply {
+                onSwitch=webSwitched
+                tableTools = tableWeb
+                boundLogin = tableWeb && table?.hasTools() == true
+            } else null
+        val transferMeter = if ((provider is ProviderSetting.Codex && provider.incrementalTransfer) || webVideoTurn != null)
+            me.rerere.ai.core.IncrementalMeter(messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.incrementalUsage)
+        else null
+        if (provider is ProviderSetting.Codex && provider.transferLane != null) provider.transferMeter = transferMeter
+        webVideoTurn?.traffic = transferMeter
+        fun List<UIMessage>.withTransfer(): List<UIMessage> {
+            val row = lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT } ?: return this
+            val count = transferMeter?.snapshot() ?: return this
+            return if (row.incrementalUsage == count) this else dropLast(1) + row.copy(incrementalUsage = count)
+        }
         val params = TextGenerationParams(
             model = model,
             temperature = assistant.temperature,
             topP = assistant.topP,
             maxTokens = assistant.maxTokens,
-            tools = if (videoSession == null || videoSession.hasAvailableVideo()) tools
+            tools = if (exportImages != null && !exportImages.hasImages()) {
+                tools.filterNot { it === exportImages.tool || (videoSession != null && !videoSession.hasAvailableVideo() && it === videoSession.tool) }
+            } else if (videoSession == null || videoSession.hasAvailableVideo()) tools
                 else tools.filterNot { it === videoSession.tool },
             reasoningLevel = assistant.reasoningLevel,
             customHeaders = buildList {
@@ -1119,6 +1316,41 @@ class GenerationLoop(
             if (row.modelId == null) row.copy(modelId = previousStepMessage?.modelId?.toString()) else row
         }.toMutableList()
         val billingModel = model.id.toString()
+        // v1096: match physical transfers to this one receipt, not the UI step number.
+        var transferStart = 0
+        fun transfers(): List<String> = when {
+            provider !is ProviderSetting.Codex -> emptyList()
+            !provider.incrementalTransfer -> listOf("N")
+            else -> transferMeter?.since(transferStart).orEmpty()
+        }
+        var trace: CodexInputTrace? = null
+        fun nextRequestParams(): TextGenerationParams {
+            if (codexTrail == null) return params
+            val next = CodexInputTrace()
+            trace = next
+            return params.copy().also { it.codexInputTrace = next }
+        }
+        fun hasSubmission(usage: TokenUsage?): Boolean = usage != null || trace?.submitted == true ||
+            transferMeter?.since(transferStart)?.isNotEmpty() == true
+        fun receipt(usage: TokenUsage?): BillingRequest {
+            val row = BillingRequest.from(usage, billingModel)
+            if (provider !is ProviderSetting.Codex) return row
+            return row.copy(cacheReported = usage?.cacheReported ?: false, transfers = transfers(),
+                contextEvidence = trace?.snapshot())
+        }
+        // Interrupted attempts must survive even if the retry budget ends here. Never
+        // publish an unexecuted action or a previous attempt's cache reading as current.
+        suspend fun publishFailedCodex(base: List<UIMessage>, usage: TokenUsage?) {
+            val last = base.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT } ?: return
+            val next = last.copy(
+                cumulativeRequestCount = entryCumulativeRequestCount + roundsRequestCount,
+                cumulativeUsage = roundsUsage?.let { entryCumulativeUsage.accumulate(it) } ?: last.cumulativeUsage,
+                billingRequests = billingRequests.toList(),
+                incrementalUsage = transferMeter?.snapshot() ?: last.incrementalUsage,
+                usage = usage ?: last.usage?.copy(cachedTokens = 0, cacheReported = false),
+            )
+            onUpdateMessages(base.dropLast(1) + next)
+        }
         val stepStats = GenerationStepStats(
             previousStepMessage?.stepCount,
             previousStepMessage?.cumulativeRequestCount,
@@ -1138,7 +1370,7 @@ class GenerationLoop(
             val completedStepCount = stepStats.complete()
             // v304：本函数被调用 = 这一轮模型请求走完了 → 请求次数 +1（本轮没报用量也照样算）
             roundsRequestCount += 1
-            billingRequests.add(BillingRequest.from(round, billingModel))
+            billingRequests.add(receipt(round))
             if (round != null) {
                 roundsUsage = roundsUsage.accumulate(round)
             }
@@ -1174,6 +1406,11 @@ class GenerationLoop(
                     cumulativeGenerationMs = totalGenerationMs,
                     cumulativeRequestCount = entryCumulativeRequestCount + roundsRequestCount,
                     billingRequests = billingRequests.toList(),
+                    // When the complete receipt is absent the last known context size remains useful,
+                    // but the previous request's cached count must not be reported for this one.
+                    usage = if (round == null && provider is ProviderSetting.Codex)
+                        list[idx].usage?.copy(cachedTokens = 0, cacheReported = false) else list[idx].usage,
+                    incrementalUsage = transferMeter?.snapshot() ?: list[idx].incrementalUsage,
                     stepCount = completedStepCount,
                     briefReceiptKey = if (round != null && round.promptTokens > 0) sentBriefKey else null,
                     replyBrief = if (useReplyBriefs) null else list[idx].replyBrief,
@@ -1184,7 +1421,10 @@ class GenerationLoop(
 
         try {
             val acp = params.tools as? AcpGrant
-            if (stream || acp != null) {
+            // v1095: Codex consumes a stream even when the user wants whole-message display.
+            // Keep display mode, but own the partial right here instead of losing it in generateText.
+            val collectTableCodex = !stream && table != null && provider is ProviderSetting.Codex
+            if (stream || acp != null || collectTableCodex) {
                 // 每次重试都从本次模型调用开始前的消息快照重新合并，避免将重试响应
                 // 追加到已经展示的半截回复后面。预先创建助手消息可让所有尝试复用同一 ID，
                 // ChatService 因而会覆盖当前分支，而不是创建新的候选消息。
@@ -1227,14 +1467,21 @@ class GenerationLoop(
                     onRawFinish?.invoke(null, false, null, null)
                     var lastAgentFinish: me.rerere.ai.ui.StreamChunk.Finish? = null
                     val attemptStartParts = responseBaseMessages.lastOrNull()?.parts?.size ?: 0
+                    transferStart = transferMeter?.position() ?: 0
                     val streamChunkHandler = StreamChunkHandler(model)
                     var attemptMessages = responseBaseMessages
                     val requestCountAtStart = roundsRequestCount
                     try {
+                        webVideoTurn?.apply {
+                            continuing = providerInput !== internalMessages
+                            resumeBase = if (continuing) internalMessages else null
+                            reconcile = null
+                        }
                         providerImpl.streamText(
                             providerSetting = provider,
-                            messages = providerInput,
-                            params = params
+                            // v1088: the non-serializable wrapper is only used for the web channel's own picks.
+                            messages = me.rerere.rikkahub.data.gemini.webChatInput(providerInput, provider, webVideoTurn != null, webVideoTurn, responseBaseMessages.last().id),
+                            params = nextRequestParams()
                         ).collect { chunk ->
                             try {
                                 // v263：网络重试或截断续跑的提示，收到新内容后即消失
@@ -1263,9 +1510,10 @@ class GenerationLoop(
                                 }
                                 // v1061: the already visible response carries the last reported bill even if EOF
                                 // never arrives. Only the emitted copy gets this preview; fold uses the original.
-                                onUpdateMessages(attemptMessages.withReportedBill(
+                                if (collectTableCodex) table?.hiddenChunk(attemptMessages.withTransfer().last())
+                                else onUpdateMessages(attemptMessages.withTransfer().withReportedBill(
                                     entryCumulativeUsage, roundsUsage, entryCumulativeRequestCount + roundsRequestCount,
-                                    billingRequests, streamChunkHandler.reportedUsage, billingModel,
+                                    billingRequests, streamChunkHandler.reportedUsage, billingModel, transfers(),
                                 ))
                                 if (completed != null) {
                                     // A committed local effect is not part of the text that may be discarded.
@@ -1310,6 +1558,10 @@ class GenerationLoop(
                             }
                             onUpdateMessages(messages)
                         }
+                        if (assistantIndex >= 0 && webVideoTurn?.continuing == true) {
+                            webVideoTurn.reconcile?.invoke(messages[assistantIndex])
+                            webVideoTurn.reconcile = null
+                        }
                         // v263：本轮流正常收尾，检查是否「没写完就被掐断」。是且还有额度 → 续跑。
                         val lastAssistant = messages.getOrNull(assistantIndex)
                         val partialText = lastAssistant
@@ -1340,6 +1592,11 @@ class GenerationLoop(
                             ?.drop(requestStartPartCount)
                             ?.none { it is UIMessagePart.Tool } ?: true
                         val emptyThisRound = partialText.isBlank() && noToolThisRound
+                        if (table != null && lastAssistant != null && !blockedByPolicy &&
+                            lastAssistant.parts.drop(requestStartPartCount).none { it.hasTableOutput() } &&
+                            (lastAssistant.getTools().any { it.isExecuted } || table.hasTools())) {
+                            throw IllegalStateException("圆桌工具已返回结果，但本步没有收到答复。")
+                        }
                         if (
                             // v272：预算按「基线+本轮」累计判定 —— 同一消息跨次生成的
                             // 续跑总次数封顶在设置值，与弹窗、底部统计同口径
@@ -1407,7 +1664,9 @@ class GenerationLoop(
                             providerInput = buildResumeProviderInput(
                                 internalMessages = internalMessages,
                                 partialText = resumePartialText,
+                                sourceParts = resumeAssistant?.parts.orEmpty().drop(requestStartPartCount),
                                 model = model,
+                                trail = codexTrail, answerId = resumeAssistant?.id,
                             )
                             // 展示基线推进到当前半截回答：新一轮增量会追加进同一条助手消息
                             //（StreamChunkHandler 对末尾助手消息做追加），界面不会多出一页；
@@ -1462,6 +1721,13 @@ class GenerationLoop(
                         // 取消信号本身也原样上抛（协程未取消却收到取消信号的罕见竞态不续跑）。
                         if (error is CancellationException) throw error
                         currentCoroutineContext().ensureActive()
+                        if (collectTableCodex && roundsRequestCount == requestCountAtStart &&
+                            attemptMessages.last().parts.drop(requestStartPartCount).any { it.hasTableOutput() }) {
+                            onUpdateMessages(attemptMessages.withTransfer().withReportedBill(
+                                entryCumulativeUsage, roundsUsage, entryCumulativeRequestCount + roundsRequestCount,
+                                billingRequests, streamChunkHandler.reportedUsage, billingModel, transfers(),
+                            ))
+                        }
                         // v297：这一轮虽然断了，但服务商可能**已经报过用量** —— Claude 在
                         // message_start 就报 input_tokens、Gemini 每个分片都带 usageMetadata。
                         // 不在中断路径上记账，注释与界面文案承诺的「中断/重跑的轮也已计入」就是假的
@@ -1471,11 +1737,21 @@ class GenerationLoop(
                         // 「基线 + roundsUsage」的绝对值把它一并写进去。用户主动取消在上面已上抛。
                         // v1061: a post-finish empty-reply error can enter this handler after accounting.
                         // Keep the original retry/stop decisions; never charge the same attempt twice.
-                        if (roundsRequestCount == requestCountAtStart) {
-                            streamChunkHandler.reportedUsage?.let { roundsUsage = roundsUsage.accumulate(it) }
+                        trace?.let { receipt ->
+                            val last = attemptMessages.last()
+                            val reconciled = receipt.reconcile(last.parts)
+                            if (reconciled !== last.parts) attemptMessages = attemptMessages.dropLast(1) + last.copy(parts = reconciled)
+                        }
+                        val failedUsage = streamChunkHandler.reportedUsage ?: trace?.failureUsage
+                        if (roundsRequestCount == requestCountAtStart && (codexTrail == null || hasSubmission(failedUsage))) {
+                            failedUsage?.let { roundsUsage = roundsUsage.accumulate(it) }
                             // v304：中断的那一轮也算发出去过一次请求（按次计费的中转站照收）
                             roundsRequestCount += 1
-                            billingRequests.add(BillingRequest.from(streamChunkHandler.reportedUsage, billingModel))
+                            billingRequests.add(receipt(failedUsage))
+                            if (codexTrail != null) {
+                                val last = attemptMessages.last().removeNewUnexecutedToolsAfter(requestStartPartCount)
+                                publishFailedCodex(attemptMessages.dropLast(1) + last, failedUsage)
+                            }
                         }
                         // v303：中断轮的时间同样只进计数器、**不在此处写消息**（理由同上：
                         // 此刻 messages 还是上一轮的旧快照，写库会把界面上已显示的半截内容回退掉）。
@@ -1492,6 +1768,24 @@ class GenerationLoop(
                         // v292（用户拍板「全拆黑名单」）：不再按错误分类过滤——除上面的取消
                         // 保护外，任何服务商报错（含密钥错/余额类）都按中断续跑处理，
                         // 烧到次数用尽为止；原始错误文案始终展示给用户。
+                        // v1095: the seat coordinator owns continuations. Never silently replay an
+                        // already visible partial from responseBaseMessages, losing its new text.
+                        if (table != null && (table.hasTools() || table.hasPrior ||
+                                attemptMessages.lastOrNull()?.parts?.any { it.hasTableOutput() } == true)) {
+                            if (provider is ProviderSetting.Codex && transfers().isNotEmpty()) {
+                                val attempt = attemptMessages.withTransfer()
+                                val current = attempt.last()
+                                val settled = current.removeNewUnexecutedToolsAfter(requestStartPartCount).copy(
+                                    billingRequests = billingRequests.toList(),
+                                    cumulativeRequestCount = entryCumulativeRequestCount + roundsRequestCount,
+                                    cumulativeUsage = roundsUsage?.let { entryCumulativeUsage.accumulate(it) } ?: current.cumulativeUsage,
+                                    usage = if (streamChunkHandler.reportedUsage == null)
+                                        current.usage?.copy(cachedTokens = 0, cacheReported = false) else current.usage,
+                                )
+                                onUpdateMessages(attempt.dropLast(1) + settled)
+                            }
+                            throw error
+                        }
                         val interruptedMaxResumes = truncationAutoResumeMax.coerceIn(0, 99)
                         val interruptedMessage = attemptMessages.lastOrNull {
                             it.role == MessageRole.ASSISTANT
@@ -1499,6 +1793,21 @@ class GenerationLoop(
                         val interruptedPartial = interruptedMessage
                             ?.textSincePartCount(requestStartPartCount)
                             .orEmpty()
+                        // v288：本轮按哪种方式接回来，下面状态提示、日志、分支三处共用这一个判断
+                        val regenerating = resumeStrategy == ResumeStrategy.REGENERATE
+                        // v1098: the provider may have already executed a call even though this
+                        // attempt has no prose, or regeneration discards its partial prose. Never
+                        // replay that step against the pre-operation baseline. Preserve only new
+                        // completed outputs. Existing retry limits and user cancellation still apply.
+                        if (codexTrail != null && (interruptedPartial.isBlank() || regenerating ||
+                                baselineResumeCount + truncatedResumeCount >= interruptedMaxResumes)) {
+                            val completed = trace?.completedWork(interruptedMessage?.parts?.drop(attemptStartParts).orEmpty()).orEmpty()
+                            if (completed.isNotEmpty()) {
+                                val base = responseBaseMessages.last()
+                                responseBaseMessages = responseBaseMessages.dropLast(1) + base.copy(parts = base.parts + completed)
+                                providerInput = providerInput + base.copy(parts = completed)
+                            }
+                        }
                         if (
                             // v272：预算按「基线+本轮」累计判定（与截断路径同口径）
                             baselineResumeCount + truncatedResumeCount < interruptedMaxResumes &&
@@ -1506,8 +1815,6 @@ class GenerationLoop(
                             interruptedPartial.isNotBlank()
                         ) {
                             truncatedResumeCount++
-                            // v288：本轮按哪种方式接回来，下面状态提示、日志、分支三处共用这一个判断
-                            val regenerating = resumeStrategy == ResumeStrategy.REGENERATE
                             acp?.regenerateThisAttempt = regenerating
                             processingStatus.value = context.getString(
                                 if (regenerating) {
@@ -1549,7 +1856,7 @@ class GenerationLoop(
                                         )
                                     }
                                 }
-                                onUpdateMessages(responseBaseMessages.withReportedBill(
+                                onUpdateMessages(responseBaseMessages.withTransfer().withReportedBill(
                                     entryCumulativeUsage, roundsUsage, entryCumulativeRequestCount + roundsRequestCount,
                                     billingRequests, null, billingModel,
                                 ))
@@ -1577,7 +1884,7 @@ class GenerationLoop(
                                             resumeCount = baselineResumeCount + truncatedResumeCount
                                         )
                                     }
-                                    onUpdateMessages(attemptMessages.withReportedBill(
+                                    onUpdateMessages(attemptMessages.withTransfer().withReportedBill(
                                         entryCumulativeUsage, roundsUsage, entryCumulativeRequestCount + roundsRequestCount,
                                         billingRequests, null, billingModel,
                                     ))
@@ -1596,7 +1903,9 @@ class GenerationLoop(
                                 providerInput = buildResumeProviderInput(
                                     internalMessages = internalMessages,
                                     partialText = interruptedPartial,
+                                    sourceParts = continuedMessage?.parts.orEmpty().drop(requestStartPartCount),
                                     model = model,
+                                    trail = codexTrail, answerId = continuedMessage?.id,
                                 )
                             }
                             retryCount = 0
@@ -1621,27 +1930,54 @@ class GenerationLoop(
                 // v303：非流式整段一次性返回，量不到「首字时刻」，只能量「从发出到收完」，
                 // 因此这一趟只有响应速度、没有生成速度 —— 界面照实只显示前者。
                 val requestStartNanos = System.nanoTime()
+                var wholeInput = internalMessages
                 val result = try { executeProviderRequestWithRetry(
                     processingStatus = processingStatus,
                     allowUpstreamErrors = truncationAutoResumeMax > 0,
-                    enabled = settings.networkSetting.enableAutoRetry,
+                    enabled = settings.networkSetting.enableAutoRetry && table?.hasTools() != true && table?.hasPrior != true,
                     // v305：重试次数上限跟随「回复异常中断时自动续写」滑条
                     maxRetries = providerNetworkRetryLimit(truncationAutoResumeMax),
                 ) {
-                    providerImpl.generateText(
-                        providerSetting = provider,
-                        messages = internalMessages,
-                        params = params,
-                    )
+                    if (codexTrail != null) transferStart = transferMeter?.position() ?: 0
+                    try {
+                        providerImpl.generateText(
+                            providerSetting = provider,
+                            messages = me.rerere.rikkahub.data.gemini.webChatInput(wholeInput, provider, webVideoTurn != null, webVideoTurn,
+                                messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.id),
+                            params = nextRequestParams(),
+                        )
+                    } catch (error: Exception) {
+                        if (error is CancellationException) throw error
+                        currentCoroutineContext().ensureActive()
+                        val reported = trace?.failureUsage
+                        if (codexTrail != null && hasSubmission(reported)) {
+                            if (reported != null) roundsUsage = roundsUsage.accumulate(reported)
+                            roundsRequestCount++
+                            billingRequests.add(receipt(reported))
+                            if (messages.lastOrNull()?.role != MessageRole.ASSISTANT) {
+                                messages = messages + UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = model.id)
+                            }
+                            val completed = trace?.completedCalls.orEmpty()
+                            if (completed.isNotEmpty()) {
+                                val base = messages.last()
+                                messages = messages.dropLast(1) + base.copy(parts = base.parts + completed)
+                                wholeInput = wholeInput + base.copy(parts = completed)
+                            }
+                            try { publishFailedCodex(messages, reported) }
+                            catch (cancel: CancellationException) { throw cancel }
+                            catch (failure: Exception) { throw StreamChunkHandlingException(failure) }
+                        }
+                        throw error
+                    }
                 }
                 } catch (e: CodexChildInterrupted) {
                     // Whole-response display mode still consumes SSE. Deliver the actual partial to
                     // the private agent checkpoint once before handing the error to its resumer.
                     e.partial?.let { partial ->
                         messages = messages.withCodexPhysicalResult(partial, model)
-                        onUpdateMessages(messages.withReportedBill(
+                        onUpdateMessages(messages.withTransfer().withReportedBill(
                             entryCumulativeUsage, roundsUsage, entryCumulativeRequestCount + roundsRequestCount,
-                            billingRequests, partial.usage, billingModel,
+                            billingRequests, partial.usage, billingModel, transfers(),
                         ))
                     }
                     throw e
@@ -1650,6 +1986,13 @@ class GenerationLoop(
                 onRawFinish?.invoke(result.finishReason, false, result.message.parts.any { it is UIMessagePart.Text && it.text.isNotBlank() }, null)
                 messages = if (agentCodexCache == null) messages.handleTextGenerationResult(result = result, model = model)
                     else messages.withCodexPhysicalResult(result, model)
+                if (table != null || provider is ProviderSetting.Codex) {
+                    // appendMessage only appends parts. Completion belongs to this step, not the previous one.
+                    messages = messages.dropLast(1) + messages.last().copy(
+                        finishReason = result.finishReason ?: result.message.finishReason,
+                        truncatedWithoutSentinel = result.message.truncatedWithoutSentinel,
+                    )
+                }
                 // v297：非流式路径同样计入真实消耗（一次请求就是一轮）
                 foldRoundUsage(
                     round = result.usage,
@@ -1659,6 +2002,10 @@ class GenerationLoop(
                 // v1011（两个审查位都抓到）：非流式路径以前没有这道守卫 —— 用户把「流式输出」
                 // 关掉时，「一个字都没有却正常收尾」的旧症状会原样存在。判据复用同一个纯函数，
                 // 不另写一套，免得两条路径各坏一次。
+                if (table != null && result.message.parts.none { it.hasTableOutput() } &&
+                    !AgentFinishReason.isBlockedByPolicy(result.finishReason) && table.hasTools()) {
+                    throw IllegalStateException("圆桌工具已返回结果，但本步没有收到答复。")
+                }
                 if (reportEmptyReplyAsError) {
                     currentCoroutineContext().ensureActive()
                     val silentMessage = messages.lastOrNull { it.role == MessageRole.ASSISTANT }
@@ -1704,6 +2051,7 @@ class GenerationLoop(
             try {
                 return block()
             } catch (error: Throwable) {
+                if (error is CancellationException || error is StreamChunkHandlingException) throw error
                 retryCount = awaitNetworkRetryOrThrow(
                     error = error,
                     retryCount = retryCount,
@@ -1742,7 +2090,8 @@ class GenerationLoop(
         // 续写」滑条（见 providerNetworkRetryLimit）；单次等待改为封顶 30 秒
         // （见 providerNetworkRetryDelayMs），否则次数放开后翻倍退避会等到以「年」计。
         if (error is CodexChildInterrupted) throw error
-        val recoverable = error is IOException || allowUpstreamErrors
+        val admission = error.isAdmissionTimeout()
+        val recoverable = error is IOException || allowUpstreamErrors || admission
         if (!enabled || !recoverable || retryCount >= maxRetries) {
             throw error
         }
@@ -1750,9 +2099,14 @@ class GenerationLoop(
         val nextRetryCount = retryCount + 1
         // v305：等待时间走封顶 30 秒的退避函数，避免次数放开后翻倍到以「年」计。
         val retryDelay = providerNetworkRetryDelayMs(retryCount)
+        val upstreamWait = if (admission) me.rerere.ai.agent.RetryPolicy.NETWORK.delayFor(error, nextRetryCount)
+            ?.inWholeMilliseconds?.coerceAtMost(MAX_PROVIDER_NETWORK_RETRY_DELAY_MS) else null
+        val actualDelay = upstreamWait ?: retryDelay
         // v264：服务商临时故障（非 IOException）没有对应的分类文案，直接展示原始错误文本，
         // 用户能看见「429 Too Many Requests」这类具体原因。
-        val retryReason = if (error is IOException) {
+        val retryReason = if (admission) {
+            context.getString(R.string.chat_generation_provider_busy) + ": " + formatResumeError(error)
+        } else if (error is IOException) {
             getNetworkErrorMessage(error)
         } else {
             error.message ?: error.javaClass.simpleName
@@ -1766,11 +2120,11 @@ class GenerationLoop(
         )
         Log.w(
             TAG,
-            "Provider connection failed, retrying in ${retryDelay}ms " +
+            "Provider connection failed, retrying in ${actualDelay}ms " +
                     "($nextRetryCount/$maxRetries)",
             error,
         )
-        delay(retryDelay)
+        delay(actualDelay)
         return nextRetryCount
     }
 
@@ -1822,10 +2176,12 @@ class GenerationLoop(
         //   ① 没绑工作区 → 手机里留下一份永远不会被读的文件；
         //   ② 远程 SSH 工作区 → 给出 /tool_outputs/xxx 这条远端不存在的路径，模型照着跑必然报错。
         // 写盘失败同样不给路径 —— 宁可少给一个提示，也不给一条死链。
-        val fileName = "$toolCallId.txt"
+        // v1082: a call id is not a unique file name across batches, providers or conversations.
+        val fileName = "${Uuid.random()}.txt"
         val saved = if (canReadBack) {
             runCatching {
                 val outputDir = File(context.filesDir, FileFolders.TOOL_OUTPUTS).apply { mkdirs() }
+                check(File(outputDir, fileName).createNewFile())
                 File(outputDir, fileName).writeText(fullText)
             }.onFailure {
                 Log.w(TAG, "maybeTruncateToolOutput: failed to save $fileName", it)

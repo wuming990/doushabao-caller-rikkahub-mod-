@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.service
 
+import me.rerere.rikkahub.data.ai.ToolMonitor
+import me.rerere.rikkahub.data.ai.waitingForBatch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.CancellationException
@@ -76,8 +78,20 @@ internal suspend fun ConversationSession.acceptApproval(
     owner: ApprovalReply, call: String, decision: ToolApprovalState,
 ): Boolean {
     val instance = incarnation
+    val targets = kotlinx.coroutines.currentCoroutineContext()[ToolMonitor]
     val changed = tryUpdate { latest ->
-        if (instance != incarnation) null else latest.respondTo(owner, call, decision)
+        if (instance != incarnation) return@tryUpdate null
+        val approved = latest.respondTo(owner, call, decision) ?: return@tryUpdate null
+        if (targets == null) return@tryUpdate approved
+        val response = approved.messageNodes.first { it.id == owner.node }.currentMessage
+        // v1082: legacy records have no binding. Bind on the FIRST tap, before another pending
+        // decision can move to a different workspace. Auto mutations still require their own decision.
+        val marked = response.parts.map { part ->
+            if (part is UIMessagePart.Tool && !part.isExecuted) {
+                part.waitingForBatch(targets.target(part.toolName),true,legacyTap=true)
+            } else part
+        }
+        if (marked == response.parts) approved else approved.upsertMessage(owner.node,response.copy(parts = marked))
     } ?: return false
     val expected = changed.getMessageNodeByMessageId(owner.answer)?.currentMessage ?: return false
     try { flush() }
@@ -89,7 +103,7 @@ internal suspend fun ConversationSession.acceptApproval(
             val current = row.messages.firstOrNull { it.id == owner.answer } ?: return@tryUpdate null
             val reverted = current.copy(parts = current.parts.map { p ->
                 if (p is UIMessagePart.Tool && p.toolCallId == call && !p.isExecuted && p.approvalState == decision)
-                    p.copy(approvalState = ToolApprovalState.Pending) else p
+                    p.copy(approvalState = ToolApprovalState.Pending()) else p
             })
             latest.upsertMessage(owner.node, reverted)
         }
@@ -298,18 +312,17 @@ internal fun ConversationSession.retainInterruptedApproval(
 ) {
     val source = expected.messageNodes.firstOrNull { it.id == owner.node }?.currentMessage
         ?.takeIf { it.id == owner.answer } ?: return
-    val requested = source.getTools().filter { it.canResumeExecution }
+    val requested = source.getTools().filterNot { it.isExecuted }
     if (requested.isEmpty()) return
     tryUpdate { live ->
         val row = live.messageNodes.firstOrNull { it.id == owner.node } ?: return@tryUpdate null
         val message = row.messages.firstOrNull { it.id == owner.answer } ?: return@tryUpdate null
         var i = 0
         val kept = message.parts.map { part ->
-            if (part !is UIMessagePart.Tool || !part.canResumeExecution) return@map part
-            val index = requested.indexOfFirst { it == part }
-            if (index < 0) return@map part
+            if (part !is UIMessagePart.Tool || part.isExecuted) return@map part
+            val index = i++
+            if (requested.getOrNull(index) != part) return@map part
             val done = completed.getOrNull(index)
-            i++
             if (done != null && done.toolCallId == part.toolCallId && done.toolName == part.toolName &&
                 done.input == part.input && done.isExecuted) done else part.copy(output = listOf(UIMessagePart.Text(
                     """{"status":"cancelled","error":"The selected answer changed before this action could complete."}"""

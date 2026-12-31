@@ -35,12 +35,18 @@ private fun attachmentRef(p: UIMessagePart): JsonObject? {
         if (p is UIMessagePart.Video) (p.metadata?.get("codexVideoOwner") as? JsonPrimitive)?.let {
             put("codexVideoOwner", it)
         }
+        // v1088: keep only the opaque route, never the upload receipt or login details.
+        if (p is UIMessagePart.Video) (p.metadata?.get("geminiWebVideoOwner") as? JsonPrimitive)?.let {
+            put("geminiWebVideoOwner", it)
+            (p.metadata?.get("webVideoDigest") as? JsonPrimitive)?.let { digest -> put("webVideoDigest", digest) }
+        }
         if (p is UIMessagePart.Document) { put("name", p.fileName); put("mime", p.mime) }
     }
 }
 
 internal fun packChatDraft(draft: ChatDraft): String = buildJsonObject {
     put("v", 1); put("text", draft.text)
+    draft.quote?.let { put("quote", it) }
     val original = draft.editingParts.takeIf { draft.editingMessageId != null }
     if (original != null) {
         put("edit", draft.editingMessageId.toString()); put("fingerprint", sourceDigest(original))
@@ -69,12 +75,17 @@ internal fun unpackChatDraft(raw: String, findParts: (Uuid) -> List<UIMessagePar
         if (url.startsWith("data:", ignoreCase = true)) return@mapNotNull null
         when (obj["kind"]?.jsonPrimitive?.contentOrNull) {
             "image" -> UIMessagePart.Image(url); "audio" -> UIMessagePart.Audio(url); "video" -> UIMessagePart.Video(url,
-                (obj["codexVideoOwner"] as? JsonPrimitive)?.let { buildJsonObject { put("codexVideoOwner", it) } })
+                buildJsonObject {
+                    for (key in listOf("codexVideoOwner", "geminiWebVideoOwner", "webVideoDigest")) {
+                        (obj[key] as? JsonPrimitive)?.let { put(key, it) }
+                    }
+                }.takeIf { it.isNotEmpty() })
             "document" -> UIMessagePart.Document(url, obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty(), obj["mime"]?.jsonPrimitive?.contentOrNull ?: "text/*")
             else -> null
         }
     }
     val editReasoning = if (original != null && json["editableReasoning"]?.jsonPrimitive?.booleanOrNull == true)
         json["changedReasoning"]?.jsonPrimitive?.contentOrNull ?: original.filterIsInstance<UIMessagePart.Reasoning>().singleOrNull()?.reasoning else null
-    return ChatDraft(json["text"]?.jsonPrimitive?.contentOrNull.orEmpty(), parts, id.takeIf { original != null }, original, editReasoning)
+    return ChatDraft(json["text"]?.jsonPrimitive?.contentOrNull.orEmpty(), parts, id.takeIf { original != null }, original, editReasoning,
+        quote = json["quote"]?.jsonPrimitive?.contentOrNull)
 }

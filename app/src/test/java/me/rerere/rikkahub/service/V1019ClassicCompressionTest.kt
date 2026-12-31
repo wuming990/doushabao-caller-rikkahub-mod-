@@ -279,7 +279,7 @@ class V1019ClassicCompressionTest {
 
     @Test
     fun `pending tools in compression range stop before model request`() = runBlocking {
-        val tool = UIMessagePart.Tool(toolCallId = "pending", toolName = "ask_user", input = "{}", approvalState = ToolApprovalState.Pending)
+        val tool = UIMessagePart.Tool(toolCallId = "pending", toolName = "ask_user", input = "{}", approvalState = ToolApprovalState.Pending())
         fixture(listOf(UIMessage(role = MessageRole.ASSISTANT, parts = listOf(tool)))) { session, store ->
             expectIssue(ClassicCompressionIssue.PENDING_TOOLS) {
                 session.compressClassicHistory { _, _ -> error("must not request model") }
@@ -290,7 +290,7 @@ class V1019ClassicCompressionTest {
 
     @Test
     fun `pending tools in retained tail are not compressed or blocked`() = runBlocking {
-        val tool = UIMessagePart.Tool(toolCallId = "pending", toolName = "ask_user", input = "{}", approvalState = ToolApprovalState.Pending)
+        val tool = UIMessagePart.Tool(toolCallId = "pending", toolName = "ask_user", input = "{}", approvalState = ToolApprovalState.Pending())
         val tail = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(tool))
         fixture(listOf(UIMessage.user("question"), tail)) { session, store ->
             session.compressClassicHistory(keepRecentMessages = 1) { _, sent ->
@@ -304,7 +304,7 @@ class V1019ClassicCompressionTest {
 
     @Test
     fun `archived pending tools do not block compressing new messages`() = runBlocking {
-        val tool = UIMessagePart.Tool(toolCallId = "archived", toolName = "ask_user", input = "{}", approvalState = ToolApprovalState.Pending)
+        val tool = UIMessagePart.Tool(toolCallId = "archived", toolName = "ask_user", input = "{}", approvalState = ToolApprovalState.Pending())
         fixture(listOf(
             UIMessage(role = MessageRole.ASSISTANT, parts = listOf(tool)),
             UIMessage.user("previous summary").copy(isContextCheckpoint = true),

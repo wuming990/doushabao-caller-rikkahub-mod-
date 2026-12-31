@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.acp
 
+import me.rerere.workspace.deleteRecursivelyNoFollow
 import java.io.*
 import java.net.URI
 import java.net.URL
@@ -11,18 +12,29 @@ import javax.net.ssl.HttpsURLConnection
 import me.rerere.workspace.unpackAcpUbuntu
 
 // v1071: pin exactly the artifacts from the two publisher manifests. Never execute a shell installer.
-private const val GOOGLE = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-6289397793030144/linux-arm/cli_linux_arm64.tar.gz"
+private const val GOOGLE = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-arm/cli_linux_arm64.tar.gz"
 private const val UBUNTU = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-arm64.tar.gz"
-private const val GOOGLE_HASH = "ca6f71b519e4d00c010dc15895c49eddf51cd7701cd2a8c2629b2fa29d5e5f383600988d18f240531cf4318561315e2f133e51cb92d6e7b28043a152de8a4564"
+private const val GOOGLE_HASH = "4ccca64dd7eb8aafcc0513350f4d7f3b46c71c2a71751eca329a0c492b4c59fe627d9e741786dcba0fb02c70143747392eb1380573ce0629690868afee409265"
 private const val UBUNTU_HASH = "7b2dced6dd56ad5e4a813fa25c8de307b655fdabc6ea9213175a92c48dabb048"
-internal const val AGY_HASH = "12ee72800aa6af34334db51f37603a50f4b04c009bb62b1933115978938695ae"
-internal const val AGY_SIZE = 344937448L
+// v1083: keep the existing layout and independently pin both binaries. The new file
+// only appears after download + unpack + verification, never by replacing a working CLI.
+internal const val ACP_CLI_VERSION = "1.6.4"
+internal const val ACP_CLI_FILE = "agy-$ACP_CLI_VERSION"
+private const val ARCHIVE_BYTES = 122308845L
+private const val AGY_HASH = "b7af02535434b311c945e491d821934880ccb498b888685854239e801c0f9650"
+private const val AGY_SIZE = 354898920L
+private const val PREVIOUS_HASH = "12ee72800aa6af34334db51f37603a50f4b04c009bb62b1933115978938695ae"
+private const val PREVIOUS_SIZE = 344937448L
 
 internal fun acpLoginLink(text: String): String? = Regex("https://[^\\s<>\"'\\u001B]+")
     .findAll(text).map { it.value }.firstOrNull { link ->
         val u = runCatching { URI(link) }.getOrNull() ?: return@firstOrNull false
-        u.scheme == "https" && u.host in setOf("accounts.google.com", "antigravity.google") &&
-            u.port == -1 && u.userInfo == null && u.fragment == null && u.path.isNotEmpty()
+        // Both supported CLI releases emit /o/oauth2/auth. Keep v2 for existing clients.
+        val query = u.query.orEmpty()
+        u.scheme == "https" && u.rawAuthority == "accounts.google.com" && u.fragment == null &&
+            u.rawPath in setOf("/o/oauth2/auth", "/o/oauth2/v2/auth") &&
+            Regex("""(?:^|&)state=[^&]+""").containsMatchIn(query) &&
+            !Regex("""(?i)(?:^|[?&;])(?:code|id_token|access_token|refresh_token|client_secret|authorization|code_verifier)=""").containsMatchIn(query)
     }
 
 internal fun acpError(code: Int, msg: String): String = when {
@@ -73,7 +85,16 @@ internal fun checkAcpLocation(file: File) {
     check(file.canonicalFile == file.absoluteFile) { "反重力组件位置异常" }
 }
 
-internal fun verifyAgy(file: File) = checkAcpProgram(file, AGY_SIZE, AGY_HASH)
+internal fun acpProgram(root: File): File {
+    val update = File(root, ACP_CLI_FILE)
+    return if (update.exists() || java.nio.file.Files.isSymbolicLink(update.toPath())) update else File(root,"agy")
+}
+
+internal fun verifyAgy(file: File) = when (file.name) {
+    "agy" -> checkAcpProgram(file, PREVIOUS_SIZE, PREVIOUS_HASH)
+    ACP_CLI_FILE -> checkAcpProgram(file, AGY_SIZE, AGY_HASH)
+    else -> error("未知的反重力组件")
+}
 
 internal fun checkAcpProgram(file: File, expectedSize: Long, expectedHash: String) {
     checkAcpLocation(file)
@@ -136,6 +157,42 @@ internal fun writeSystemTrust(dest: File) {
     check(count > 0) { "无法读取安卓系统公开证书" }
 }
 
+private fun downloadCli(target: File, progress: (String) -> Unit) {
+    download(GOOGLE, GOOGLE_HASH, ARCHIVE_BYTES, target) {
+        progress("下载 Google 组件 ${it / 1000000} / ${ARCHIVE_BYTES / 1000000} MB")
+    }
+}
+
+// Keep the old executable, Ubuntu, profiles, active account and project files in place.
+internal fun updateAcp(base: File, progress: (String) -> Unit) {
+    val root = File(base, "linux")
+    checkAcpLocation(root)
+    check(acpProgram(root).name == "agy" && File(root,"agy").isFile) { "请重新检查组件状态" }
+    check(root.usableSpace > 530_000_000L) { "请先留出至少 530 MB 可用空间" }
+    val stage = File(checkNotNull(base.parentFile), "update-" + java.util.UUID.randomUUID())
+    check(stage.mkdir())
+    try {
+        val archive = File(stage, "google.tar.gz")
+        downloadCli(archive, progress)
+        progress("校验 Google 组件…")
+        val candidate = File(stage, ACP_CLI_FILE)
+        unpackGoogle(archive, candidate)
+        activateAcpUpdate(root, candidate)
+    } finally {
+        // Only the scratch space created by this update. Not the old program or account.
+        if (stage.isDirectory) stage.deleteRecursivelyNoFollow()
+    }
+}
+
+internal fun activateAcpUpdate(root: File, candidate: File) {
+    checkAcpLocation(root)
+    check(candidate.name == ACP_CLI_FILE)
+    verifyAgy(candidate)
+    check(acpProgram(root).name == "agy" && File(root, "agy").isFile) { "组件状态已经变化" }
+    if (Thread.currentThread().isInterrupted) throw InterruptedIOException()
+    check(candidate.renameTo(File(root, ACP_CLI_FILE))) { "无法启用新版组件，原版仍在" }
+}
+
 internal fun installAcp(base: File, progress: (String) -> Unit) {
     checkAcpLocation(base)
     check(!base.exists()) { "组件已经安装" }
@@ -145,17 +202,17 @@ internal fun installAcp(base: File, progress: (String) -> Unit) {
     try {
         val ubuntu = File(stage,"ubuntu.tar.gz"); val agy = File(stage,"google.tar.gz")
         download(UBUNTU, UBUNTU_HASH, 29865086, ubuntu) { progress("准备独立环境 ${it / 1000000} / 30 MB") }
-        download(GOOGLE, GOOGLE_HASH, 118936667, agy) { progress("下载 Google 组件 ${it / 1000000} / 119 MB") }
+        downloadCli(agy, progress)
         progress("校验并安装到独立目录…")
         val root = File(stage,"linux")
         unpackAcpUbuntu(ubuntu, root)
-        unpackGoogle(agy, File(root,"agy"))
+        unpackGoogle(agy, File(root, ACP_CLI_FILE))
         writeSystemTrust(File(root,"system-ca.pem"))
         check(File(root,"projects").mkdir())
         check(ubuntu.delete() && agy.delete())
         check(!base.exists() && stage.renameTo(base)) { "组件无法启用" }
     } finally {
         // Only this invocation's uninstalled scratch directory; never the active runtime or a user workspace.
-        if (stage.isDirectory) stage.deleteRecursively()
+        if (stage.isDirectory) stage.deleteRecursivelyNoFollow()
     }
 }

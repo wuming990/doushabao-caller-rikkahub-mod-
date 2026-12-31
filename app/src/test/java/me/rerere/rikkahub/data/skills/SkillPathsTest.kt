@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.skills
 
+import me.rerere.workspace.deleteRecursivelyNoFollow
 import java.io.File
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
@@ -82,4 +83,24 @@ class SkillPathsTest {
             skillsRoot.deleteRecursively()
         }
     }
+
+    @Test fun linkedSkillDoesNotAllowReplacingItsSiblingOrDeletingSiblingFiles() {
+        val dir = Files.createTempDirectory("skill-alias-test").toFile()
+        val safe = File(dir,"skills/b").apply { mkdirs() }
+        val target = File(safe,"SKILL.md").apply { writeText("old") }
+        val file = File(safe,"note.txt").apply { writeText("note") }
+        Files.createSymbolicLink(File(safe.parentFile,"a").toPath(),safe.toPath())
+        Files.createSymbolicLink(File(safe,"alias").toPath(),file.toPath())
+        val memory = sun.misc.Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null) as sun.misc.Unsafe
+        val manager = SkillManager(object : android.content.ContextWrapper(null) {
+            override fun getFilesDir(): File = dir
+        },memory.allocateInstance(me.rerere.rikkahub.data.datastore.SettingsStore::class.java) as me.rerere.rikkahub.data.datastore.SettingsStore)
+        try {
+            manager.saveSkillFileBytesAtomically("a",mapOf("SKILL.md" to "new".toByteArray()))
+            assertEquals("old",target.readText())
+            manager.deleteSkillFile("b","alias")
+            assertEquals("note",file.readText())
+        } finally { dir.deleteRecursivelyNoFollow() }
+    }
+
 }

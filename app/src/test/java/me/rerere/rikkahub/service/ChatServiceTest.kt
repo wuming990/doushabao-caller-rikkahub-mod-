@@ -18,6 +18,31 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ChatServiceTest {
+    @Test fun failedForkOnlyDiscardsTheNewPartialCopies() = kotlinx.coroutines.runBlocking {
+        val copied=mutableListOf<String>()
+        val discarded=mutableListOf<String>()
+        val fail=runCatching { stageForkCopies(listOf("a","a","b"), copy={ url ->
+            if (url=="b") throw java.io.IOException("missing")
+            "copy-$url".also(copied::add)
+        }, rollback={discarded.addAll(it)}) }
+        assertTrue(fail.isFailure);assertEquals(listOf("copy-a"),copied);assertEquals(copied,discarded)
+        val done=stageForkCopies(listOf("a","a"),copy={"new-$it"},rollback={error("success must retain copies")})
+        assertEquals(mapOf("a" to "new-a"),done)
+    }
+
+    @Test fun nestedFilesHaveIndependentLifetimesInActualForkPath() {
+        val original=me.rerere.ai.ui.UIMessagePart.Tool("key","workspace_publish_file","{}",output=listOf(
+            me.rerere.ai.ui.UIMessagePart.Image("file:///upload/original.png"),
+            me.rerere.ai.ui.UIMessagePart.Image("https://example.org/demo.png")))
+        var copies=0
+        val branch=original.copyForkAttachment { copies++; "file:///upload/copy.png" } as me.rerere.ai.ui.UIMessagePart.Tool
+        assertEquals(1,copies)
+        assertEquals("file:///upload/original.png",(original.output[0] as me.rerere.ai.ui.UIMessagePart.Image).url)
+        assertEquals("file:///upload/copy.png",(branch.output[0] as me.rerere.ai.ui.UIMessagePart.Image).url)
+        assertEquals(original.output[1],branch.output[1])
+        assertTrue(runCatching { original.copyForkAttachment { null } }.isFailure)
+        assertTrue(runCatching { original.copyForkAttachment { it } }.isFailure)
+    }
     @Test
     fun `custom auto compression threshold is the direct trigger value`() {
         val assistant = Assistant(

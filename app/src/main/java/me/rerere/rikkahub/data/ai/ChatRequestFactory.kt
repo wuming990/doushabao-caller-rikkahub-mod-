@@ -7,10 +7,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import me.rerere.ai.agent.RetryAttempt
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import me.rerere.ai.agent.AgentHooks
 import me.rerere.ai.agent.AgentRequest
+import me.rerere.ai.agent.ApprovalReview
+import me.rerere.ai.agent.RetryAttempt
 import me.rerere.ai.agent.RetryPolicy
 import me.rerere.ai.agent.StepRequest
 import me.rerere.ai.agent.expandNotices
@@ -22,12 +24,16 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.ui.StreamChunk
+import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.limitContext
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.prompts.buildMemoryPrompt
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
+import me.rerere.rikkahub.data.ai.tools.READ_DOCUMENT_TOOL
+import me.rerere.rikkahub.data.ai.tools.attachedDocuments
 import me.rerere.rikkahub.data.ai.transformers.Base64ImageToLocalFileTransformer
 import me.rerere.rikkahub.data.ai.transformers.DocumentAsPromptTransformer
 import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
@@ -46,6 +52,7 @@ import me.rerere.rikkahub.data.ai.transformers.transforms
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.files.DocumentReader
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MemoryFile
@@ -57,6 +64,7 @@ import me.rerere.rikkahub.service.limitedWithSummary
 import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.data.repository.memoryId
+import java.io.IOException
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
@@ -89,12 +97,13 @@ class ChatRequestFactory(
     private val memoryRepository: MemoryRepository,
     templateTransformer: TemplateTransformer,
     workspaceRepository: WorkspaceRepository,
+    documentReader: DocumentReader,
 ) {
     // v1064: a standalone request, without buildStep, memories, assistant tools or a conversation prefix.
     internal suspend fun summarizeOneReply(
         conversation: Conversation, target: ReplySummaryTarget, source: String, instructions: String,
     ): ReplySummaryDraft {
-        val request = replySummaryRequest(source, instructions)
+        val request = replySummaryRequest(source, instructions, target.prompt)
         if (target.model.contextLength > 0 && CodexCompaction.approxTokenCount(request.single().toText()) >= target.model.contextLength) {
             throw ReplySummaryIssue("材料预计超过这个模型的上下文，请换大窗口模型或使用本地精简。未发送。")
         }
@@ -110,7 +119,7 @@ class ChatRequestFactory(
         TimeReminderTransformer,
         PromptInjectionTransformer,
         PlaceholderTransformer,
-        DocumentAsPromptTransformer,
+        DocumentAsPromptTransformer.withReader(documentReader),
         OcrTransformer,
         templateTransformer,
         WorkspaceReminderTransformer(workspaceRepository),
@@ -123,7 +132,12 @@ class ChatRequestFactory(
     )
 
     /** 解析本轮的助手、模型、记忆和工具；MCP 服务名不合法时抛出 InvalidMcpServerNamesException */
-    suspend fun createContext(settings: Settings, conversation: Conversation): ChatTurnContext {
+    suspend fun createContext(
+        settings: Settings,
+        conversation: Conversation,
+        // 本轮能看到的消息，尚未按检查点裁剪；重新生成时应排除之后才上传的附件。
+        history: List<UIMessage> = conversation.currentMessages,
+    ): ChatTurnContext {
         // 模型、思考级别、搜索、工具等以会话上固定的配置为准
         val assistant = settings.getAssistantOf(conversation)
         val model = settings.getChatModelOf(conversation)
@@ -144,14 +158,27 @@ class ChatRequestFactory(
                 model = model,
                 conversationId = conversation.id,
                 workspaceCwd = conversation.workspaceCwd,
+                documents = history.attachedDocuments(),
             ),
         )
     }
+
+    // 兼容旧调用的尾随 lambda：它是 pauseAfterTools，不是新增的审批回调。
+    fun createAgent(
+        turn: ChatTurnContext,
+        messages: List<UIMessage>,
+        processingStatus: MutableStateFlow<String?>,
+        takePendingParts: suspend () -> List<UIMessagePart> = { emptyList() },
+        pauseAfterTools: (UIMessage) -> Boolean,
+    ): Pair<AgentRequest, AgentHooks> = createAgent(
+        turn, messages, processingStatus, takePendingParts, pauseAfterTools, reviewApprovals = { _, _ -> emptyMap() },
+    )
 
     /**
      * 本轮交给 runAgent 的请求和钩子。[messages] 的最后一条是助手消息时从它继续，否则新建一条助手消息。
      * [processingStatus] 用来显示 OCR 这类输入转换的进度；[takePendingParts] 取出要在请求模型前写进助手消息的通知。
      * [pauseAfterTools] 在一批工具执行完之后调用，返回 true 时这次运行以 Paused 结束。
+     * [reviewApprovals] 审核需要审批的工具调用，含义同 [AgentHooks.reviewApprovals]。
      */
     fun createAgent(
         turn: ChatTurnContext,
@@ -159,6 +186,8 @@ class ChatRequestFactory(
         processingStatus: MutableStateFlow<String?>,
         takePendingParts: suspend () -> List<UIMessagePart> = { emptyList() },
         pauseAfterTools: (UIMessage) -> Boolean = { false },
+        reviewApprovals: suspend (UIMessage, List<UIMessagePart.Tool>) -> Map<String, ApprovalReview> =
+            { _, _ -> emptyMap() },
     ): Pair<AgentRequest, AgentHooks> {
         val request = AgentRequest(
             provider = usageRecorder.wrap(
@@ -191,10 +220,25 @@ class ChatRequestFactory(
 
             override suspend fun pendingParts() = takePendingParts()
 
+            override suspend fun reviewApprovals(message: UIMessage, calls: List<UIMessagePart.Tool>) =
+                reviewApprovals.invoke(message, calls)
+
             override suspend fun shouldPause(message: UIMessage) = pauseAfterTools(message)
         }
         return request to hooks
     }
+
+    // 旧调用的尾随 lambda 必须仍在每次发送前验证，不能被当成收到首个分片后的 onReceiving。
+    suspend fun generateCompressionSummary(
+        turn: ChatTurnContext,
+        messages: List<UIMessage>,
+        compressPrompt: String,
+        exactPosition: Boolean = false,
+        onSummaryResult: ((Throwable?) -> Unit)? = null,
+        validateSelection: () -> Unit,
+    ): String = generateCompressionSummary(
+        turn, messages, compressPrompt, exactPosition, onSummaryResult, validateSelection, onRetry = {}, onReceiving = {},
+    )
 
     /**
      * 生成压缩摘要。
@@ -202,6 +246,8 @@ class ChatRequestFactory(
      * 请求按正常对话组装（系统提示词、工具定义、参数和 sessionId 都相同），只在末尾追加压缩指令，
      * 前缀与上一轮对话一致，可以命中提示词缓存，模型也能看到工具调用和结果。
      * 工具定义必须保留：它属于请求前缀，去掉或改动 tool_choice 都会让缓存失效。
+     *
+     * [onRetry] 在每次重试等待前调用；[onReceiving] 在每次请求收到第一份内容时调用。
      */
     suspend fun generateCompressionSummary(
         turn: ChatTurnContext,
@@ -210,12 +256,16 @@ class ChatRequestFactory(
         exactPosition: Boolean = false,
         onSummaryResult: ((Throwable?) -> Unit)? = null,
         validateSelection: (() -> Unit)? = null,
+        onRetry: (RetryAttempt) -> Unit = {},
+        onReceiving: () -> Unit = {},
     ): String {
         // 组装请求要把全部历史过一遍输入转换器，长对话要算好几秒：不能放在调用方的主线程上，
         // 这段纯计算里也检查不到取消。放进独立的协程，调用方取消时 await 立刻返回、不用等它算完；
         // 没算完的那份同时被取消，在下一个挂起点停下，最迟在发出请求之前
         val work = CoroutineScope(Dispatchers.IO).async {
-            requestCompressionSummary(turn, messages, compressPrompt, exactPosition, validateSelection, onSummaryResult)
+            requestCompressionSummary(
+                turn, messages, compressPrompt, exactPosition, validateSelection, onSummaryResult, onRetry, onReceiving,
+            )
         }
         return try {
             work.await()
@@ -231,29 +281,36 @@ class ChatRequestFactory(
         exactPosition: Boolean,
         validateSelection: (() -> Unit)?,
         onSummaryResult: ((Throwable?) -> Unit)?,
+        onRetry: (RetryAttempt) -> Unit,
+        onReceiving: () -> Unit,
     ): String {
         val acpAccount = if (turn.providerSetting is ProviderSetting.AntigravityAcp)
             me.rerere.rikkahub.data.acp.AcpTextOnly() else null
-        val (requestMessages, params) = compressionStep(turn, messages, exactPosition)
+        val step = compressionStep(turn, messages, exactPosition)
         // 压缩指令不经过输入转换器，模板转换器会把其中的花括号当成模板语法
-        val result = runCompressionAttempts(
+        val requestMessages = step.messages + UIMessage.user(compressPrompt)
+        // 助手的输出上限是给聊天回复定的，结构化摘要写不完会被截断；max_tokens 不属于请求前缀，改了不影响缓存
+        val params = if (acpAccount == null) step.params.copy(maxTokens = null)
+            else step.params.copy(maxTokens = null, tools = acpAccount)
+        val provider = usageRecorder.wrap(
+            providerManager.getProviderByType(turn.providerSetting),
+            UsageTag(UsageSource.COMPRESSION, turn.assistant.id, turn.conversationId),
+        )
+        val reply = runCompressionAttempts(
             policy = turn.settings.retryPolicy(),
             validateSelection = validateSelection,
             onSummaryResult = onSummaryResult,
-            onRetry = { Log.w(TAG, "Compression request failed, retrying in ${it.delay}", it.cause) },
+            onRetry = {
+                Log.w(TAG, "Compression request failed, retrying in ${it.delay}", it.cause)
+                onRetry(it)
+            },
         ) {
-            usageRecorder.wrap(
-                providerManager.getProviderByType(turn.providerSetting),
-                UsageTag(UsageSource.COMPRESSION, turn.assistant.id, turn.conversationId),
-            ).generateText(
-                providerSetting = turn.providerSetting,
-                messages = requestMessages + UIMessage.user(compressPrompt),
-                // 助手的输出上限是给聊天回复定的，结构化摘要写不完会被截断；max_tokens 不属于请求前缀，改了不影响缓存
-                params = if (acpAccount == null) params.copy(maxTokens = null)
-                    else params.copy(maxTokens = null, tools = acpAccount),
-            )
+            // 不看助手的流式输出开关，一律用流式：长对话的摘要要写几分钟，非流式期间连接上没有任何数据，
+            // 容易被网关或运营商断开，客户端要等到读超时（10 分钟）才发现
+            provider.streamText(turn.providerSetting, requestMessages, params)
+                .collectCompressionReply(turn.model, onReceiving)
         }
-        val summary = result.message.compressionSummaryOrNull()
+        val summary = reply.compressionSummaryOrNull()
             ?: error(context.getString(R.string.chat_page_compress_tool_call_response))
         return summary.ifBlank { error("Failed to generate compressed summary") }
     }
@@ -314,6 +371,7 @@ class ChatRequestFactory(
             settings = turn.settings,
             processingStatus = processingStatus,
             workspaceCwd = turn.workspaceCwd,
+            canReadDocuments = turn.tools.any { it.name == READ_DOCUMENT_TOOL },
         ).expandNotices()
         val params = TextGenerationParams(
             model = turn.model,
@@ -387,6 +445,32 @@ internal fun List<UIMessage>.withContinuationHint(): List<UIMessage> {
     return toMutableList().also {
         it[index] = checkpoint.copy(parts = checkpoint.parts + UIMessagePart.Text(CONTINUATION_HINT))
     }
+}
+
+/**
+ * 把压缩请求的响应流合并成一条消息，收到第一份内容时调用 [onReceiving]。
+ *
+ * 连接中途正常关闭时流也会正常结束，只是没有结束原因。半截摘要会让之后的请求丢掉没写到的历史，
+ * 所以当成网络中断报错，可以自动重试。
+ */
+internal suspend fun Flow<StreamChunk>.collectCompressionReply(
+    model: Model,
+    onReceiving: () -> Unit = {},
+): UIMessage {
+    val handler = StreamChunkHandler(model)
+    var reply = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = model.id)
+    var receiving = false
+    var finishReason: String? = null
+    collect { chunk ->
+        if (!receiving) {
+            receiving = true
+            onReceiving()
+        }
+        if (chunk is StreamChunk.Finish) finishReason = chunk.finishReason
+        reply = handler.handle(listOf(reply), chunk).single()
+    }
+    if (finishReason == null) throw IOException("The response ended before the summary was complete")
+    return reply
 }
 
 /**

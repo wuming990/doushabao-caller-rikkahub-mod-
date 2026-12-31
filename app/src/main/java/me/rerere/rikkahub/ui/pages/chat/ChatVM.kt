@@ -75,7 +75,6 @@ import me.rerere.rikkahub.data.repository.FavoriteRepository
 import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.BackgroundShellTask
 import me.rerere.rikkahub.service.ChatError
-import me.rerere.rikkahub.service.visibleIn
 import me.rerere.rikkahub.service.SmartDeletePlan
 import me.rerere.rikkahub.service.ClassicBoundary
 import me.rerere.rikkahub.service.CompressionModelSource
@@ -202,7 +201,8 @@ class ChatVM(
         draftReady.first { it }
         if (incomingContentHandled) return
         incomingContentHandled = true
-        if (inputState.isEmpty() && !inputState.isEditing() && inputState.pendingAttachments.isEmpty()) fill()
+        // 仅有引用时不能发送，但仍是需要保留的草稿。
+        if (inputState.toDraft().isEmpty() && inputState.pendingAttachments.isEmpty()) fill()
     }
 
     private var draftStartJob: Job? = null
@@ -461,14 +461,14 @@ class ChatVM(
         settings.getChatModelOf(conversation)
     }.stateIn(viewModelScope, SharingStarted.Lazily, settings.value.getChatModelOf(conversation.value))
 
-    // 错误状态
+    // 错误状态，只显示这个对话的
     val errors: StateFlow<List<ChatError>> = chatService.errors
-        .map { items -> items.filter { it.visibleIn(_conversationId) } }
+        .map { items -> items.filter { it.isVisibleIn(_conversationId) } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     fun dismissError(id: Uuid) = chatService.dismissError(id)
 
-    fun clearAllErrors() = chatService.clearAllErrors(_conversationId)
+    fun clearAllErrors() = chatService.clearErrors(_conversationId)
 
     val messageQueue = chatService.getInboxFlow(_conversationId)
 
@@ -952,8 +952,10 @@ class ChatVM(
         )
     }
 
-    suspend fun forkMessage(message: UIMessage): Conversation {
-        return chatService.forkConversationAtMessage(_conversationId, message.id)
+    suspend fun forkMessage(message: UIMessage): Conversation = forkMessage(message.id, false)
+
+    suspend fun forkMessage(messageId: Uuid, fromLastCheckpoint: Boolean, onMissing: (Int) -> Unit = {}): Conversation {
+        return chatService.forkConversationAtMessage(_conversationId, messageId, fromLastCheckpoint, onMissing)
     }
 
     internal fun confirmSmartAction(action: SmartDeletePlan) {

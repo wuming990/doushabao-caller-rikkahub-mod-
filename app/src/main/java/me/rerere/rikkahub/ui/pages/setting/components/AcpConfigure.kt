@@ -20,41 +20,74 @@ import org.koin.compose.koinInject
 internal fun AcpConfigure(provider: ProviderSetting.AntigravityAcp, onEdit: (ProviderSetting) -> Unit) {
     val runtime=koinInject<AcpRuntime>()
     val state by runtime.state.collectAsState()
+    val book by runtime.roster.collectAsState()
+    val checking by runtime.quotaInFlight.collectAsState()
+    val identifying by runtime.identityInFlight.collectAsState()
+    val errorId by runtime.quotaFailed.collectAsState()
     val context=LocalContext.current
     var confirm by remember { mutableStateOf("") }
-    var openError by remember { mutableStateOf(false) }
-    var code by remember(state.loginLink) { mutableStateOf("") }
+    val prompt = state.prompt
+    var code by remember(prompt) { mutableStateOf("") }
+    var openError by remember(prompt,state.verification) { mutableStateOf(false) }
+    fun openPage(url: String) {
+        openError = runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
+        }.isFailure
+    }
     Column(Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=14.dp), verticalArrangement=Arrangement.spacedBy(10.dp)) {
         val status = state.status.ifBlank { if (state.installed) "组件已安装" else "" }
         if (status.isNotEmpty()) Text(status, color = MaterialTheme.colorScheme.primary)
-        if (state.busy && state.loginLink==null) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (state.busy && prompt == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (openError) Text("无法打开浏览器，请确认手机已安装浏览器",color=MaterialTheme.colorScheme.error)
         when {
-            state.loginLink!=null -> {
-                Button(onClick={
-                    val url=state.loginLink?.let(::acpLoginLink) ?: return@Button
-                    openError=runCatching {context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))}.isFailure
-                }) { Text("在浏览器登录 Google") }
-                if(openError) Text("无法打开浏览器，请确认手机已安装浏览器",color=MaterialTheme.colorScheme.error)
+            prompt != null -> {
+                Button(onClick={ acpLoginLink(prompt.link)?.let(::openPage) }) { Text("在浏览器登录 Google") }
                 OutlinedTextField(value=code,onValueChange={code=it.trim()},modifier=Modifier.fillMaxWidth(),singleLine=true,
                     label={Text("浏览器返回的一次性授权码")},visualTransformation=PasswordVisualTransformation())
                 Text("不要填写密码或分享授权码。",style=MaterialTheme.typography.bodySmall)
-                Button(enabled=code.isNotBlank(),onClick={runtime.submit(code);code=""}) {Text("完成登录")}
+                Button(enabled=code.isNotBlank() && code.none { it == '\n' || it == '\r' },
+                    onClick={ if(prompt.submit(code)) code="" }) {Text("完成登录")}
             }
             !state.installed && !state.busy -> Button(onClick={confirm="install"}) {Text("安装官方组件")}
             state.installed && !state.busy -> {
-                if (state.loggedIn!=true) Button(onClick={runtime.signIn()}) {Text("使用 Google 登录")}
-                if (state.loggedIn==true && !provider.enabled) Button(onClick={onEdit(provider.copy(enabled=true))}) {Text("启用反重力 ACP")}
-                Row {TextButton(onClick={runtime.refresh()}) {Text("检查登录状态")}
-                    if (state.loggedIn!=false) TextButton(onClick={confirm="logout"}) {Text("退出此账号")}}
+                state.verification?.let { url ->
+                    Button(onClick={ acpVerificationLink(url)?.let(::openPage) }) {Text("前往 Google 验证")}
+                }
+                if (state.updateAvailable) OutlinedButton(onClick={confirm="update"}) { Text("更新官方组件至 $ACP_CLI_VERSION") }
+                if (book.rows.isEmpty()) Button(onClick={runtime.signIn()}) {Text("使用 Google 登录")}
+                if (book.current!=null && !provider.enabled) Button(onClick={onEdit(provider.copy(enabled=true))}) {Text("启用反重力 ACP")}
+                TextButton(onClick={runtime.refresh()}) {Text("检查登录状态")}
+                if (book.rows.isNotEmpty()) GoogleAccountCards(
+                    roster=book,busy=state.busy,refreshing=checking,errorId=errorId,
+                    identifying=identifying,onIdentify=runtime::identify,onEnabledChange=runtime::setEnabled,
+                    onAdd=runtime::addLogin,
+                    onSelect={ id -> runtime.editCards { it.select(id) } },
+                    onOrder={ ids -> runtime.editCards { it.reorder(ids) } },
+                    onRename={ id,title -> runtime.editCards { it.rename(id,title) } },
+                    onRemove={ id -> runtime.signOut(id) },
+                    onKeep={ enabled -> runtime.editCards { it.cache(enabled) } },
+                    onRefresh=runtime::refreshQuota,removeText="退出",
+                )
             }
         }
         if (state.busy) TextButton(onClick={runtime.cancel();code=""}) {Text("取消本次操作")}
     }
     if(confirm.isNotEmpty()) {
-        val installing=confirm=="install"
-        AlertDialog(onDismissRequest={confirm=""},title={Text(if(installing)"安装反重力运行组件？" else "退出反重力 ACP？")},
-            text={Text(if(installing)"从 Google 和 Ubuntu 下载约 149 MB，需留出 850 MB。此入口单独登录，对话和附件由 Google 处理，使用账号额度。" else "仅退出新通道，不影响旧反重力账号和手机上的对话。")},
-            confirmButton={TextButton(onClick={ confirm="";if(installing)runtime.install() else runtime.signOut() }) {Text(if(installing)"确认下载" else "确认退出")}},
+        val installing = confirm == "install"
+        val updating = confirm == "update"
+        val title = when {
+            installing -> "安装反重力运行组件？"
+            updating -> "更新至 $ACP_CLI_VERSION？"
+            else -> "退出反重力 ACP？"
+        }
+        AlertDialog(onDismissRequest={confirm=""}, title={Text(title)}, text={Text(when {
+            installing -> "从 Google 和 Ubuntu 下载约 152 MB，需留出 850 MB。此入口单独登录，对话和附件由 Google 处理，使用账号额度。"
+            updating -> "从 Google 下载约 122 MB，需留出 530 MB。保留原组件和账号目录。"
+            else -> "仅退出新通道，不影响旧反重力账号和手机上的对话。"
+        })}, confirmButton={TextButton(onClick={
+            confirm=""
+            when { installing -> runtime.install(); updating -> runtime.update(); else -> runtime.signOut() }
+        }) {Text(if(installing || updating) "确认下载" else "确认退出")}},
             dismissButton={TextButton(onClick={confirm=""}) {Text("取消")}})
     }
 }

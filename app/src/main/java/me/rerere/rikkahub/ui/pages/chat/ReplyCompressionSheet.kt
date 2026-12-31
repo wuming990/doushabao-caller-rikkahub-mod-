@@ -19,6 +19,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.ReplyDraftState
+import me.rerere.rikkahub.data.ai.replySummaryPrompt
+import me.rerere.rikkahub.data.ai.replySummaryRequest
 import me.rerere.rikkahub.data.ai.replySummarySource
 import me.rerere.rikkahub.data.ai.replySummaryTarget
 import me.rerere.rikkahub.data.datastore.Settings
@@ -73,6 +75,16 @@ private fun ReplyPreviewDialog(text: String, dismiss: () -> Unit) {
     }
 }
 
+internal class ReplyExtra {
+    var text by mutableStateOf("")
+
+    fun submit(start: (String) -> Boolean): Boolean {
+        if (!start(text)) return false
+        text = ""
+        return true
+    }
+}
+
 @Composable
 internal fun ReplyCompressionSheet(
     node: MessageNode, conversation: Conversation, settings: Settings, vm: ChatVM,
@@ -84,9 +96,10 @@ internal fun ReplyCompressionSheet(
     val saved = msg.replyBrief?.takeIf { it.enabled }
     val scope = rememberCoroutineScope()
     var ai by remember { mutableStateOf(task != null || saved?.modelName != null) }
-    var fixed by remember { mutableStateOf(task?.fixed ?: (settings.replySummaryTarget(conversation,true) != null)) }
     var include by remember(task?.key) { mutableStateOf(task?.includeBody ?: (saved?.replaceBody == true)) }
-    var instructions by remember { mutableStateOf("") }
+    val fixedAvailable = settings.replySummaryTarget(conversation, true, include) != null
+    var fixed by remember { mutableStateOf(task?.fixed ?: fixedAvailable) }
+    val instructions = remember(msg.id) { ReplyExtra() }
     var localNote by remember { mutableStateOf(saved?.note?.takeIf { saved.modelName == null }.orEmpty()) }
     var draftNote by remember(task?.key, task?.draft, include) {
         mutableStateOf(task?.draft?.text ?: saved?.takeIf { task == null && it.modelName != null && it.replaceBody == include }?.note.orEmpty())
@@ -95,7 +108,7 @@ internal fun ReplyCompressionSheet(
     var error by remember { mutableStateOf<String?>(null) }
     var reading by remember { mutableStateOf<String?>(null) }
     val pending = task?.job != null
-    val target = settings.replySummaryTarget(conversation, fixed)
+    val target = settings.replySummaryTarget(conversation, fixed, include)
     val replace = ai && include
     val note = if (ai) draftNote else localNote
     val before by produceState<ReplyEstimate?>(null, msg) { value = withContext(Dispatchers.Default) { msg.replyEstimate() } }
@@ -155,7 +168,6 @@ internal fun ReplyCompressionSheet(
                         Text("不调用模型。保留全部正文、提问原答和附件，略去工具详情及思考过程。", style = MaterialTheme.typography.bodySmall)
                         OutlinedTextField(localNote, { localNote = it }, label = { Text("补充要保留的信息（选填）") }, maxLines = 5, enabled = !saving, modifier = Modifier.fillMaxWidth())
                     } else {
-                        val fixedAvailable = settings.replySummaryTarget(conversation, true) != null
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("用固定压缩模型", Modifier.weight(1f))
                             Switch(fixed, { fixed = it }, enabled = !pending && !saving && (fixedAvailable || fixed))
@@ -166,9 +178,19 @@ internal fun ReplyCompressionSheet(
                             Switch(include, { include = it; draftNote = "" }, enabled = !pending && !saving && task?.draft == null)
                         }
                         Text("仅把本条工具文字、勾选的正文和补充要求交给上方模型。材料可能含私人信息，生成会额外消耗额度。", style = MaterialTheme.typography.bodySmall)
-                        if (!pending) {
-                            OutlinedTextField(instructions, { instructions = it }, label = { Text("压缩要求（选填）") }, maxLines = 4, enabled = !saving, modifier = Modifier.fillMaxWidth())
-                            TextButton(onClick = { scope.launch { reading = withContext(Dispatchers.Default) { msg.replySummarySource(include).ifBlank { "暂无可提炼的工具文字。" } } } }) { Text("查看将交给模型的材料") }
+                        if (task == null) {
+                            OutlinedTextField(instructions.text, { instructions.text = it }, label = { Text("压缩要求（选填）") }, maxLines = 4, enabled = !saving, modifier = Modifier.fillMaxWidth())
+                            TextButton(onClick = {
+                                val prompt = settings.replySummaryPrompt(include)
+                                val extra = instructions.text
+                                scope.launch {
+                                    reading = withContext(Dispatchers.Default) {
+                                        val source = msg.replySummarySource(prompt.includeBody)
+                                        if (source.isBlank()) "暂无可提炼的文字。可选择同时压缩正文。"
+                                        else replySummaryRequest(source, extra, prompt).single().toText()
+                                    }
+                                }
+                            }) { Text("查看将发送的提示词和材料") }
                         }
                         if (task == null && active != null) Text("本对话还有另一条摘要待处理，请先查看或清除它。")
                         if (task != null) {
@@ -180,7 +202,7 @@ internal fun ReplyCompressionSheet(
                         } else {
                             Button(
                                 onClick = {
-                                    if (target != null && vm.startReplyDraft(node, fixed, target, include, instructions)) {
+                                    if (target != null && instructions.submit { vm.startReplyDraft(node, fixed, target, include, it) }) {
                                         error = null; draftNote = ""
                                     }
                                 },

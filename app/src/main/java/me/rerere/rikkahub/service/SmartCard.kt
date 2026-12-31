@@ -2,6 +2,8 @@ package me.rerere.rikkahub.service
 
 import kotlinx.coroutines.NonCancellable
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import me.rerere.rikkahub.data.ai.prompts.COMPRESS_RETAINED_USER_MESSAGE_MAX_TOKENS
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -65,6 +67,18 @@ internal fun Conversation.withSmartCard(summary: UIMessage): Conversation {
         isSmartCompressionSummary = true).toMessageNode(), chatSuggestions = emptyList())
 }
 
+// v1098: the head/tail omission notice itself costs a few tokens. A checkpoint-only
+// fork already contains this bounded view, not the original oversized text. Do not
+// truncate its notice a second time. A new checkpoint or an edit invalidates the tag.
+private const val FORK_WORD = "_forkSmartWordOf"
+internal fun List<UIMessage>.smartForkWords(): List<UIMessage> {
+    val owner = last().id.toString()
+    return forSmartRequest().dropLast(1).map { message ->
+        val text = message.parts.single() as UIMessagePart.Text
+        message.copy(parts = listOf(text.copy(metadata = buildJsonObject { put(FORK_WORD, JsonPrimitive(owner)) })))
+    }
+}
+
 internal fun List<UIMessage>.forSmartRequest(): List<UIMessage> {
     val cut = indexOfLast { it.isSmartCard() }
     if (cut < 0) return this
@@ -75,9 +89,14 @@ internal fun List<UIMessage>.forSmartRequest(): List<UIMessage> {
     val start = subList(0, cut).indexOfLast { it.isContextCheckpoint && !it.isSmartCard() } + 1
     val users = subList(start, cut).filter { m ->
         m.role == MessageRole.USER && !m.isContextCheckpoint && !m.isSmartCompressionSummary && !m.isForkSummary() && !m.isSynthetic &&
-            m.isValidToUpload() && m.toText().trim().let { it.isNotEmpty() && !CodexCompaction.isSummaryMessage(it) }
+            m.isValidToUpload() && CodexCompaction.userWords(m).let { it.isNotEmpty() && !CodexCompaction.isSummaryMessage(it) }
     }
-    val words = CodexCompaction.retainedUserMessages(users)
+    val alreadySelected = users.isNotEmpty() && users.all { m ->
+        val part = m.parts.singleOrNull() as? UIMessagePart.Text
+        (part?.metadata?.get(FORK_WORD) as? JsonPrimitive)?.contentOrNull == this[cut].id.toString()
+    } && users.sumOf { CodexCompaction.approxTokenCount(it.toText()).toLong() } <=
+        COMPRESS_RETAINED_USER_MESSAGE_MAX_TOKENS + 12L
+    val words = if (alreadySelected) users.map { it.toText() } else CodexCompaction.retainedUserMessages(users)
     val offset = users.size - words.size
     return buildList {
         words.forEachIndexed { i, text ->
@@ -110,14 +129,43 @@ internal fun List<UIMessage>.smartUserWords(): List<String> = CodexCompaction.re
     filterNot { it.isContextCheckpoint || it.isSmartCompressionSummary || it.isSynthetic || it.isNoticeOnly || it.isForkSummary() }
 )
 
+// v1099: only for automatic smart "open a new chat". The model's bounded input is
+// NOT the source archive. Read selected originals, not a pasted ledger, past tool
+// outputs, other versions or edited-away text. Leave manual forkSlice and undo alone.
+internal fun Conversation.autoSmartForkResult(summary: UIMessage): List<MessageNode> {
+    require(summary.role == MessageRole.USER && summary.isSmartCompressionSummary &&
+        !summary.isContextCheckpoint && summary.toText().isNotBlank())
+    return buildList {
+        for (node in messageNodes) {
+            val original = node.currentMessage
+            if (original.role != MessageRole.USER || original.isSynthetic || original.isNoticeOnly ||
+                original.isContextCheckpoint || original.isSmartCompressionSummary || original.isForkSummary()) continue
+            // Before v1099 an edited standalone summary could lose its label.
+            // Its older version in the same node still identifies the summary.
+            val initial = node.messages.first()
+            if (node.selectIndex > 0 && initial.role == MessageRole.USER &&
+                initial.isSmartCompressionSummary && !initial.isContextCheckpoint) continue
+            val text = CodexCompaction.forkUserWords(original) ?: continue
+            add(UIMessage.user(text).copy(createdAt = original.createdAt).toMessageNode())
+        }
+        // A standalone smart marker (not a checkpoint) keeps this prefix ahead of
+        // the normal message-count window without claiming that the fork can undo it.
+        add(summary.toMessageNode())
+    }
+}
+
 internal fun Settings.compressionModel(source: CompressionModelSource, conversation: Conversation): Model? =
     when (source) {
         CompressionModelSource.CURRENT_CHAT -> getChatModelOf(conversation)
         CompressionModelSource.FIXED -> findModelById(compressModelId)
     }
 
+internal fun Conversation.sameSummaryContext(source: Conversation) =
+    assistantId == source.assistantId && config == source.config && customSystemPrompt == source.customSystemPrompt &&
+        workspaceCwd == source.workspaceCwd && modeInjectionIds == source.modeInjectionIds && lorebookIds == source.lorebookIds
+
 internal fun Conversation.acceptsSummarySource(source: Conversation) =
-    id == source.id && assistantId == source.assistantId && config == source.config &&
+    id == source.id && sameSummaryContext(source) &&
         ClassicBoundary.count(source, 0).matches(this)
 
 internal data class SmartDeletePlan(

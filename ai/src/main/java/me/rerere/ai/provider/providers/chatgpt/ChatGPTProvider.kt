@@ -210,6 +210,8 @@ class ChatGPTProvider(
     var agentCredentialsFor: ((me.rerere.ai.provider.CodexAgentCache) -> CodexRequestCredentialSource)? = null
     // v1045：仅 BPS 显式开启，普通账号通道保持原样。
     var preserveConfiguredAuthorization: Boolean = false
+    // v1093: attached only to a request-local Codex delegate, never the shared ChatGPT provider.
+    var codexTransport: me.rerere.ai.provider.providers.openai.CodexTransport? = null
 
     // v1044：这里必须现取 requestBodyRewriter，不能在构造期把它固化进 lambda，
     // 否则「先建对象、再赋属性」的 BPS 通道会拿不到改写器，静默退回官方请求体。
@@ -250,6 +252,13 @@ class ChatGPTProvider(
                         // same-segment server token can be sent; ordinary/main-chat requests stay untouched.
                         removeHeader(me.rerere.ai.provider.CODEX_TURN_STATE_HEADER)
                     }
+                    // v1099: carry the same protocol version used by model discovery on
+                    // smart summaries only, including the WebSocket upgrade. User headers win.
+                    if (params.codexInputTrace?.summary == true && source == null &&
+                        providerSetting.customHeaders.none { it.name.equals("version", ignoreCase = true) } &&
+                        params.customHeaders.none { it.name.equals("version", ignoreCase = true) }) {
+                        header("version", CODEX_CLIENT_VERSION)
+                    }
                     if (step?.useTurnState ?: sessionHeaderEnabled) {
                         params.sessionId?.let { header("session-id", it) }
                         params.agentCodexCache?.let { cache ->
@@ -258,7 +267,7 @@ class ChatGPTProvider(
                     }
                 },
                 preserveConfiguredAuthorization = source != null || preserveConfiguredAuthorization,
-            ).also { it.codexStep = step }, messages, params)
+            ).also { it.codexStep = step; it.codexTransport = codexTransport }, messages, params)
 
         val meter = params.agentCodexCache ?: return raw(null,null,null)
         val factory = agentCredentialsFor ?: return raw(null,null,null)
@@ -330,6 +339,12 @@ class ChatGPTProvider(
             val partial = result.last()
             throw CodexChildInterrupted(e.original, TextGenerationResult("", params.model.modelId, partial,
                 finishReason="incomplete:transport", usage=handler.reportedUsage))
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            params.codexInputTrace?.takeUnless { it.summary }?.let { trace ->
+                trace.completedCalls = trace.completedWork(trace.reconcile(result.last().parts))
+            }
+            throw error
         }
         val message = result.last()
         return TextGenerationResult(

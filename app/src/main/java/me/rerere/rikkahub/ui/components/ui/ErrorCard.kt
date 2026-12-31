@@ -119,10 +119,12 @@ fun ErrorCard(
     val linkColor = MaterialTheme.colorScheme.primary
 
     // v1077: Only ordinary errors expire. A compression warning is dismissed explicitly.
-    error.dismissAfterMillis()?.let { timeout ->
-        LaunchedEffect(error.id) {
-            delay(timeout)
-            onDismiss()
+    if (error.autoDismiss) {
+        error.dismissAfterMillis()?.let { timeout ->
+            LaunchedEffect(error.id, timeout) {
+                delay(timeout)
+                onDismiss()
+            }
         }
     }
 

@@ -157,7 +157,7 @@ class GroupChatTest {
                 approvalState = if (answer != null) {
                     ToolApprovalState.Answered(answer)
                 } else {
-                    ToolApprovalState.Pending
+                    ToolApprovalState.Pending()
                 },
             )
         )
@@ -431,7 +431,7 @@ class GroupChatTest {
                     toolCallId = "call_1",
                     toolName = "ask_user",
                     input = "{}",
-                    approvalState = ToolApprovalState.Pending,
+                    approvalState = ToolApprovalState.Pending(),
                 ),
             ),
             modelId = modelA,
@@ -459,7 +459,7 @@ class GroupChatTest {
                     toolCallId = "call_2",
                     toolName = "workspace_read_file",
                     input = "{}",
-                    approvalState = ToolApprovalState.Pending,
+                    approvalState = ToolApprovalState.Pending(),
                 )
             ),
         )
@@ -504,7 +504,7 @@ class GroupChatTest {
         val first = assistant("我先问一句", modelA).copy(
             parts = listOf(
                 UIMessagePart.Text("我先问一句"),
-                UIMessagePart.Tool("c1", "ask_user", "{}", approvalState = ToolApprovalState.Pending),
+                UIMessagePart.Tool("c1", "ask_user", "{}", approvalState = ToolApprovalState.Pending()),
             )
         )
         var conv = upsertGroupUtterance(emptyConversation(), first, null)
@@ -1256,7 +1256,7 @@ class GroupChatTest {
                         toolCallId = "c4",
                         toolName = GROUP_ASK_USER_TOOL_NAME,
                         input = "{}",
-                        approvalState = ToolApprovalState.Pending,
+                        approvalState = ToolApprovalState.Pending(),
                     )
                 )
             ),
@@ -1269,7 +1269,7 @@ class GroupChatTest {
                         toolCallId = "c5",
                         toolName = "workspace_shell",
                         input = "{}",
-                        approvalState = ToolApprovalState.Pending,
+                        approvalState = ToolApprovalState.Pending(),
                     )
                 )
             ),
@@ -1332,7 +1332,7 @@ class GroupChatTest {
                 toolCallId = "c6",
                 toolName = GROUP_ASK_USER_TOOL_NAME,
                 input = "{}",
-                approvalState = ToolApprovalState.Pending,
+                approvalState = ToolApprovalState.Pending(),
             ),
             id = id,
         )

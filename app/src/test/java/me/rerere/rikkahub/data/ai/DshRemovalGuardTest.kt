@@ -145,11 +145,14 @@ class DshRemovalGuardTest {
         // 所以调用点本身必须一起钉住，连远程不可达的兜底那条也钉。
         assertTrue(
             "本地分支必须真的调用 withPrompt 把说明挂上去",
-            transformer.contains("messages.withPrompt(prompt)"),
+            transformer.contains("messages.withPrompt((overview + prompts).joinToString(") &&
+                transformer.contains("buildPrompt(workspace, name, primary)") &&
+                transformer.contains("buildWorkspacePrompt(workspace, name, primary, local.shell(), distro)"),
         )
         assertTrue(
             "远程连不上时也必须真的挂上兜底说明（不许静默丢掉）",
-            transformer.contains("messages.withPrompt(buildUnreachablePrompt("),
+            transformer.contains("buildUnreachablePrompt(workspace, name, e)") &&
+                transformer.contains("return remoteEnvironments.get(id, workspace.entity.sshConfig)"),
         )
         assertTrue(
             "追加动作必须仍然是 appendText 到那条 system 消息（不许被整块删掉）",

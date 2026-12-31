@@ -1,5 +1,6 @@
 package me.rerere.workspace
 
+import org.tukaani.xz.XZInputStream
 import java.io.BufferedInputStream
 import java.io.EOFException
 import java.io.File
@@ -10,7 +11,6 @@ import java.net.URL
 import java.nio.file.Files
 import java.util.Locale
 import java.util.zip.GZIPInputStream
-import org.tukaani.xz.XZInputStream
 
 class RootfsInstaller(
     private val manager: WorkspaceManager,
@@ -22,6 +22,13 @@ class RootfsInstaller(
         onProgress: (RootfsInstallProgress) -> Unit = {},
     ) {
         require(url.isNotBlank()) { "Rootfs download url is required" }
+        // v1096: never resolve the staging area through a linked workspace or tmp.
+        // A no-follow walk only protects the final component and its descendants.
+        val workspace = manager.workspaceDir(root)
+        fun realParents(): Boolean = listOfNotNull(workspace.parentFile,workspace,manager.tempDir(root)).none {
+            Files.isSymbolicLink(it.toPath())
+        }
+        require(realParents()) { "Invalid Rootfs temporary directory" }
         manager.ensureWorkspace(root)
         val format = ArchiveFormat.fromUrl(url)
         val tempDir = manager.tempDir(root)
@@ -29,20 +36,24 @@ class RootfsInstaller(
         val stagingDir = File(tempDir, "rootfs-staging")
         val linuxDir = manager.linuxDir(root)
 
+        require(realParents() && !Files.isSymbolicLink(archive.toPath())) { "Invalid Rootfs archive path" }
         try {
-            stagingDir.deleteRecursively()
-            stagingDir.mkdirs()
+            check(stagingDir.deleteRecursivelyNoFollow() && stagingDir.mkdirs()) { "Failed to prepare Rootfs staging directory" }
             download(url, archive, onProgress)
+            require(realParents() && !Files.isSymbolicLink(stagingDir.toPath())) { "Invalid Rootfs staging directory" }
             extractTar(archive, stagingDir, format, onProgress)
-            linuxDir.deleteRecursively()
+            require(realParents() && !Files.isSymbolicLink(stagingDir.toPath())) { "Invalid Rootfs staging directory" }
+            linuxDir.deleteRecursivelyNoFollow()
             require(stagingDir.renameTo(linuxDir)) {
                 "Failed to move rootfs into workspace"
             }
             patcher.patch(linuxDir)
             onProgress(RootfsInstallProgress(stage = RootfsInstallStage.INSTALLED))
         } finally {
-            archive.delete()
-            stagingDir.deleteRecursively()
+            if (realParents()) {
+                archive.delete()
+                stagingDir.deleteRecursivelyNoFollow()
+            }
         }
     }
 
@@ -61,7 +72,9 @@ class RootfsInstaller(
             val totalBytes = connection.contentLengthLong.takeIf { it > 0 }
             target.parentFile?.mkdirs()
             connection.inputStream.use { input ->
-                target.outputStream().use { output ->
+                Files.newOutputStream(target.toPath(), java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS).use { output ->
                     val buffer = ByteArray(BUFFER_SIZE)
                     var bytesRead = 0L
                     var lastReportBytes = 0L

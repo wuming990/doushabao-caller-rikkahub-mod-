@@ -97,6 +97,12 @@ class StreamChunkHandler(
     private val textPartIndexes = mutableMapOf<String, Int>()
     private val reasoningPartIndexes = mutableMapOf<String, Int>()
     private val imagePartIndexes = mutableMapOf<String, Int>()
+    private val localToolBatches = mutableMapOf<String, JsonPrimitive>()
+    private fun UIMessagePart.Tool.matchesCurrent(id: String): Boolean {
+        if (toolCallId != id) return false
+        val batch = localToolBatches[id] ?: return true
+        return metadata?.get("_codexBatch") == batch
+    }
     private val serverToolInputBuffers = mutableMapOf<String, StringBuilder>()
 
     /**
@@ -255,7 +261,8 @@ class StreamChunkHandler(
             }
 
             is StreamChunk.ToolCallStart -> {
-                if (parts.any { it is UIMessagePart.Tool && it.toolCallId == chunk.id }) {
+                (chunk.metadata?.get("_codexBatch") as? JsonPrimitive)?.let { localToolBatches[chunk.id] = it }
+                if (parts.any { it is UIMessagePart.Tool && it.matchesCurrent(chunk.id) }) {
                     this
                 } else {
                     copy(parts = parts + UIMessagePart.Tool(
@@ -269,7 +276,7 @@ class StreamChunkHandler(
 
             is StreamChunk.ToolCallDelta -> copy(parts = parts.map { part ->
                 // 工具调用可以并行生成，通过 toolCallId 而不是 part 位置识别目标。
-                if (part is UIMessagePart.Tool && part.toolCallId == chunk.id) {
+                if (part is UIMessagePart.Tool && part.matchesCurrent(chunk.id)) {
                     part.copy(
                         toolName = part.toolName + chunk.toolNameDelta,
                         input = part.input + chunk.inputDelta,
@@ -282,7 +289,7 @@ class StreamChunkHandler(
 
             is StreamChunk.ToolCallEnd -> this
             is StreamChunk.ToolCallOutput -> copy(parts = parts.map { part ->
-                if (part is UIMessagePart.Tool && part.toolCallId == chunk.id) {
+                if (part is UIMessagePart.Tool && part.matchesCurrent(chunk.id)) {
                     part.copy(output = listOf(UIMessagePart.Text(chunk.output)))
                 } else {
                     part
@@ -413,6 +420,20 @@ class StreamChunkHandler(
                 copy(usage = usage.merge(chunk.usage))
             }
             is StreamChunk.Finish -> copy(
+                parts = if (chunk.codexPhases.isEmpty() && chunk.codexCipherUpdates == null) parts else parts.map { part ->
+                    val cipher = chunk.codexCipherUpdates
+                    if (part is UIMessagePart.Reasoning && cipher != null &&
+                        part.metadata?.get("_codexBatch") == JsonPrimitive(cipher.first)) {
+                        val meta = part.metadataAs<OpenAIReasoningMetadata>() ?: return@map part
+                        if (!meta.encryptedContent.isNullOrBlank()) return@map part
+                        val value = cipher.second[meta.reasoningId ?: return@map part] ?: return@map part
+                        return@map part.copy(metadata = JsonObject(part.metadata.orEmpty() + ("encrypted_content" to JsonPrimitive(value))))
+                    }
+                    if (part !is UIMessagePart.Text) return@map part
+                    val key = (part.metadata?.get("_codexMessage") as? JsonPrimitive)?.content ?: return@map part
+                    val phase = chunk.codexPhases[key] ?: return@map part
+                    part.copy(metadata = JsonObject(part.metadata.orEmpty() + ("_codexPhase" to JsonPrimitive(phase))))
+                },
                 finishedAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
                 // v221：保留 Provider 的结束原因，供子代理/圆桌识别 length/max_tokens 截断
                 finishReason = chunk.finishReason,
@@ -426,6 +447,7 @@ class StreamChunkHandler(
                 reasoningPartIndexes.clear()
                 imagePartIndexes.clear()
                 serverToolInputBuffers.clear()
+                localToolBatches.clear()
             }
         }
     }
@@ -528,7 +550,8 @@ private fun UIMessage.appendMessage(delta: UIMessage): UIMessage {
                     acc
                 } else {
                     val lastPart = acc.lastOrNull()
-                    if (lastPart is UIMessagePart.Text) {
+                    if (lastPart is UIMessagePart.Text && lastPart.metadata?.containsKey("_codexMessage") != true &&
+                        deltaPart.metadata?.containsKey("_codexMessage") != true) {
                         acc.dropLast(1) + lastPart.copy(text = lastPart.text + deltaPart.text)
                     } else {
                         acc + deltaPart
@@ -556,13 +579,14 @@ private fun UIMessage.appendMessage(delta: UIMessage): UIMessage {
                     }
                 } else {
                     val existingPart = acc.find {
-                        it is UIMessagePart.Tool && it.toolCallId == deltaPart.toolCallId
+                        it is UIMessagePart.Tool && it.toolCallId == deltaPart.toolCallId &&
+                            it.metadata?.get("_codexBatch") == deltaPart.metadata?.get("_codexBatch")
                     } as? UIMessagePart.Tool
                     if (existingPart == null) {
                         acc + deltaPart.copy()
                     } else {
                         acc.map { part ->
-                            if (part is UIMessagePart.Tool && part.toolCallId == deltaPart.toolCallId) {
+                            if (part is UIMessagePart.Tool && part === existingPart) {
                                 part.merge(deltaPart)
                             } else {
                                 part

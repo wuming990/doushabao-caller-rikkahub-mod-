@@ -51,18 +51,17 @@ import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
-import me.rerere.ai.util.parseErrorDetail
-import me.rerere.ai.util.stringSafe
+import me.rerere.ai.util.sseFailure
+import me.rerere.ai.util.toHttpException
+import me.rerere.ai.util.toJsonRequestBody
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
 import me.rerere.common.http.sse.newEventSource
 import me.rerere.common.http.stringOrNull
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
@@ -106,7 +105,8 @@ internal class InteractionsAPI(
         // await() waits for the response headers; reading the body can still block.
         client.newCall(request).await().use { response ->
             if (!response.isSuccessful) {
-                throw Exception("Failed to get response: ${response.code} ${response.body.string()}")
+                val body = response.body.string()
+                throw response.toHttpException(body, "Failed to get response: ${response.code} $body")
             }
             val bodyJson = json.parseToJsonElement(response.body.string()).jsonObject
             parseInteraction(bodyJson, fallbackModel = params.model.modelId)
@@ -149,20 +149,7 @@ internal class InteractionsAPI(
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                var exception = t
-
-                val bodyRaw = response?.body?.stringSafe()
-                try {
-                    if (!bodyRaw.isNullOrBlank()) {
-                        exception = json.parseToJsonElement(bodyRaw).parseErrorDetail()
-                    } else if (t == null && response != null) {
-                        exception = Exception("Unknown error: ${response.code}")
-                    }
-                } catch (e: Throwable) {
-                    Log.w(TAG, "Failed to parse stream error (status=${response?.code}, cause=${e.javaClass.simpleName})")
-                } finally {
-                    close(exception ?: Exception("Stream failed"))
-                }
+                close(sseFailure(t, response))
             }
 
             override fun onClosed(eventSource: EventSource) {
@@ -189,7 +176,7 @@ internal class InteractionsAPI(
             .url(url)
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .configureSessionHeaders(url, params.sessionId)
-            .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+            .post(requestBody.toJsonRequestBody())
             .configureReferHeaders(providerSetting.baseUrl)
             .build()
         return authorize(providerSetting, request)
@@ -416,7 +403,10 @@ internal class InteractionsAPI(
         }
 
         // v1067: same non-media history marker as the Google generateContent path.
-        is UIMessagePart.Video -> if (metadata?.containsKey("codexVideoOwner") == true) buildJsonObject {
+        is UIMessagePart.Video -> if (metadata?.containsKey("geminiWebVideoOwner") == true) buildJsonObject {
+            put("type", "text")
+            put("text", "[Gemini 网页版视频，本渠道未附原片]")
+        } else if (metadata?.containsKey("codexVideoOwner") == true) buildJsonObject {
             put("type", "text")
             put("text", "[Codex 视频仅保存在本机，本渠道未附原片]")
         } else encodeBase64(false).getOrNull()?.let { base64Data ->

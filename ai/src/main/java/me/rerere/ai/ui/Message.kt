@@ -129,6 +129,8 @@ data class UIMessage(
     // v1064: optional request-view metadata. The original parts and all billing receipts stay intact.
     val replyBrief: ReplyBrief? = null,
     val briefReceiptKey: String? = null,
+    // v1094: local reply details, not billing, cache identity or prompt data.
+    val incrementalUsage: me.rerere.ai.core.IncrementalUsage? = null,
 ) {
     /** A legacy aggregate is a single request only if the actual request counter confirms it. */
     fun knownBillingRequests(): List<BillingRequest> {

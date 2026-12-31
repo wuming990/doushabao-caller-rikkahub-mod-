@@ -1,14 +1,12 @@
 package me.rerere.rikkahub.data.files
 
+import me.rerere.workspace.deleteRecursivelyNoFollow
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
 import androidx.core.net.toFile
 import androidx.core.net.toUri
-import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -23,13 +21,25 @@ import me.rerere.rikkahub.data.repository.FilesRepository
 import me.rerere.rikkahub.utils.exportImage
 import me.rerere.rikkahub.utils.exportImageFile
 import me.rerere.rikkahub.utils.getActivity
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
+
+// v1098: distinguish an absent local source from failure to create the destination.
+internal class MissingForkSource : java.io.IOException("原附件已缺失")
+internal fun openForkSource(path: java.nio.file.Path): java.io.InputStream = try {
+    java.nio.file.Files.newInputStream(path)
+} catch (_: java.nio.file.NoSuchFileException) {
+    throw MissingForkSource()
+}
 
 class FilesManager(
     private val context: Context,
     private val repository: FilesRepository,
     private val appScope: AppScope,
+    private val documentReader: DocumentReader,
 ) {
     companion object {
         private const val TAG = "FilesManager"
@@ -135,6 +145,37 @@ class FilesManager(
 
     fun getFile(entity: ManagedFileEntity): File =
         File(context.filesDir, entity.relativePath)
+
+    // v1094: only a file created by this fork is ever eligible for cleanup. Read the source
+    // first so a stale attachment link cannot create even a temporary destination file.
+    internal suspend fun copyForFork(uri: Uri): String {
+        val name = getFileNameFromUri(uri) ?: uri.lastPathSegment ?: "file"
+        val mime = getFileMimeType(uri)
+        val file = createTargetFile(FileFolders.UPLOAD, name, mime)
+        var created = false
+        try {
+            require(uri.scheme == "file")
+            val input = openForkSource(uri.toFile().toPath())
+            input.use {
+                check(file.createNewFile())
+                created = true
+                file.outputStream().use { output -> it.copyTo(output) }
+            }
+            createManagedFileEntity(FileFolders.UPLOAD, file, name, mime ?: guessMimeType(file,name))
+            return file.toUri().toString()
+        } catch (failure: Throwable) {
+            if (created) discardForkCopies(listOf(file.toUri().toString()))
+            throw failure
+        }
+    }
+
+    internal suspend fun discardForkCopies(copies: Collection<String>) = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+        for (copy in copies) {
+            val file = copy.toUri().toFile()
+            if (file.parentFile != File(context.filesDir,FileFolders.UPLOAD)) continue
+            if (!file.exists() || file.delete()) runCatching { repository.deleteByPath(buildRelativePath(FileFolders.UPLOAD,file)) }
+        }
+    }
 
     fun createChatFilesByContents(uris: List<Uri>): List<Uri> {
         val newUris = mutableListOf<Uri>()
@@ -243,15 +284,17 @@ class FilesManager(
     }
 
     // v1067: stage only this pick. Nothing is registered or assigned to the chat after removal.
-    internal suspend fun importCodexVideo(uri: Uri, name: String, stillWanted: () -> Boolean, accept: (Uri) -> Unit) {
+    internal suspend fun importPickedVideo(uri: Uri, name: String, limit: Long, stillWanted: () -> Boolean, web: Boolean = false, accept: (Uri, String?) -> Unit) {
         withContext(Dispatchers.IO) {
             val temp = File.createTempFile("selected-video-", ".partial", context.cacheDir)
             try {
                 val task = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
-                val copied = context.contentResolver.openInputStream(uri)?.use { input ->
+                val hash = if (web) java.security.MessageDigest.getInstance("SHA-256") else null
+                val copied = context.contentResolver.openInputStream(uri)?.use { source ->
+                    val input = if (hash == null) source else java.security.DigestInputStream(source, hash)
                     temp.outputStream().use { output ->
                         me.rerere.rikkahub.data.codex.copyPickedVideo(input,output,
-                            me.rerere.rikkahub.data.codex.CODEX_VIDEO_BYTES) { task?.isActive != false && stillWanted() }
+                            limit) { task?.isActive != false && stillWanted() }
                     }
                 } ?: error("无法读取视频")
                 if (!copied || !stillWanted()) return@withContext
@@ -265,12 +308,13 @@ class FilesManager(
                     info.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_MIMETYPE)
                         ?.takeIf { it.startsWith("video/") } ?: "video/mp4"
                 } finally { info.release() }
+                val digest = hash?.digest()?.joinToString("") { "%02x".format(it) }
                 val target = createTargetFile(FileFolders.UPLOAD,"video",mime)
                 withContext(Dispatchers.Main.immediate) {
                     if (stillWanted()) {
                         // Both directories are on the same app-private volume. Do not copy a large file on Main.
                         check(!target.exists() && temp.renameTo(target)) { "视频保存失败，请检查存储空间" }
-                        accept(target.toUri())
+                        accept(target.toUri(), digest)
                         trackManagedFile(FileFolders.UPLOAD,target,name,mime)
                     }
                 }
@@ -323,7 +367,8 @@ class FilesManager(
                                 val urls = createChatFilesByByteArrays(listOf(byteArray))
                                 Log.i(
                                     TAG,
-                                    "convertBase64ImagePartToLocalFile: convert base64 img to ${urls.joinToString(", ")}"
+                                    "convertBase64ImagePartToLocalFile: convert base64 img to " +
+                                        urls.joinToString(", ")
                                 )
                                 part.copy(
                                     url = urls.first().toString(),
@@ -341,13 +386,14 @@ class FilesManager(
 
     fun deleteChatFiles(uris: List<Uri>) {
         val relativePaths = mutableSetOf<String>()
-        uris.filter { it.toString().startsWith("file:") }.forEach { uri ->
-            val file = uri.toFile()
+        val files = uris.filter { it.toString().startsWith("file:") }.map { it.toFile() }
+        files.forEach { file ->
             getRelativePathInFilesDir(file)?.let { relativePaths.add(it) }
             if (file.exists()) {
                 file.delete()
             }
         }
+        documentReader.forget(files)
         if (relativePaths.isNotEmpty()) {
             appScope.launch(Dispatchers.IO) {
                 relativePaths.forEach { path ->
@@ -474,7 +520,7 @@ class FilesManager(
         var inserted = 0
         val diskRelativePaths = HashSet<String>()
         diskFiles.forEach { file ->
-            val relativePath = "${folder}/${file.name}"
+            val relativePath = "$folder/${file.name}"
             diskRelativePaths.add(relativePath)
             val existing = repository.getByPath(relativePath)
             if (existing == null) {
@@ -507,10 +553,22 @@ class FilesManager(
         SyncResult(inserted = inserted, removed = removed)
     }
 
+    // Never enumerate or delete through a linked parent of a managed file.
+    private fun managedRemovalTarget(entity: ManagedFileEntity): File? {
+        val file = getFile(entity)
+        val folder = File(context.filesDir, entity.folder)
+        if (folder.parentFile != context.filesDir || folder.name in setOf(".", "..") ||
+            file.parentFile != folder || file.name in setOf(".", "..") ||
+            java.nio.file.Files.isSymbolicLink(folder.toPath())) return null
+        return file
+    }
+
     suspend fun delete(id: Long, deleteFromDisk: Boolean = true): Boolean = withContext(Dispatchers.IO) {
         val entity = repository.getById(id) ?: return@withContext false
         if (deleteFromDisk) {
-            runCatching { getFile(entity).delete() }
+            val file = managedRemovalTarget(entity) ?: return@withContext false
+            runCatching { file.delete() }
+            documentReader.forget(listOf(file))
         }
         repository.deleteById(id) > 0
     }
@@ -530,9 +588,8 @@ class FilesManager(
             if (entity == null) {
                 FileDeleteOutcome(id = id, deleted = true)
             } else {
-                val file = getFile(entity)
-                val deletedFromDisk = !file.exists() ||
-                    runCatching { file.deleteRecursively() }.getOrDefault(false)
+                val file = managedRemovalTarget(entity) ?: return@map FileDeleteOutcome(id = id, deleted = false)
+                val deletedFromDisk = runCatching { file.deleteRecursivelyNoFollow() }.getOrDefault(false)
                 if (deletedFromDisk) {
                     FileDeleteOutcome(id = id, deleted = repository.deleteById(id) > 0)
                 } else {
@@ -545,6 +602,7 @@ class FilesManager(
 
     suspend fun deleteAll(folder: String = FileFolders.UPLOAD): Boolean = withContext(Dispatchers.IO) {
         val dir = File(context.filesDir, folder)
+        if (dir.parentFile != context.filesDir || dir.name in setOf(".", "..") || java.nio.file.Files.isSymbolicLink(dir.toPath())) return@withContext false
         val entries = dir.listFiles()
         if (dir.exists() && entries == null) {
             return@withContext false
@@ -552,10 +610,11 @@ class FilesManager(
 
         var allDeletedFromDisk = true
         entries.orEmpty().forEach { entry ->
-            if (!runCatching { entry.deleteRecursively() }.getOrDefault(false)) {
+            if (!runCatching { entry.deleteRecursivelyNoFollow() }.getOrDefault(false)) {
                 allDeletedFromDisk = false
             }
         }
+        documentReader.forget(entries.orEmpty().toList())
 
         if (allDeletedFromDisk) {
             repository.deleteByFolder(folder)
@@ -575,22 +634,22 @@ class FilesManager(
         cutoffMillis: Long,
     ): Boolean = withContext(Dispatchers.IO) {
         var allDeleted = true
-        repository.listByFolder(folder).first()
-            .filter { it.createdAt < cutoffMillis }
-            .forEach { entity ->
-                val file = getFile(entity)
-                val deletedFromDisk = !file.exists() || runCatching {
-                    file.deleteRecursively()
-                }.getOrDefault(false)
+        val expired = repository.listByFolder(folder).first().filter { it.createdAt < cutoffMillis }
+        expired.forEach { entity ->
+            val file = managedRemovalTarget(entity)
+            val deletedFromDisk = file != null && runCatching {
+                file.deleteRecursivelyNoFollow()
+            }.getOrDefault(false)
 
-                if (deletedFromDisk) {
-                    if (repository.deleteById(entity.id) == 0) {
-                        allDeleted = false
-                    }
-                } else {
+            if (deletedFromDisk) {
+                if (repository.deleteById(entity.id) == 0) {
                     allDeleted = false
                 }
+            } else {
+                allDeleted = false
             }
+        }
+        documentReader.forget(expired.map { getFile(it) })
         allDeleted
     }
 
@@ -666,6 +725,11 @@ class FilesManager(
 
     fun getFileMimeType(uri: Uri): String? =
         FileUtils.getFileMimeType(context, uri)
+
+    /** 内容是不是文本；打不开时返回 true，让后面复制文件时报读取失败，而不是说类型不支持 */
+    fun isTextContent(uri: Uri): Boolean = runCatching {
+        context.contentResolver.openInputStream(uri)!!.use { detectTextCharset(it) != null }
+    }.getOrDefault(true)
 
     private fun guessMimeType(file: File, fileName: String): String =
         FileUtils.guessMimeType(file, fileName)

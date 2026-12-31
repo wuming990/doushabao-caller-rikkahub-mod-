@@ -6,7 +6,25 @@ import kotlinx.serialization.json.*
 import java.io.Closeable
 import java.io.IOException
 
-internal class AcpFailure(val code:Int, message:String) : IllegalStateException(acpError(code,message))
+internal class AcpFailure(val code:Int, message:String) : IllegalStateException(acpError(code,message)) {
+    // v1090: generic RESOURCE_EXHAUSTED/429 or per-minute rate limiting is not a depleted plan.
+    val quotaExhausted = code !in setOf(-32000,-32601,-32602) && isAcpPlanLimit(message)
+}
+
+private fun isAcpPlanLimit(detail: String): Boolean {
+    val text=detail.lowercase().replace(Regex("""[\s_-]+""")," ").trim()
+    // A recharge ETA may itself include minutes/seconds. Inspect the quota reason, not the ETA.
+    val eta = Regex("""\b(?:resets?|refresh(?:es)?|replenish(?:es)?) (?:in|after)\s+(?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s|days?|d)(?![a-z])(?:\s*,?\s*(?:and\s+)?)?)+""")
+    val diagnosis=eta.replace(text," ")
+    val window="(?:weekly|daily|5 hour|five hour|subscription|plan)"
+    val used="(?:exhausted|reached|exceeded|depleted)"
+    // Reject throughput, concurrency or payload-size diagnoses even when another clause says quota.
+    if (Regex("""disk|storage|concurren|context|input|output|length|tokens?\b|throughput|too long|requests?\s*/|rate ?limit|\b(?:minutes?|seconds?|secs?|mins?|rpm|tpm|qps|rps)\b|\d+\s*(?:s|m)\b|too many requests|限速|请求频率|并发|上下文""").containsMatchIn(diagnosis)) return false
+    val named=Regex("""\b$window (?:usage |request |model )?(?:quota|limit) (?:has been |is )?$used\b|\b$used (?:your |the )?$window (?:usage )?(?:quota|limit)\b""")
+    val explicitModel=Regex("""\b$used (?:your |the )?(?:quota|usage limit) for (?:this |the )?model\b|\b(?:quota|usage limit) $used for (?:this |the )?model\b""")
+    return named.containsMatchIn(diagnosis) || explicitModel.containsMatchIn(diagnosis) ||
+        Regex("""(?:模型|本周|本日|套餐)额度已(?:耗尽|用完)""").containsMatchIn(diagnosis)
+}
 
 /** Exactly one outstanding client request. While waiting, answer server RPCs on this same pipe. */
 internal class AcpLink(private val child:AcpChild, private val chat:String) : Closeable {

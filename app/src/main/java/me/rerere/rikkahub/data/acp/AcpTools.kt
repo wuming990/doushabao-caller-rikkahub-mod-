@@ -183,7 +183,8 @@ internal class AcpTools(private val chat:String,entries:List<Tool>,private val r
                         calls[id.toString()]=key to ticket
                         scope.launch {
                             try {
-                                val readOnly=t.name in setOf("workspace_read_file","workspace_list_files","workspace_search_text",
+                                val readOnly=t.name in me.rerere.rikkahub.data.ai.tools.workspaceQueryDescriptions ||
+                                    t.name in setOf("workspace_read_file","workspace_list_files","workspace_search_text",
                                     "workspace_find_files","read_conversation_images","use_skill","list_agents","list_agent_images",
                                     "wait_agents","workspace_shell_output","list_agent_models")
                                 val result=delivery.withLock {

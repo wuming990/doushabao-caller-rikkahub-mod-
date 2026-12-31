@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.di
 
+import android.content.Context
 import com.google.firebase.Firebase
 import com.google.firebase.analytics.analytics
 import com.google.firebase.crashlytics.crashlytics
@@ -9,6 +10,7 @@ import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
 import me.rerere.rikkahub.data.event.AppEventBus
+import me.rerere.rikkahub.data.files.DocumentReader
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
 import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.ChatFloatingTracker
@@ -88,6 +90,7 @@ val appModule = module {
     // v1017 合并官方 3.1.1：聊天悬浮窗。ChatService 只在后台才用到，延迟创建
     single {
         ChatFloatingTracker(
+            phoneUseManager = get(),
             appScope = get(),
             lazyChatService = lazy { get() },
             settingsStore = get(),
@@ -105,6 +108,8 @@ val appModule = module {
         )
     }
 
+    single { DocumentReader(cacheDir = get<Context>().cacheDir) }
+
     single {
         ChatToolFactory(
             json = get(),
@@ -116,6 +121,7 @@ val appModule = module {
             workspaceRepository = get(),
             geminiSearchClient = get(),
             backgroundShellManager = get(),
+            documentReader = get(),
         )
     }
 
@@ -128,6 +134,7 @@ val appModule = module {
             memoryRepository = get(),
             templateTransformer = get(),
             workspaceRepository = get(),
+            documentReader = get(),
         )
     }
 
@@ -142,6 +149,8 @@ val appModule = module {
         ChatService(
             context = get(),
             appScope = get(),
+            toolApprovalReviewer = get(),
+            documentReader = get(),
             appEventBus = get(),
             settingsStore = get(),
             conversationRepo = get(),

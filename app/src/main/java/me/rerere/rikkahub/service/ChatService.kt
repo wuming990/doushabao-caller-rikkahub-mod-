@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.update
@@ -50,7 +51,6 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextGenerationParams
-import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.ReplyBrief
@@ -84,7 +84,6 @@ import me.rerere.rikkahub.data.ai.prompts.buildCompactionPrompt
 import me.rerere.rikkahub.data.ai.prompts.buildRoundTableSummaryMessage
 import me.rerere.rikkahub.data.ai.prompts.withoutRoundTableToolParts
 import me.rerere.rikkahub.data.ai.prompts.ROUND_TABLE_PAGE_META_ROLE
-import me.rerere.rikkahub.data.ai.scopedCustomBodies
 import me.rerere.rikkahub.data.ai.stripResumeDuplication
 import me.rerere.rikkahub.data.ai.tools.createConversationTools
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
@@ -101,10 +100,19 @@ import me.rerere.rikkahub.agent.tools.AgentPictures
 import me.rerere.rikkahub.data.ai.tools.createWorkspaceTools
 import me.rerere.rikkahub.data.skills.SkillManager
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
-import me.rerere.rikkahub.data.ai.tools.InvalidMcpServerNamesException
+import me.rerere.rikkahub.data.ai.ToolMonitor
+import me.rerere.rikkahub.data.ai.ChatTurnContext
+import me.rerere.rikkahub.data.ai.tools.readyWorkspacesOf
+import me.rerere.rikkahub.data.ai.tools.createDocumentTools
+import me.rerere.rikkahub.data.ai.tools.attachedDocuments
+import me.rerere.rikkahub.data.ai.workspaceBatchOrigin
+import me.rerere.rikkahub.data.ai.primaryTarget
+import me.rerere.rikkahub.data.ai.primaryPluginTargets
+import me.rerere.rikkahub.data.ai.tools.createPrimaryWorkspaceTools
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
 import me.rerere.rikkahub.data.ai.transformers.Base64ImageToLocalFileTransformer
 import me.rerere.rikkahub.data.ai.transformers.DocumentAsPromptTransformer
+import me.rerere.rikkahub.data.ai.transformers.ChatExportImages
 import me.rerere.rikkahub.data.ai.transformers.OcrTransformer
 import me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
 import me.rerere.rikkahub.data.ai.transformers.PromptInjectionTransformer
@@ -153,6 +161,9 @@ import me.rerere.rikkahub.data.model.getStoredAssistantOf
 import me.rerere.rikkahub.data.model.withAssistantUpdate
 import me.rerere.rikkahub.data.model.withoutConversationFields
 import me.rerere.rikkahub.data.model.localFileUrls
+import me.rerere.rikkahub.data.model.forkSlice
+import me.rerere.rikkahub.data.files.MissingForkSource
+import me.rerere.rikkahub.data.model.mapLocalFileUrls
 import me.rerere.rikkahub.data.model.replaceRegexes
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -358,6 +369,32 @@ internal fun forkConversationTitle(sourceTitle: String, existingTitles: Set<Stri
         .first { it !in existingTitles }
 }
 
+internal suspend fun stageForkCopies(
+    originals: Collection<String>, copy: suspend (String) -> String,
+    rollback: suspend (Collection<String>) -> Unit,
+): Map<String,String> {
+    val copies = linkedMapOf<String,String>()
+    val unique = originals.toSet()
+    try {
+        for (url in unique) {
+            currentCoroutineContext().ensureActive()
+            val uri = try { copy(url) } catch (_: MissingForkSource) { continue }
+            check(uri.isNotBlank() && uri !in unique && uri !in copies.values)
+            copies[url] = uri
+        }
+        currentCoroutineContext().ensureActive()
+        return copies
+    } catch (failure: Throwable) {
+        withContext(NonCancellable) { rollback(copies.values) }
+        throw failure
+    }
+}
+
+internal fun UIMessagePart.copyForkAttachment(copy: (String) -> String?): UIMessagePart =
+    mapLocalFileUrls { url ->
+        checkNotNull(copy(url)?.takeIf { it.isNotBlank() && it != url }) { "分支附件复制失败，原对话保留。" }
+    }
+
 internal fun createForkConversation(
     source: Conversation,
     messageNodes: List<MessageNode>,
@@ -373,6 +410,7 @@ internal fun createForkConversation(
     lorebookIds = source.lorebookIds,
     workspaceCwd = source.workspaceCwd,
     folderId = source.folderId,
+    config = source.config,
 )
 
 data class ChatError(
@@ -384,7 +422,10 @@ data class ChatError(
     val solution: ChatErrorSolution? = null,
     val isCompression: Boolean = false,
     val compressionRecovered: Boolean = false,
-)
+    val autoDismiss: Boolean = !isCompression,
+) {
+    fun isVisibleIn(id: Uuid) = conversationId == null || conversationId == id
+}
 
 enum class ChatErrorSolution {
     CheckFastModelSettings,
@@ -426,7 +467,10 @@ class ChatService(
     private val providerManager: ProviderManager,
     private val chatToolFactory: ChatToolFactory,
     // v1019：仅经典压缩复用官方请求工厂，智能/自动压缩和主对话不换路。
+    // v1098: 同目标 Codex 智能摘要只复用其构造，不改变经典和普通聊天。
     private val requestFactory: ChatRequestFactory,
+    private val toolApprovalReviewer: me.rerere.rikkahub.data.ai.ToolApprovalReviewer,
+    private val documentReader: me.rerere.rikkahub.data.files.DocumentReader,
     // v2.5.0 合并保留：官方把它们收进 ChatToolFactory 了，但圆桌与子代理的
     // 工具组装（localTools.getTools / skillManager.listSkills）仍在使用这两个依赖。
     private val localTools: LocalTools,
@@ -504,6 +548,10 @@ class ChatService(
 
     fun dismissError(id: Uuid) {
         _errors.update { list -> list.filter { it.id != id } }
+    }
+
+    fun clearErrors(conversationId: Uuid) {
+        _errors.update { list -> list.filterNot { it.isVisibleIn(conversationId) } }
     }
 
     fun clearAllErrors(conversationId: Uuid? = null) {
@@ -1323,7 +1371,7 @@ class ChatService(
             // 读文件复用官方实现（支持 bind mount 与 rootfs 内部路径），只取只读那一个
             addAll(
                 createWorkspaceToolsIfReady(workspaceId, conversation.workspaceCwd)
-                    .filter { it.name == ROUND_TABLE_READ_FILE_TOOL }
+                    .filter { it.name == ROUND_TABLE_READ_FILE_TOOL || it.name == "workspace_read_lines" }
             )
         }
     }
@@ -1363,6 +1411,7 @@ class ChatService(
         materials: List<RoundTableMaterial>,
         continueFrom: String? = null,
         stableMessageId: Uuid? = null,
+        progress: RoundTableProgress,
         onProgress: (Int) -> Unit,
         onStream: suspend (UIMessage) -> Unit = {},
     ): UIMessage {
@@ -1373,18 +1422,9 @@ class ChatService(
         )
         // v223 续跑：把这个位置已经产出的内容作为上文回灌，并明确要求接着写。
         // 不这样做的话「继续」只会让模型从头重写一遍，钱花两次、内容还重复。
-        val continuationMessages = if (continueFrom.isNullOrBlank()) {
-            emptyList()
-        } else {
-            listOf(
-                UIMessage(
-                    role = MessageRole.ASSISTANT,
-                    parts = listOf(UIMessagePart.Text(continueFrom)),
-                ),
-                UIMessage(
-                    role = MessageRole.USER,
-                    parts = listOf(UIMessagePart.Text(ROUND_TABLE_CONTINUE_INSTRUCTION)),
-                ),
+        val continuationMessages = progress.continuationMessages.ifEmpty {
+            if (continueFrom.isNullOrBlank()) emptyList() else listOf(
+                UIMessage.assistant(continueFrom), UIMessage.user(ROUND_TABLE_CONTINUE_INSTRUCTION),
             )
         }
         generationLoop.roundTableText(
@@ -1394,7 +1434,7 @@ class ChatService(
             // 原始上文 + 本阶段临时说明（+ 续跑上文）；临时部分不入库
             messages = baseMessages + stageMessage + continuationMessages,
             assistant = assistant,
-            inputTransformers = roundTableInputTransformers(tools),
+            inputTransformers = roundTableInputTransformers(tools) + progress,
             outputTransformers = outputTransformers,
             tools = tools,
         ).collect { chunk ->
@@ -1404,7 +1444,7 @@ class ChatService(
                         // 续跑时把已产出内容与新增内容拼成一份完整产出，
                         // 这样字数判定、拍板材料、页面显示都是完整的
                         val merged = mergeRoundTableContinuation(
-                            prefix = continueFrom,
+                            prefix = continueFrom, priorParts = progress.priorParts,
                             message = last.copy(modelId = model.id),
                         ).let { message ->
                             stableMessageId?.let { message.copy(id = it) } ?: message
@@ -1434,12 +1474,13 @@ class ChatService(
      * 一遍时（真机实锤），剪掉新增内容开头逐字复述旧前缀的部分，否则用户看到的
      * 就是「续跑=推倒重来」。主对话 v268 起就有这道保护，圆桌此前没有。
      */
-    private fun mergeRoundTableContinuation(prefix: String?, message: UIMessage): UIMessage {
-        if (prefix.isNullOrBlank()) return message
-        val deduped = stripRoundTableContinuationDuplication(message, prefix.trim())
-        return deduped.copy(
-            parts = listOf(UIMessagePart.Text(prefix.trimEnd() + "\n")) + deduped.parts,
-        )
+    private fun mergeRoundTableContinuation(
+        prefix: String?, priorParts: List<UIMessagePart>, message: UIMessage,
+    ): UIMessage {
+        if (prefix.isNullOrBlank() && priorParts.isEmpty()) return message
+        val deduped = stripRoundTableContinuationDuplication(message, prefix.orEmpty().trim())
+        val prior = priorParts.ifEmpty { listOf(UIMessagePart.Text(prefix.orEmpty().trimEnd())) }
+        return deduped.copy(parts = prior + deduped.parts)
     }
 
     /**
@@ -1447,6 +1488,7 @@ class ChatService(
      * 逐字阈值与「从头重写 / 复述结尾」双向匹配，短内容与巧合重合不会被误剪）。
      * 命中时把新增内容里的全部 Text part 折叠成去重后的一份；思考等非 Text part 原位保留。
      */
+    // v1095：不再折叠；只移除重复前缀，保留工具之间的正文顺序。
     private fun stripRoundTableContinuationDuplication(
         message: UIMessage,
         prefix: String,
@@ -1455,19 +1497,16 @@ class ChatService(
         val textParts = message.parts.filterIsInstance<UIMessagePart.Text>()
         if (textParts.isEmpty()) return message
         val newText = textParts.joinToString("") { it.text }
-        val dedupedText = stripResumeDuplication(prefix, newText)
+        val dedupedText = tableResumeText(prefix, newText) { old, fresh -> stripResumeDuplication(old, fresh) }
         if (dedupedText == newText) return message
         val rebuilt = mutableListOf<UIMessagePart>()
-        var textPlaced = false
+        // v1095: remove only repeated characters. Leave tool calls between their original texts.
+        var skip = newText.length - dedupedText.length
         message.parts.forEach { part ->
-            if (part is UIMessagePart.Text) {
-                if (!textPlaced) {
-                    rebuilt.add(UIMessagePart.Text(dedupedText))
-                    textPlaced = true
-                }
-            } else {
-                rebuilt.add(part)
-            }
+            if (part is UIMessagePart.Text && skip > 0) {
+                if (skip < part.text.length) rebuilt.add(part.copy(text = part.text.drop(skip)))
+                skip = (skip - part.text.length).coerceAtLeast(0)
+            } else rebuilt.add(part)
         }
         return message.copy(parts = rebuilt)
     }
@@ -1632,60 +1671,67 @@ class ChatService(
     ) {
         // v1066: one immutable reference while streaming, guarded by seatChatMutex.
         var lastMirror: UIMessage? = null
+        private val processId = Uuid.random()
+        var carriedParts = 0
+        var carriedText = false
+        fun currentOnly(page: UIMessage): UIMessage {
+            if (carriedParts == 0) return page.copy(id = processId)
+            val first = page.parts.firstOrNull()
+            val pad = if (!carriedText && first is UIMessagePart.Text && first.text.isEmpty() &&
+                first.metadata?.containsKey(ROUND_TABLE_PAGE_META_ROLE) == true) 1 else 0
+            return page.copy(id = processId, parts = page.parts.drop(carriedParts + pad))
+        }
         val firstWrite = RoundTableWriteSlot()
     }
 
     /**
      * 把一轮内容写进位置自己的过程对话（幂等：同一轮反复调用是原地更新）。
      *
-     * 走 [saveConversation] 而不是只更新内存，是因为用户可能正开着那个对话页看，
-     * 只有真落库 + 刷内存流，页面才会边生成边刷新。
+     * v1095：先发布到最新会话内存，再按普通聊天的串行保存机制落库。
      */
     private suspend fun mirrorRoundTableSeatTurn(
         conversationId: Uuid,
         turn: RoundTableSeatTurn,
         userText: String?,
         assistantMessage: UIMessage?,
+        isCurrent: () -> Boolean,
     ) {
-        runCatching {
-            val current = conversationRepo.getConversationById(conversationId)
-                ?: getConversationFlow(conversationId).value
-            val nodes = current.messageNodes.toMutableList()
-            if (userText != null) {
-                val userNode = MessageNode(
-                    id = turn.userNodeId,
-                    messages = listOf(
-                        UIMessage(
-                            id = turn.userMessageId,
-                            role = MessageRole.USER,
-                            parts = listOf(UIMessagePart.Text(userText)),
-                        )
-                    ),
-                    selectIndex = 0,
-                )
-                val index = nodes.indexOfFirst { it.id == turn.userNodeId }
-                if (index >= 0) nodes[index] = userNode else nodes.add(userNode)
+        try {
+            sessionManager.withSession(conversationId) { target ->
+                if (!target.isInitialized) {
+                    val original = conversationRepo.getConversationById(conversationId) ?: return@withSession
+                    target.initialize(load = { original })
+                }
+                if (!isCurrent() || conversationRepo.wasRemovedFromHome(conversationId) ||
+                    !conversationRepo.existsConversationById(conversationId)) return@withSession
+                val generation = target.incarnation
+                val update = target.tryUpdate { current ->
+                    if (!isCurrent() || generation != target.incarnation) return@tryUpdate null
+                    if (userText != null) {
+                        if (current.messageNodes.any { it.id == turn.userNodeId }) return@tryUpdate null
+                        val user = UIMessage.user(userText).copy(id = turn.userMessageId)
+                        current.copy(messageNodes = current.messageNodes + MessageNode(
+                            id = turn.userNodeId, messages = listOf(user), selectIndex = 0), updateAt = Instant.now())
+                    } else {
+                        val value = assistantMessage ?: return@tryUpdate null
+                        val anchor = current.messageNodes.firstOrNull { it.id == turn.userNodeId }
+                        if (anchor?.currentMessage?.id != turn.userMessageId) return@tryUpdate null
+                        val node = current.messageNodes.firstOrNull { it.id == turn.assistantNodeId }
+                        val prior = turn.lastMirror
+                        if (prior == null && node != null || prior != null &&
+                            (node?.currentMessage?.id != prior.id || node.currentMessage.parts != prior.parts ||
+                                node.currentMessage.replyBrief != null)) return@tryUpdate null
+                        val next = if (node == null) turn.firstWrite.settle(current, turn.assistantNodeId, value,
+                            turn.userNodeId, false) else turn.firstWrite.publishPage(current,turn.assistantNodeId,value,false,isCurrent)
+                        if (next != null) turn.lastMirror = value
+                        next
+                    }
+                }
+                if (update != null) target.persistReply(generation) { isCurrent() &&
+                    !conversationRepo.wasRemovedFromHome(conversationId) && conversationRepo.existsConversationById(conversationId) }
             }
-            if (assistantMessage != null) {
-                val assistantNode = MessageNode(
-                    id = turn.assistantNodeId,
-                    messages = listOf(assistantMessage),
-                    selectIndex = 0,
-                )
-                val index = nodes.indexOfFirst { it.id == turn.assistantNodeId }
-                if (index >= 0) nodes[index] = assistantNode else nodes.add(assistantNode)
-            }
-            saveConversation(
-                conversationId,
-                current.copy(messageNodes = nodes, updateAt = Instant.now()),
-            )
-            if (assistantMessage != null) {
-                turn.lastMirror = assistantMessage
-                turn.firstWrite.published(assistantMessage)
-            }
-        }.onFailure {
-            Log.w(TAG, "mirrorRoundTableSeatTurn failed", it)
-        }
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (failure: Exception) { Log.w(TAG, "mirrorRoundTableSeatTurn failed", failure) }
     }
 
     /** 往过程对话追加一条独立的助手说明（超时、被停止、模型缺失等），单独占一个节点 */
@@ -1735,6 +1781,7 @@ class ChatService(
         model: Model = ctx.mainModel,
         continueFrom: String? = null,
         stableMessageId: Uuid? = null,
+        progress: RoundTableProgress = RoundTableProgress(),
         onActivity: (Int) -> Unit = {},
         onSnapshot: suspend (UIMessage) -> Unit = {},
         isCurrent: () -> Boolean = { true },
@@ -1753,61 +1800,55 @@ class ChatService(
             ),
         )
         // v223 续跑拼接（与 generateRoundTableProposal 一致）
-        val continuationMessages = if (continueFrom.isNullOrBlank()) {
-            emptyList()
-        } else {
-            listOf(
-                UIMessage(
-                    role = MessageRole.ASSISTANT,
-                    parts = listOf(UIMessagePart.Text(continueFrom)),
-                ),
-                UIMessage(
-                    role = MessageRole.USER,
-                    parts = listOf(UIMessagePart.Text(ROUND_TABLE_CONTINUE_INSTRUCTION)),
-                ),
+        val continuationMessages = progress.continuationMessages.ifEmpty {
+            if (continueFrom.isNullOrBlank()) emptyList() else listOf(
+                UIMessage.assistant(continueFrom), UIMessage.user(ROUND_TABLE_CONTINUE_INSTRUCTION),
             )
         }
         var lastCheckpointAt = 0L
+        var lastPreviewAt = 0L
         var firstWrite = true
         var summaryMessage: UIMessage? = null
-        generationLoop.roundTableText(
-            settings = ctx.settings,
-            model = model,
-            conversation = ctx.conversation,
-            messages = summaryMessages + continuationMessages,
-            assistant = ctx.assistant,
-            inputTransformers = roundTableInputTransformers(ctx.tools),
-            outputTransformers = outputTransformers,
-            tools = ctx.tools,
-        ).collect { chunk ->
-            when (chunk) {
-                is GenerationChunk.Messages -> {
-                    chunk.messages.lastOrNull()?.let { last ->
-                        val merged = mergeRoundTableContinuation(
-                            prefix = continueFrom,
-                            message = last.copy(modelId = model.id),
-                        ).let { message ->
-                            stableMessageId?.let { message.copy(id = it) } ?: message
+        withTablePreviews { previews ->
+            generationLoop.roundTableText(
+                settings = ctx.settings,
+                model = model,
+                conversation = ctx.conversation,
+                messages = summaryMessages + continuationMessages,
+                assistant = ctx.assistant,
+                inputTransformers = roundTableInputTransformers(ctx.tools) + progress,
+                outputTransformers = outputTransformers,
+                tools = ctx.tools,
+            ).collect { chunk ->
+                when (chunk) {
+                    is GenerationChunk.Messages -> {
+                        chunk.messages.lastOrNull()?.let { last ->
+                            val merged = mergeRoundTableContinuation(
+                                prefix = continueFrom, priorParts = progress.priorParts,
+                                message = last.copy(modelId = model.id),
+                            ).let { message ->
+                                stableMessageId?.let { message.copy(id = it) } ?: message
+                            }
+                            summaryMessage = merged
+                            // v276：续跑字数只报本次新增，不要把旧前缀算成新模型产出
+                            onActivity(
+                                roundTableContinuationDelta(continueFrom, merged.toText())
+                            )
+                            onSnapshot(merged)
+                            if (!roundTablePreviewAllowed(continueFrom, merged.toText())) return@let
+                            val now = SystemClock.elapsedRealtime()
+                            if (lastPreviewAt != 0L && now - lastPreviewAt < 90L) return@let
+                            lastPreviewAt = now
+                            previews.offer {
+                                val save = now - lastCheckpointAt >= GENERATION_CHECKPOINT_INTERVAL_MS
+                                if (save) lastCheckpointAt = now
+                                writeRoundTablePage(
+                                    ctx = ctx, message = merged.asTableConclusion(), slot = RoundTableSlot.SUMMARY,
+                                    select = firstWrite, persist = save, isCurrent = isCurrent,
+                                )
+                                firstWrite = false
+                            }
                         }
-                        summaryMessage = merged
-                        // v276：续跑字数只报本次新增，不要把旧前缀算成新模型产出
-                        onActivity(
-                            roundTableContinuationDelta(continueFrom, merged.toText())
-                        )
-                        onSnapshot(merged)
-                        if (!roundTablePreviewAllowed(continueFrom, merged.toText())) return@let
-                        val now = SystemClock.elapsedRealtime()
-                        val persist = now - lastCheckpointAt >= GENERATION_CHECKPOINT_INTERVAL_MS
-                        if (persist) lastCheckpointAt = now
-                        writeRoundTablePage(
-                            ctx = ctx,
-                            message = merged.asTableConclusion(),
-                            slot = RoundTableSlot.SUMMARY,
-                            select = firstWrite,
-                            persist = persist,
-                            isCurrent = isCurrent,
-                        )
-                        firstWrite = false
                     }
                 }
             }
@@ -2447,6 +2488,9 @@ class ChatService(
          * 这里把最后一次收到的消息留着，停止时写成一页（默认不算进结论）。
          */
         private val partialSnapshots = ConcurrentHashMap<String, RoundTableSnapshot>()
+        // Owned by this meeting; never use a process page, another model or a sibling as a checkpoint.
+        private val work = ConcurrentHashMap<String, Pair<Uuid?, RoundTableProgress>>()
+        private fun workOf(seat: RoundTableSeat) = work[seat.seatId]?.takeIf { it.first == seat.modelId }?.second
 
         /** v223：当前座位/本次尝试对应的稳定页面 ID，流式刷新时原地覆盖而不是新增页面 */
         private val livePageIds = ConcurrentHashMap<String, Uuid>()
@@ -2499,11 +2543,15 @@ class ChatService(
             val turn = seatTurns.getOrPut(turnKey(seat, attempt)) { RoundTableSeatTurn() }
             seatChatMutex(seat.seatId).withLock {
                 if (!run.isCurrentAttempt(seat.seatId, attempt)) return@withLock
+                val earlier = workOf(seat)?.priorParts.orEmpty()
+                turn.carriedParts = earlier.size
+                turn.carriedText = earlier.any { it is UIMessagePart.Text }
                 mirrorRoundTableSeatTurn(
                     conversationId = conversationId,
                     turn = turn,
                     userText = userText,
-                    assistantMessage = assistantMessage,
+                    assistantMessage = assistantMessage?.let { turn.currentOnly(it) },
+                    isCurrent = { roundTableRuns[ctx.conversationId] === run && run.isCurrentAttempt(seat.seatId, attempt) },
                 )
             }
         }
@@ -2547,7 +2595,8 @@ class ChatService(
                 val id = seatChats[seat.seatId] ?: return@settle
                 val turn = seatTurns[turnKey(seat, owner)] ?: return@settle
                 seatChatMutex(seat.seatId).withLock {
-                    patchReceipt(id, turn.assistantNodeId, raw, slot = turn.firstWrite, anchor = turn.userNodeId)
+                    patchReceipt(id, turn.assistantNodeId, turn.currentOnly(raw),
+                        turn.lastMirror, slot = turn.firstWrite, anchor = turn.userNodeId)
                 }
             })
         }
@@ -2615,6 +2664,7 @@ class ChatService(
             attempt: Int,
             message: UIMessage,
             continueFrom: String?,
+            previews: TablePreviews,
         ) {
             // 被换掉/重试掉的旧请求即使无视取消继续吐流，也绝不能覆盖新模型页面。
             if (!run.isCurrentAttempt(seat.seatId, attempt)) return
@@ -2630,27 +2680,29 @@ class ChatService(
             val last = lastLivePageAt[seat.seatId]
             if (last != null && now - last < GENERATION_CHECKPOINT_INTERVAL_MS) return
             lastLivePageAt[seat.seatId] = now
-            if (roundTablePreviewAllowed(continueFrom, normalized.toText())) writeRoundTablePage(
-                ctx = ctx,
-                message = tagRoundTablePage(
-                    message = normalized,
+            previews.offer {
+                if (roundTablePreviewAllowed(continueFrom, normalized.toText())) writeRoundTablePage(
+                    ctx = ctx,
+                    message = tagRoundTablePage(
+                        message = normalized,
+                        seat = seat,
+                        attempt = attempt,
+                        usable = false, // v1079: a streaming preview is not an accepted proposal.
+                    ),
+                    slot = seat.slot,
+                    select = false,
+                    persist = false,
+                    isCurrent = { run.isCurrentAttempt(seat.seatId, attempt) },
+                )
+                // v224：同一个节流点把过程同步到位置自己的对话，
+                // 用户点「查看过程」进去看到的就是这份，边生成边刷新。
+                mirrorSeatChat(
                     seat = seat,
                     attempt = attempt,
-                    usable = false, // v1079: a streaming preview is not an accepted proposal.
-                ),
-                slot = seat.slot,
-                select = false,
-                persist = false,
-                isCurrent = { run.isCurrentAttempt(seat.seatId, attempt) },
-            )
-            // v224：同一个节流点把过程同步到位置自己的对话，
-            // 用户点「查看过程」进去看到的就是这份，边生成边刷新。
-            mirrorSeatChat(
-                seat = seat,
-                attempt = attempt,
-                userText = null,
-                assistantMessage = normalized,
-            )
+                    userText = null,
+                    assistantMessage = normalized,
+                )
+            }
         }
 
         /**
@@ -2663,6 +2715,7 @@ class ChatService(
             seat: RoundTableSeat,
             attempt: Int,
             raw: UIMessage,
+            previews: TablePreviews,
         ) {
             // v239：守卫必须在写快照之前。
             // 顺序反了的话，被换掉 / 被强制停止的旧请求即使无视取消继续吐流，
@@ -2678,12 +2731,14 @@ class ChatService(
             val last = lastLivePageAt[seat.seatId]
             if (last != null && now - last < GENERATION_CHECKPOINT_INTERVAL_MS) return
             lastLivePageAt[seat.seatId] = now
-            mirrorSeatChat(
-                seat = seat,
-                attempt = attempt,
-                userText = null,
-                assistantMessage = raw,
-            )
+            previews.offer {
+                mirrorSeatChat(
+                    seat = seat,
+                    attempt = attempt,
+                    userText = null,
+                    assistantMessage = raw,
+                )
+            }
         }
 
         /** 可用的方案（按座位顺序）；疑似无效和被跳过的不算 */
@@ -2729,8 +2784,17 @@ class ChatService(
             if (previous != null && previous.attempt < attempt) seatChatMutex(seat.seatId).withLock {
                 seatTurns[turnKey(seat, previous.attempt)]?.lastMirror = null
             }
+            val progress = if (continueFrom != null) workOf(seat)?.resume() ?: RoundTableProgress()
+                else RoundTableProgress()
+            progress.onHiddenActivity = onActivity
+            val row = if (ctx.tools.any { it.name == "workspace_read_lines" })
+                ctx.assistant.workspaceId?.let { workspaceRepository.getById(it.toString()) } else null
+            if (row?.capabilities()?.localFiles == true) {
+                progress.allowParallelReads { path -> workspaceRepository.largeLocalRead(row, path) }
+            }
             val pageId = synchronized(partialSnapshots) {
                 if (!run.isCurrentAttempt(seat.seatId, attempt)) throw CancellationException("Replaced round-table attempt")
+                work[seat.seatId] = seat.modelId to progress
                 val previousSnapshot = partialSnapshots.remove(seat.seatId)?.raw
                 val page = stablePageId(seat, continueFrom, previousSnapshot)
                 ctx.pageLedger.begin(page, attempt, previousSnapshot)
@@ -2751,7 +2815,7 @@ class ChatService(
                 seat = seat,
                 attempt = attempt,
                 userText = when {
-                    !continueFrom.isNullOrBlank() -> ROUND_TABLE_CONTINUE_INSTRUCTION
+                    continueFrom != null && (progress.hasPrior || continueFrom.isNotBlank()) -> ROUND_TABLE_CONTINUE_INSTRUCTION
                     seat.role == RoundTableRole.FINAL -> buildRoundTableSummaryMessage(
                         basePrompt = summaryPrompt,
                         proposals = proposals(),
@@ -2763,43 +2827,45 @@ class ChatService(
                 },
                 assistantMessage = null,
             )
-            if (seat.role == RoundTableRole.FINAL) {
-                // 换人或重试之前先清掉上一次没写完的残页，避免出现两段半截结论
-                // v1066: keep the existing page and its receipts until a continuation has an update.
-                val clearOldSummary = ctx.writeMutex.withLock {
-                    shouldClearRoundTableSummary(pageId, ctx.pageWrites.keys, continueFrom)
+            return withTablePreviews { previews ->
+                if (seat.role == RoundTableRole.FINAL) {
+                    // 换人或重试之前先清掉上一次没写完的残页，避免出现两段半截结论
+                    // v1066: keep the existing page and its receipts until a continuation has an update.
+                    val clearOldSummary = ctx.writeMutex.withLock {
+                        shouldClearRoundTableSummary(pageId, ctx.pageWrites.keys, continueFrom)
+                    }
+                    if (clearOldSummary && run.isCurrentAttempt(seat.seatId, attempt)) {
+                        stageTableReplacement(ctx, RoundTableSlot.SUMMARY)
+                    }
+                    return@withTablePreviews summarizeRoundTable(
+                        ctx = ctx, progress = progress,
+                        model = model,
+                        proposals = proposals(),
+                        rebuttal = rebuttalText,
+                        sharedMaterials = sharedMaterials(),
+                        summaryPrompt = summaryPrompt,
+                        continueFrom = continueFrom,
+                        stableMessageId = pageId,
+                        onActivity = onActivity,
+                        onSnapshot = { streamFinalSnapshot(seat, attempt, it, previews) },
+                        isCurrent = { run.isCurrentAttempt(seat.seatId, attempt) },
+                    ) ?: error(context.getString(R.string.round_table_error_empty))
                 }
-                if (clearOldSummary && run.isCurrentAttempt(seat.seatId, attempt)) {
-                    stageTableReplacement(ctx, RoundTableSlot.SUMMARY)
-                }
-                return summarizeRoundTable(
-                    ctx = ctx,
+                generateRoundTableProposal(
+                    settings = ctx.settings, progress = progress,
                     model = model,
-                    proposals = proposals(),
-                    rebuttal = rebuttalText,
-                    sharedMaterials = sharedMaterials(),
-                    summaryPrompt = summaryPrompt,
+                    assistant = ctx.assistant,
+                    conversation = ctx.conversation,
+                    baseMessages = currentTableHistory(ctx),
+                    tools = ctx.tools,
+                    role = seat.role,
+                    materials = materials,
                     continueFrom = continueFrom,
                     stableMessageId = pageId,
-                    onActivity = onActivity,
-                    onSnapshot = { streamFinalSnapshot(seat, attempt, it) },
-                    isCurrent = { run.isCurrentAttempt(seat.seatId, attempt) },
-                ) ?: error(context.getString(R.string.round_table_error_empty))
+                    onProgress = onActivity,
+                    onStream = { streamSeatSnapshot(seat, attempt, it, continueFrom, previews) },
+                )
             }
-            return generateRoundTableProposal(
-                settings = ctx.settings,
-                model = model,
-                assistant = ctx.assistant,
-                conversation = ctx.conversation,
-                baseMessages = currentTableHistory(ctx),
-                tools = ctx.tools,
-                role = seat.role,
-                materials = materials,
-                continueFrom = continueFrom,
-                stableMessageId = pageId,
-                onProgress = onActivity,
-                onStream = { streamSeatSnapshot(seat, attempt, it, continueFrom) },
-            )
         }
 
         override suspend fun writeResult(
@@ -2846,8 +2912,11 @@ class ChatService(
             )
         }
 
+        override fun hasCompletedTools(seat: RoundTableSeat) = workOf(seat)?.hasTools() == true
+
         override fun partialTextOf(seat: RoundTableSeat): String =
-            partialSnapshots[seat.seatId]?.raw?.takeIf { it.modelId == seat.modelId }?.toText()?.trim().orEmpty()
+            workOf(seat)?.body()?.takeIf { it.isNotBlank() } ?: partialSnapshots[seat.seatId]?.raw
+                ?.takeIf { it.modelId == seat.modelId }?.toText()?.trim().orEmpty()
 
         /**
          * v276：换模型 / 重试时清掉这个座位的旧输出。
@@ -2857,6 +2926,7 @@ class ChatService(
          * （seatChats / seatTurns 不清）——那是用户随时能点「查看过程」翻看的历史。
          */
         override suspend fun clearSeatOutput(seat: RoundTableSeat) {
+            work.remove(seat.seatId)
             val old = synchronized(partialSnapshots) {
                 lastLivePageAt.remove(seat.seatId)
                 livePageIds.remove(seat.seatId)
@@ -2946,7 +3016,7 @@ class ChatService(
             val turn = seatTurns[turnKey(seat, source.attempt)]
             if (id != null && turn != null) seatChatMutex(seat.seatId).withLock {
                 val last = turn.lastMirror.takeIf { run.isCurrentAttempt(seat.seatId, seat.attempt) }
-                patchReceipt(id, turn.assistantNodeId, tagged, last, turn.firstWrite, turn.userNodeId) {
+                patchReceipt(id, turn.assistantNodeId, turn.currentOnly(tagged), last, turn.firstWrite, turn.userNodeId) {
                     run.isCurrentAttempt(seat.seatId, seat.attempt)
                 }
             }
@@ -4303,7 +4373,10 @@ class ChatService(
         val previousJob = session.getJob()
 
         val clicked = selected?.let { ApprovalReply(it.id, it.currentMessage.id) }
-        val approvalOwner = session.state.value.pendingApproval(toolCallId, clicked) ?: return@synchronized
+        val atTap = session.state.value
+        val approvalOwner = atTap.pendingApproval(toolCallId, clicked) ?: return@synchronized
+        val tapSettings = settingsStore.settingsFlow.value
+        val tapAssistant = tapSettings.getAssistantOf(atTap)
         val hasOtherPendingTools = session.state.value.messageNodes.any { node ->
             node.id == approvalOwner.node && node.currentMessage.parts.any { part ->
                 part is UIMessagePart.Tool && part.isPending && part.toolCallId != toolCallId
@@ -4332,7 +4405,14 @@ class ChatService(
 
                     // Update the tool approval state only on this selected answer. All
                     // remaining approvals for the same answer must settle before continuing.
-                    if (!session.acceptApproval(approvalOwner, toolCallId, newApprovalState)) return@afterPreviousGeneration
+                    val bound = ToolMonitor(
+                        route = workspaceBatchOrigin(
+                            tapAssistant.workspaceId?.let { workspaceRepository.getById(it.toString()) }, atTap.workspaceCwd,
+                            workspaceRepository.readyWorkspacesOf(tapAssistant, atTap.workspaceCwd)),
+                        pluginTargets = primaryPluginTargets(tapSettings.mcpServers, tapAssistant.mcpServers),
+                    ) {}
+                    val accepted = withContext(bound) { session.acceptApproval(approvalOwner, toolCallId, newApprovalState) }
+                    if (!accepted) return@afterPreviousGeneration
                     if (!session.state.value.waitsForApproval(approvalOwner)) {
                         handleMessageComplete(conversationId, approval = approvalOwner)
                     }
@@ -4389,7 +4469,8 @@ class ChatService(
             } else updateConversation(conversationId, initialConversation.copy(chatSuggestions = emptyList()))
 
             // memory tool
-            if (!model.abilities.contains(ModelAbility.TOOL)) {
+            if (!model.abilities.contains(ModelAbility.TOOL) &&
+                (model.findProvider(settings.providers) as? me.rerere.ai.provider.ProviderSetting.GeminiWeb)?.enableWebTools != true) {
                 if (useExternalWebSearch || mcpManager.getAllAvailableTools(assistant).isNotEmpty()) {
                     addError(
                         IllegalStateException(context.getString(R.string.tools_warning)),
@@ -4410,28 +4491,8 @@ class ChatService(
                 0 until index
             }
 
-            val tools = try {
-                chatToolFactory.createTools(
-                    settings = settings,
-                    assistant = assistant,
-                    model = model,
-                    conversationId = conversation.id,
-                    workspaceCwd = conversation.workspaceCwd,
-                )
-            } catch (error: InvalidMcpServerNamesException) {
-                sessionManager.get(conversationId)?.inbox?.pause()
-                addError(
-                    error = IllegalStateException(
-                        context.getString(
-                            R.string.error_mcp_invalid_server_name,
-                            error.names.joinToString(", "),
-                        )
-                    ),
-                    conversationId = conversationId,
-                )
-                return
-            }
-
+            // v1082: the primary list below already checks MCP names before sending. Do not build and
+            // discard a second complete set of tools (skills, workspace, memory, MCP) for this one check.
             // start generating
             // v1034：官方 3.2.0 的「中途压缩」需要在一轮回复内部续写，而不是重开一轮
             // （重开会把「生成完成通知 / 语音朗读 / 标题 / 建议」重复触发一遍，
@@ -4465,6 +4526,8 @@ class ChatService(
             var midTurnPaused = false
             var afterMidTurnCompression = false
             var midTurnCompressionUseless = false
+            // v1087: only the ordinary chat has an executable, per-answer export image reader.
+            val exportImages = ChatExportImages.create(model, model.findProvider(settings.providers), generationMessages)
             // v1067: same short-lived reader for the request copy and calls in this answer only.
             val videoSession = if (generationMessages.any { msg -> msg.parts.any { it is UIMessagePart.Video } }) {
                 CodexVideoSession.create(model, model.findProvider(settings.providers), generationMessages,
@@ -4487,6 +4550,35 @@ class ChatService(
                     "提问所属回答已变化，未继续执行。"
                 }
             }) else null
+            val currentWorkspace = assistant.workspaceId?.toString()?.let { workspaceRepository.getById(it) }
+            val workspaces = workspaceRepository.readyWorkspacesOf(assistant, conversation.workspaceCwd)
+            val monitor = ToolMonitor(
+                pluginTargets = primaryPluginTargets(settings.mcpServers,assistant.mcpServers),
+                route = workspaceBatchOrigin(currentWorkspace, conversation.workspaceCwd, workspaces),
+                autoApprovalEnabled = { settingsStore.settingsFlow.value.enableToolAutoApproval },
+                review = if (!settingsStore.settingsFlow.value.enableToolAutoApproval) null else review@{ history, definitions, pending ->
+                    val live = settingsStore.settingsFlow.value
+                    if (!live.enableToolAutoApproval) return@review emptyMap()
+                    val turn = ChatTurnContext(live, assistant, model, model.findProvider(settings.providers)
+                        ?: return@review emptyMap(), conversationId, conversation.customSystemPrompt,
+                        conversation.workspaceCwd, emptyList(), definitions)
+                    session.processingStatus.value = context.getString(R.string.chat_page_auto_approval_reviewing)
+                    try {
+                        val results = toolApprovalReviewer.review(turn, history, pending) {
+                            settingsStore.settingsFlow.value.enableToolAutoApproval &&
+                                session.incarnation == originalIncarnation && session.generationRevision == originalGeneration
+                        }
+                        if (settingsStore.settingsFlow.value.enableToolAutoApproval && session.incarnation == originalIncarnation &&
+                            session.generationRevision == originalGeneration) results else emptyMap()
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) {
+                        addError(e, conversationId, title = context.getString(R.string.error_title_auto_approval), solution = ChatErrorSolution.CheckFastModelSettings)
+                        emptyMap()
+                    } finally { session.processingStatus.value = null }
+                },
+                heavyRead = { path -> workspaceRepository.largeLocalRead(currentWorkspace, path) },
+                show = progress::previewTools,
+            )
             val updates = generationLoop.generateText(
                 settings = settings,
                 model = model,
@@ -4507,7 +4599,7 @@ class ChatService(
                     // ⚠️ 必须两个条件同时成立：① 工作区是本地 Rootfs（/tool_outputs 挂在里面）；
                     // ② shell 状态是 READY —— 因为 createWorkspaceToolsIfReady 在状态不是 READY 时
                     // 会把工作区工具整批不装配，那时给了路径模型也没有终端去读（审查位抓到的死链回归）。
-                    val ws = workspaceRepository.getById(wsId)
+                    val ws = currentWorkspace?.takeIf { it.id == wsId }
                     ws?.capabilities()?.rootfs == true &&
                         ws.shellStatus == WorkspaceShellStatus.READY.name
                 } == true,
@@ -4543,6 +4635,7 @@ class ChatService(
                     if (manualCompressionTasks.jobs.value[conversationId.toString()] != null) return@pause false
                     // v1067: deliver freshly requested frames before any type of mid-turn compaction.
                     if (videoSession?.awaitingDelivery() == true) return@pause false
+                    if (exportImages?.waiting() == true) return@pause false
                     // v1078: re-answering the last AI message still has a request range.
                     if (!conversation.allowsToolCompression(messageRange, targetNode)) return@pause false
                     if (!afterMidTurnCompression && targetNode != null && current.messageNodes.lastOrNull()?.id != targetNode) return@pause false
@@ -4589,7 +4682,10 @@ class ChatService(
                     else assistant.id.toString()
                 ).mapIndexed { index, file -> AssistantMemory(id = index, content = file.content) },
                 inputTransformers = buildList {
-                    addAll(inputTransformers)
+                    for (transformer in inputTransformers) {
+                        add(if (transformer === DocumentAsPromptTransformer)
+                            DocumentAsPromptTransformer.withReader(documentReader, exportImages) else transformer)
+                    }
                     add(templateTransformer)
                     add(workspaceReminderTransformer)
                     if (videoSession != null) add(videoSession)
@@ -4597,6 +4693,7 @@ class ChatService(
                 outputTransformers = outputTransformers,
                 tools = buildList {
                     if (videoSession != null && ModelAbility.TOOL in model.abilities) add(videoSession.tool)
+                    if (exportImages != null) add(exportImages.tool)
                     // v310：搜索装配统一走共享决策（谷歌账号通道 → 独立搜索工具；其它通道 → Exa），
                     // 与 ChatToolFactory 同一口径，避免两处漂移。
                     addAll(createSearchToolsForGeneration(settings, assistant, model, geminiSearchClient))
@@ -4611,7 +4708,17 @@ class ChatService(
                     if (assistant.enableRecentChatsReference) {
                         addAll(createConversationTools(conversationRepo, assistant.id))
                     }
-                    addAll(createWorkspaceToolsIfReady(assistant.workspaceId?.toString(), conversation.workspaceCwd))
+                    if (ModelAbility.TOOL in model.abilities ||
+                        (model.findProvider(settings.providers) as? me.rerere.ai.provider.ProviderSetting.GeminiWeb)?.enableWebTools == true) {
+                        addAll(createDocumentTools(generationMessages.attachedDocuments(), documentReader::read))
+                    }
+                    if (assistant.extraWorkspaceIds.isEmpty()) {
+                        currentWorkspace?.let { row ->
+                            addAll(createPrimaryWorkspaceTools(row.id, workspaceRepository, conversation.workspaceCwd,
+                                settingsStore.settingsFlow.value.workspaceCommandTimeoutSeconds, row))
+                        }
+                    } else addAll(createWorkspaceTools(workspaces, workspaceRepository,
+                        defaultTimeoutSeconds = settingsStore.settingsFlow.value.workspaceCommandTimeoutSeconds, primaryChat = true))
                     if (settings.enableAgentTools && assistant.enableAgentTools) {
                         addAll(
                             createAgentControlTools(
@@ -4635,11 +4742,14 @@ class ChatService(
                             )
                         )
                     }
-                    if (assistant.enabledSkills.isNotEmpty()) {
+                    val remoteSkills = mcpManager.getAvailableSkills(assistant)
+                    if (assistant.enabledSkills.isNotEmpty() || remoteSkills.isNotEmpty()) {
                         addAll(
                             createSkillTools(
                                 enabledSkills = assistant.enabledSkills,
-                                allSkills = skillManager.listSkills(),
+                                allSkills = if (assistant.enabledSkills.isEmpty()) emptyList() else skillManager.listSkills(),
+                                mcpSkills = remoteSkills,
+                                readMcpSkill = mcpManager::readSkill,
                                 forceReview = settings.displaySetting.forceSkillReview,
                             )
                         )
@@ -4650,6 +4760,7 @@ class ChatService(
                             .distinct()
                             .filter { name -> name.isEmpty() || !name.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' } }
                         if (invalidNames.isNotEmpty()) {
+                            session.inbox.pause()
                             addError(
                                 error = IllegalStateException(
                                     context.getString(
@@ -4669,13 +4780,24 @@ class ChatService(
                                 parameters = { tool.inputSchema },
                                 needsApproval = { tool.needsApproval },
                                 execute = {
-                                    mcpManager.callTool(serverId, tool.name, it.jsonObject)
+                                    val input = it.jsonObject
+                                    val actualName = "mcp__${serverName}__${tool.name}"
+                                    val intended = monitor.target(actualName)
+                                    // During resumed calls check the actual connected target after a reconnect.
+                                    // No agent permission, model, timeout or tool whitelist is involved.
+                                    val permit = me.rerere.rikkahub.data.ai.mcp.McpDispatchPermit { connected ->
+                                        val latest = settingsStore.settingsFlow.value
+                                        val selected = serverId in latest.getAssistantOf(session.state.value).mcpServers
+                                        val current = latest.mcpServers.firstOrNull { s -> s.id == serverId }
+                                        me.rerere.rikkahub.data.ai.validPrimaryDispatch(intended,current,connected,tool,selected)
+                                    }
+                                    withContext(permit) { mcpManager.callTool(serverId, tool.name, input) }
                                 },
                             )
                         )
                     }
                 },
-            )
+            ).flowOn(monitor)
             // v1078: querying memory and assembling tools above can suspend.
             checkApproval?.invoke()
             progress.bind(updates).onCompletion { cause ->
@@ -4840,6 +4962,11 @@ class ChatService(
             return emptyList()
         }
         val defaultTimeoutSeconds = settingsStore.settingsFlow.value.workspaceCommandTimeoutSeconds
+        // v1095: same bound, approval-checked direct local reader as ordinary chat. Keep the
+        // existing remote reader, never enable shell, writing or publishing on a round table.
+        if (workspace.capabilities().localFiles) return createPrimaryWorkspaceTools(
+            workspaceId, workspaceRepository, cwd, defaultTimeoutSeconds, workspace,
+        ).filter { it.name == ROUND_TABLE_READ_FILE_TOOL || it.name == "workspace_read_lines" }
         return createWorkspaceTools(workspaceId, workspaceRepository, cwd, defaultTimeoutSeconds)
     }
 
@@ -5111,6 +5238,7 @@ class ChatService(
      * 3. 若命中上下文超限, 从最旧的一条历史开始丢弃后重试;
      * 4. 摘要取本轮最后一条 assistant 消息, 加上 Codex 的 summary 前缀;
      * 5. 新历史 = 保留的真实用户消息(20k token 预算, 从最新往前取) + 摘要(user message)。
+     * v1099：自动智能另开只取这里生成的摘要，原话从校验过的原会话全量重建。
      */
     suspend fun compressConversation(
         conversationId: Uuid,
@@ -5128,17 +5256,12 @@ class ChatService(
         checkpointResult: ((List<MessageNode>) -> Unit)? = null,
     ): Result<Unit> = runCatching {
         val settings = manualSettingsOverride ?: settingsStore.settingsFlow.first()
-        val assistant = settings.getAssistantById(conversation.assistantId)
-            ?: settings.getCurrentAssistant()
         // v323：会话视角模型（官方 3.1 口径）。旧写法读助手全局 chatModelId，
         // 会话换过模型时「压缩用当前对话模型」会拿错模型。
-        val model = settings.compressionModel(modelSource, conversation)
-            ?: error(if (modelSource == CompressionModelSource.FIXED) "固定压缩模型不可用，请重新选择压缩模型。"
-                else context.getString(R.string.chat_page_compress_no_model))
-        val owningProvider = model.findProvider(settings.providers, checkOverwrite = false)
-            ?: throw IllegalStateException(context.getString(R.string.chat_page_compress_no_provider))
-        val provider = model.findProvider(settings.providers)
-            ?: throw IllegalStateException(context.getString(R.string.chat_page_compress_no_provider))
+        // v1098: use the source chat's pinned level, including automatic and fixed-model runs.
+        val target = settings.smartRequestTarget(conversation, modelSource)
+        val model = target.model
+        val provider = target.provider
         val providerHandler = providerManager.getProviderByType(provider)
 
         val history = smartCompressionHistory(conversation)
@@ -5151,26 +5274,19 @@ class ChatService(
             additionalPrompt = additionalPrompt,
         )
 
-        val params = compressionTextGenerationParams(
-            model = model,
-            assistant = assistant,
-            conversationId = conversationId,
-        ).copy(
-            customBody = scopedCustomBodies(
-                assistantBodies = emptyList(),
-                modelBodies = model.customBodies,
-                providerIds = setOf(owningProvider.id, provider.id),
-            ),
-        )
-
         var attemptHistory = history
         var summaryText: String? = null
         // 压缩必须使用流式请求：长自定义提示词可能让模型生成较久，持续返回增量内容可避免网关把连接视为无响应。
         while (summaryText == null) {
-            val requestMessages = attemptHistory + UIMessage.user(compactionPrompt)
-            val textBuilder = StringBuilder()
             var sending = false
             try {
+                check(confirmBeforeRequest?.invoke() != false) { "原对话或压缩设置已变化，未发出摘要请求。" }
+                val request = withContext(Dispatchers.IO) {
+                    requestFactory.smartStep(target, attemptHistory, compactionPrompt) {
+                        requestFactory.createContext(settings, conversation, history = attemptHistory)
+                    }
+                }
+                currentCoroutineContext().ensureActive()
                 check(confirmBeforeRequest?.invoke() != false) { "原对话或压缩设置已变化，未发出摘要请求。" }
                 if (expectedManualSource != null || conversation.id == conversationId && sessionManager.get(conversationId) != null) {
                     val active = sessionManager.get(conversationId)
@@ -5181,46 +5297,30 @@ class ChatService(
                     }
                 }
                 val live = settingsStore.settingsFlow.value
-                check(live.compressionModel(modelSource, conversation)?.id == model.id &&
-                    model.findProvider(live.providers, checkOverwrite = false)?.id == owningProvider.id) {
-                    "压缩模型已变化，请重新确认。"
+                check(target.matches(live.smartRequestTarget(conversation, modelSource))) {
+                    "压缩模型或对话设置已变化，请重新确认。"
                 }
                 sending = true
-                providerHandler.streamText(
-                    providerSetting = provider,
-                    messages = requestMessages,
-                    params = params,
-                ).collect { chunk ->
-                    // 2.4.8 起流式事件改为 StreamChunk 密封类；摘要只关心正文增量。
-                    if (chunk is StreamChunk.TextDelta) {
-                        textBuilder.append(chunk.text)
-                    } else if (chunk is StreamChunk.TextSnapshot) {
-                        // v1020：只兼容网页版全文快照；压缩算法/提示词/模型来源不变。
-                        textBuilder.setLength(0)
-                        textBuilder.append(chunk.text)
-                    }
-                }
+                // 2.4.8 起流式事件改为 StreamChunk 密封类；摘要只关心正文增量。
+                // v1020：只兼容网页版全文快照；压缩算法/提示词/模型来源不变。
+                // v1098: consume both forms with the same handler as classic and validate completion.
+                summaryText = providerHandler.streamText(provider, request.messages, request.params).readSmartSummary(model)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                if (sending && !e.isSummaryRefusal() && attemptHistory.isNotEmpty() && CodexCompaction.isContextWindowExceeded(e)) {
+                if (sending && e.canShortenSmartInput(attemptHistory.size)) {
                     Log.w(TAG, "compressConversation: context window exceeded, dropping oldest message")
                     attemptHistory = attemptHistory.drop(1)
                     continue
                 }
-                if (sending) onSummaryResult?.invoke(e)
-                throw e
+                val issue = if (sending) target.summaryIssue(e, modelSource) else e
+                if (sending) onSummaryResult?.invoke(issue)
+                throw issue
             }
 
             onSummaryResult?.invoke(null)
-            val text = textBuilder.toString().trim()
-            if (text.isBlank()) {
-                throw IllegalStateException(
-                    context.getString(R.string.chat_page_compress_empty_summary)
-                )
-            }
-            summaryText = text
         }
+        currentCoroutineContext().ensureActive()
 
         val newMessageNodes = buildList {
             addAll(
@@ -5314,7 +5414,7 @@ class ChatService(
                 allowWhileGenerating = allowWhileGenerating,
                 boundary = boundary,
             ) { conversation, messages ->
-                val turn = requestFactory.createContext(manualSettingsOverride ?: settingsStore.awaitLoaded(), conversation)
+                val turn = requestFactory.createContext(manualSettingsOverride ?: settingsStore.awaitLoaded(), conversation, history = messages)
                 boundary?.checkedEnd(session.state.value)
                 fun validate() {
                     // Recheck the exact source even for automatic runs, which have no user-picked boundary.
@@ -5362,7 +5462,7 @@ class ChatService(
         sessionManager.withSession(id) { session ->
             val current = session.state.value
             val settings = settingsStore.awaitLoaded()
-            check(target.matches(settings.replySummaryTarget(current, fixed))) { "供应商或模型已变化，请重新确认。" }
+            check(target.matches(settings.replySummaryTarget(current, fixed, includeBody))) { "模型或精简提示词已变化，请重新确认。" }
             check(session.canStartNextTurn && current.containsBriefSource(node) && session.state.value === current) {
                 "原回复已变化或对话正在进行中，请稍后重新打开。"
             }
@@ -5370,8 +5470,8 @@ class ChatService(
             currentCoroutineContext().ensureActive()
             val latest = session.state.value
             if (!latest.containsBriefSource(node) || !session.canStartNextTurn ||
-                !target.matches(settingsStore.settingsFlow.value.replySummaryTarget(latest, fixed))) {
-                throw me.rerere.rikkahub.data.ai.ReplySummaryIssue("回复或供应商配置发生变化，未发送，请重新确认。")
+                !target.matches(settingsStore.settingsFlow.value.replySummaryTarget(latest, fixed, includeBody))) {
+                throw me.rerere.rikkahub.data.ai.ReplySummaryIssue("原回复、模型或精简提示词已变化，未发送，请重新确认。")
             }
             requestFactory.summarizeOneReply(current, target, source, instructions)
         }
@@ -5608,7 +5708,7 @@ class ChatService(
             val now = session.state.value
             return plan.forSend && session.isInitialized && session.canStartNextTurn && session.incarnation == revision &&
                 sessionManager.get(conversationId) === session && conversationId !in homeDeleting &&
-                !conversationRepo.wasRemovedFromHome(conversationId) && now.config == sourceConversation.config &&
+                !conversationRepo.wasRemovedFromHome(conversationId) && now.sameSummaryContext(sourceConversation) &&
                 now.sameBriefSelection(sourceConversation) && live.autoPlanFor(now) == plan &&
                 live.getChatModelOf(now)?.id == originalModel && live.compressModelId == settings.compressModelId &&
                 live.compressPrompt == settings.compressPrompt && validatedSource?.invoke() != false
@@ -5632,16 +5732,24 @@ class ChatService(
                 if (plan.classic) {
                     forkClassicNodes(forkConversation, settings, plan, confirm)
                 } else {
-                    var ready: List<MessageNode>? = null
+                    // v1099: same-model Codex summarizes the source conversation. The new ID
+                    // belongs to the first message in the new chat, not to the summary request.
+                    // A separate fixed destination still gets only its usual isolated inputs.
+                    val choice = plan.summaryModel()
+                    val source = if (settings.smartRequestTarget(sourceConversation, choice).shareChatRequest)
+                        sourceConversation else forkConversation
+                    var ready: UIMessage? = null
                     compressConversation(
-                        conversationId = forkConversation.id,
-                        conversation = forkConversation,
-                        modelSource = plan.summaryModel(),
+                        conversationId = source.id,
+                        conversation = source,
+                        modelSource = choice,
                         manualSettingsOverride = settings,
                         confirmBeforeRequest = confirm,
-                        checkpointResult = { ready = it },
+                        checkpointResult = { ready = it.last().currentMessage },
                     ).getOrThrow()
-                    checkNotNull(ready)
+                    withContext(Dispatchers.Default) {
+                        sourceConversation.autoSmartForkResult(checkNotNull(ready))
+                    }
                 }
             }) { completed ->
                 // A deletion already saving in the original chat must settle before the fork can commit.
@@ -6030,7 +6138,9 @@ class ChatService(
 
     suspend fun forkConversationAtMessage(
         conversationId: Uuid,
-        messageId: Uuid
+        messageId: Uuid,
+        fromLastCheckpoint: Boolean = false,
+        onMissing: (Int) -> Unit = {},
     ): Conversation {
         val currentConversation = getConversationFlow(conversationId).value
         val targetNodeIndex = currentConversation.messageNodes.indexOfFirst { node ->
@@ -6040,33 +6150,39 @@ class ChatService(
             throw NotFoundException("Message not found")
         }
 
-        val copiedNodes = currentConversation.messageNodes
-            .subList(0, targetNodeIndex + 1)
-            .map { node ->
-                node.copy(
-                    id = Uuid.random(),
-                    messages = node.messages.map { message ->
-                        message.copy(
-                            parts = message.parts.map { part ->
-                                part.copyWithForkedFileUrl()
-                            }
-                        )
-                    }
-                )
+        val originals = withContext(Dispatchers.Default) { currentConversation.forkSlice(targetNodeIndex, fromLastCheckpoint) }
+        var missing = 0
+        val existingTitles = conversationRepo.getConversationsOfAssistant(currentConversation.assistantId)
+            .first().mapTo(mutableSetOf()) { it.title }
+        var staged: Map<String,String>? = null
+        var startedSave = false
+        val forkConversation = try {
+            val fork = withContext(Dispatchers.IO) {
+                val urls = originals.flatMap { node -> node.messages.flatMap { it.parts.localFileUrls() } }.toSet()
+                val copies = stageForkCopies(urls, { filesManager.copyForFork(it.toUri()) }, filesManager::discardForkCopies)
+                staged = copies
+                missing = urls.size - copies.size
+                val copiedNodes = originals.map { node ->
+                    node.copy(id = Uuid.random(), messages = node.messages.map { it.copyForBranch(copies) })
+                }
+                createForkConversation(currentConversation, copiedNodes, existingTitles)
             }
-
-        val existingTitles = conversationRepo
-            .getConversationsOfAssistant(currentConversation.assistantId)
-            .first()
-            .mapTo(mutableSetOf()) { it.title }
-        val forkConversation = createForkConversation(currentConversation, copiedNodes, existingTitles)
-
-        saveConversation(forkConversation.id, forkConversation)
+            currentCoroutineContext().ensureActive()
+            startedSave = true
+            persistForkInput(fork, { saveConversation(it.id, it) }, { conversationRepo.getConversationById(fork.id) })
+            fork
+        } catch (failure: Throwable) {
+            // A failed return from persistence is not evidence that no row was committed.
+            if (!startedSave) staged?.let { filesManager.discardForkCopies(it.values) }
+            else if (failure is Exception && failure !is CancellationException) throw ForkSaveFailure(failure)
+            throw failure
+        }
         // v318：把挂在原对话 id 上的设置带一份过来（讨论群组配置 + 对话级模型记忆）。
         // 不带的话新分支上查不到条目，群面板会按「没建过群就不渲染」直接隐藏 ——
         // 用户看到的就是「创建分支后讨论群组凭空消失/解散」（真机报告）。
         // 源对话的设置一律不动：分支是复制，不是搬家。
         carryOverForkSettings(conversationId, forkConversation.id)
+        if (missing > 0) onMissing(missing)
         return forkConversation
     }
 
@@ -6185,22 +6301,6 @@ class ChatService(
         }
 
         return conversation.copy(messageNodes = updatedNodes)
-    }
-
-    private fun UIMessagePart.copyWithForkedFileUrl(): UIMessagePart {
-        fun copyLocalFileIfNeeded(url: String): String {
-            if (!url.startsWith("file:")) return url
-            val copied = filesManager.createChatFilesByContents(listOf(url.toUri())).firstOrNull()
-            return copied?.toString() ?: url
-        }
-
-        return when (this) {
-            is UIMessagePart.Image -> copy(url = copyLocalFileIfNeeded(url))
-            is UIMessagePart.Document -> copy(url = copyLocalFileIfNeeded(url))
-            is UIMessagePart.Video -> copy(url = copyLocalFileIfNeeded(url))
-            is UIMessagePart.Audio -> copy(url = copyLocalFileIfNeeded(url))
-            else -> this
-        }
     }
 
     fun clearTranslationField(conversationId: Uuid, messageId: Uuid) {

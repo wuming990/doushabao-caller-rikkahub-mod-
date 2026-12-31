@@ -101,6 +101,8 @@ fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<Encoded
 
 fun UIMessagePart.Video.encodeBase64(withPrefix: Boolean = true): Result<String> = runCatching {
     // v1067: the local Codex clip has its own reader. Never encode the original for another provider.
+    // v1088: the original web file is only streamed by its own Gemini web uploader.
+    require(metadata?.containsKey("geminiWebVideoOwner") != true) { "Gemini web video uses its own transport" }
     require(metadata?.containsKey("codexVideoOwner") != true) { "Codex video is local-only" }
     when {
         this.url.startsWith("file://") -> {

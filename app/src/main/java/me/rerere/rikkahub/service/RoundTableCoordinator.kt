@@ -265,7 +265,9 @@ internal class RoundTableCoordinator(
                 continue
             }
             val retryVerdict = RoundTableRetryPolicy.evaluate(seatNow, error)
-            if (retryVerdict.shouldRetry && run.prepareAutoRetry(seatId)) {
+            // Never downgrade an exhausted/denied continuation to an automatic full rerun.
+            if (!hasWork(seatNow) && continueFrom == null && callbacks.partialTextOf(seatNow).isBlank() &&
+                retryVerdict.shouldRetry && run.prepareAutoRetry(seatId)) {
                 callbacks.onStateChanged()
                 delay(autoRetryDelayMillis)
                 continue
@@ -405,8 +407,8 @@ internal class RoundTableCoordinator(
                 // 与重试/换人的根本区别：绝不清空 results，也不丢弃半截内容。
                 val prefix = callbacks.partialTextOf(seat).trim().takeIf { it.isNotBlank() }
                     ?: resultOf(seatId)?.toText()?.trim()?.takeIf { it.isNotBlank() }
-                if (prefix != null) {
-                    continuePrefixes[seatId] = prefix to seat.modelId
+                if (prefix != null || hasWork(seat)) {
+                    continuePrefixes[seatId] = prefix.orEmpty() to seat.modelId
                 }
                 callbacks.onStateChanged()
                 false
@@ -438,6 +440,9 @@ internal class RoundTableCoordinator(
      * - 鉴权 / 余额 / 参数类错误不续跑；
      * - 每个位置最多自动续 [RoundTableAutoContinuePolicy.MAX_AUTO_CONTINUATIONS] 次。
      */
+    private fun hasWork(seat: RoundTableSeat) = callbacks.hasCompletedTools(seat) ||
+        resultOf(seat.seatId)?.getTools()?.any { it.isExecuted } == true
+
     private suspend fun tryAutoContinue(
         seatId: String,
         error: Throwable?,
@@ -452,13 +457,14 @@ internal class RoundTableCoordinator(
         val verdict = RoundTableAutoContinuePolicy.evaluate(
             seat = seat,
             partialText = partial,
+            completedTools = hasWork(seat),
             error = error,
             timedOut = timedOut,
         )
         if (!verdict.shouldContinue) return false
         if (!run.prepareAutoContinue(seatId)) return false
         // 有半截内容才带前缀；卡死且一个字都没吐出来时等于重来一次
-        if (partial.isNotBlank()) {
+        if (partial.isNotBlank() || hasWork(seat)) {
             continuePrefixes[seatId] = partial to seat.modelId
         }
         val armed = run.seat(seatId) ?: seat
@@ -490,6 +496,20 @@ internal class RoundTableCoordinator(
             text.length
         } else {
             roundTableContinuationDelta(continuationPrefix, text)
+        }
+        // A transport cutoff during investigation is not a completed low-quality proposal.
+        // Never turn a *normal* suspect answer into an automatic continuation.
+        val cutDuringTools = message.getTools().any { it.isExecuted } &&
+            (RoundTableFinishReason.isTruncated(message.finishReason) ||
+                (message.truncatedWithoutSentinel && message.finishReason.isNullOrBlank()))
+        if (cutDuringTools && !verdict.isUsable && verdict != RoundTableContentVerdict.ROLE_ECHO) {
+            callbacks.writeResult(seat, attempt, message, verdict, true)
+            if (!run.isCurrentAttempt(seatId, attempt)) return false
+            results[seatId] = message
+            if (tryAutoContinue(seatId, error = null, timedOut = false)) return false
+            run.markSuspect(seatId, attempt, message.id, chars, verdict, message.finishReason, true)
+            callbacks.onStateChanged()
+            return true
         }
         // v276：续跑白跑了（结果与旧前缀相同，或只多了空白）——不算成功，也不覆盖旧结果。
         // 保留旧 results/续跑前缀供用户再次继续，标失败并写 NoProgress 说明，停止自动循环。
@@ -663,6 +683,9 @@ internal interface RoundTableSeatCallbacks {
      * 续跑要能捞回来，否则用户前面花的钱依然白费。没有内容时返回空串。
      */
     fun partialTextOf(seat: RoundTableSeat): String
+
+    // v1095: tool receipts are progress, not text to show or count in a proposal.
+    fun hasCompletedTools(seat: RoundTableSeat): Boolean = false
 
     /** 模型是否还在（用户可能已经把它删了）；返回显示名 */
     fun resolveModelName(seat: RoundTableSeat): String?

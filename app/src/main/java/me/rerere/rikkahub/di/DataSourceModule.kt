@@ -37,6 +37,7 @@ import me.rerere.rikkahub.data.ai.GenerationLoop
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.ai.MemoryConsolidator
 import me.rerere.rikkahub.data.ai.RequestLoggingInterceptor
+import me.rerere.rikkahub.data.ai.ToolApprovalReviewer
 import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.ai.UsageRecorder
 import me.rerere.rikkahub.data.ai.account.ProviderAccountManager
@@ -59,9 +60,11 @@ import me.rerere.rikkahub.data.sync.BackupManager
 import me.rerere.rikkahub.data.sync.S3Sync
 import me.rerere.rikkahub.data.sync.webdav.WebDavSync
 import me.rerere.rikkahub.service.memoryDreamKeepAlive
+import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 import me.rerere.search.SearchService
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.logging.HttpLoggingInterceptor
 import org.koin.dsl.module
 import retrofit2.Retrofit
@@ -70,13 +73,28 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
+/**
+ * 强制 HTTP/1.1 的开关，给 HTTP/2 兼容性不好的代理环境用。
+ * 放在 SharedPreferences 里：OkHttpClient 在启动时就会构建，那时 Settings 可能还没读完，协议只能在构建时同步决定，改了要重启才生效
+ */
+const val FORCE_HTTP1_PREFERENCE = "network_force_http1"
+
+// Only the new plan and its browser authorization. Preserve the user's network and proxy settings.
+internal fun planHttpClient(parent: OkHttpClient): OkHttpClient = parent.newBuilder().apply {
+    interceptors().removeAll { it is RequestLoggingInterceptor || it is HttpLoggingInterceptor }
+    networkInterceptors().removeAll { it is RequestLoggingInterceptor || it is HttpLoggingInterceptor }
+    followRedirects(false)
+    followSslRedirects(false)
+}.build()
+
 val dataSourceModule = module {
+    single<OkHttpClient>(named("plan-private")) { planHttpClient(get()) }
     // v323：官方 3.1 漏注册了这两个依赖（编译期不报错，运行时 Koin 找不到就直接崩）。
     // 现场症状：一进聊天页 NoDefinitionFoundException(ProviderAccountManager)，
     // 补完第一处又 InstanceCreationException(ChatVM) → 底层缺 GenerationLoop。
     // 必须用 single：ChatService 与 AgentThreadManager 都要用，且两者都是无状态对象。
     single {
-        ProviderAccountManager(settingsStore = get(), appScope = get(), client = get())
+        ProviderAccountManager(settingsStore = get(), appScope = get(), client = get(named("plan-private")))
     }
 
     single {
@@ -203,6 +221,10 @@ val dataSourceModule = module {
         ConversationMetaGenerator(context = get(), providerManager = get(), usageRecorder = get())
     }
 
+    single {
+        ToolApprovalReviewer(context = get(), providerManager = get(), usageRecorder = get())
+    }
+
     single<OkHttpClient> {
         val settingsStore: SettingsStore = get()
         val acceptLang = AcceptLanguageBuilder.fromAndroid(get())
@@ -227,6 +249,11 @@ val dataSourceModule = module {
             .followSslRedirects(true)
             .followRedirects(true)
             .retryOnConnectionFailure(true)
+            .apply {
+                if (get<Context>().readBooleanPreference(FORCE_HTTP1_PREFERENCE, false)) {
+                    protocols(listOf(Protocol.HTTP_1_1))
+                }
+            }
             .addInterceptor { chain ->
                 val networkSetting = settingsStore.settingsFlow.value.networkSetting
                 val currentProxySetting = Triple(
@@ -377,6 +404,7 @@ val dataSourceModule = module {
         )
     }
 
+    single { me.rerere.rikkahub.data.gemini.WebAccounts(get<SettingsStore>()) }
     single { me.rerere.rikkahub.data.acp.AcpRuntime(get<Context>()) { get<me.rerere.rikkahub.data.repository.WorkspaceRepository>() } }
 
     // v274：ProviderManager 在官方三家之外注册三套账号登录 provider（照搬 ExTV，
@@ -386,7 +414,8 @@ val dataSourceModule = module {
         val grokRepository: GrokAccountRepository = get()
         val geminiRepository: GeminiAccountRepository = get()
         val json: Json = get()
-        ProviderManager(client = get(), context = get(), accountCredentials = get<ProviderAccountManager>()).also { pm ->
+        ProviderManager(client = get(), context = get(), accountCredentials = get<ProviderAccountManager>(),
+            planClient = get(named("plan-private"))).also { pm ->
             pm.registerProvider(
                 "codex",
                 CodexProvider(
@@ -428,7 +457,7 @@ val dataSourceModule = module {
                     },
                     // v1044：data: 的 HEIC/AVIF 需要临时文件才能复用转码管线，只给缓存目录（系统可回收）。
                     imageTempDir = get<Context>().cacheDir,
-                )
+                ).also { it.accountBook = get<me.rerere.rikkahub.data.gemini.WebAccounts>() }
             )
         }
     }

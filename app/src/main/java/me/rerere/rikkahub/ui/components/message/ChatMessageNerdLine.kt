@@ -28,6 +28,7 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
@@ -81,6 +82,8 @@ fun ChatMessageNerdLine(
     // v1061: request-only records have a bill but no context reading. Never use the aggregate as the gauge.
     val usage = message.usage
         ?: message.lastUsage
+        // 仅有增量传输统计时也可点开详情，行内仍显示 token —。
+        ?: IncrementalReadout.of(message.incrementalUsage)?.let { TokenUsage() }
         ?: if ((message.cumulativeRequestCount ?: 0) > 0) TokenUsage() else null
     // v1062: no usage detail target in this case. Do not create a clickable blank footer.
     if (!settings.displaySetting.showTokenUsage || usage == null) return ResumeOnlyFooter(resumeCount, modifier, color)
@@ -120,7 +123,7 @@ fun ChatMessageNerdLine(
                     content = {
                         Text(text = if (stats.contextTokens > 0) stringResource(R.string.chat_message_usage_context_short, stats.contextTokens.formatNumber()) else "token —")
                         val cached = stats.lastUsage.cachedTokens
-                        if (cached > 0) {
+                        if (cached > 0 || stats.lastUsage.cacheReported == true) {
                             Text(text = stringResource(R.string.chat_message_usage_cached_short, cached.formatNumber()))
                         }
                     }
@@ -198,7 +201,7 @@ private fun UsageDetails(stats: NerdStats, contextLength: Int?, message: UIMessa
         UsageDetailRow(stringResource(R.string.chat_message_usage_step_count), stats.steps.toString())
         if (total.promptTokens > 0 || total.completionTokens > 0) {
             UsageDetailRow(stringResource(R.string.chat_message_usage_total_input), total.promptTokens.exact())
-            if (total.cachedTokens > 0) UsageDetailRow(stringResource(R.string.chat_message_usage_total_cached), total.cachedTokens.exact())
+            if (total.cachedTokens > 0 || message.billingRequests.any { it.cacheReported == true }) UsageDetailRow(stringResource(R.string.chat_message_usage_total_cached), total.cachedTokens.exact())
             UsageDetailRow(stringResource(R.string.chat_message_usage_total_output), total.completionTokens.exact())
         } else {
             UsageDetailRow("Token", "—")
@@ -235,6 +238,65 @@ private fun UsageDetails(stats: NerdStats, contextLength: Int?, message: UIMessa
         }
         readout?.seconds?.let {
             UsageDetailRow(stringResource(R.string.chat_message_usage_duration), "${it.toFixed(1)}s")
+        }
+        IncrementalReadout.of(message.incrementalUsage)?.let {
+            UsageDetailRow("增量传输", it.frequency)
+            UsageDetailRow("预计少上传", it.estimatedSavings)
+        }
+        RequestDetails(message)
+    }
+}
+
+private const val REQUESTS_PER_PAGE = 5
+
+@Composable
+private fun RequestDetails(message: UIMessage) {
+    val requests = message.knownBillingRequests()
+    if (requests.isEmpty()) return
+    var expanded by rememberSaveable(message.id) { mutableStateOf(false) }
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("请求明细 · ${requests.size} 笔", modifier = Modifier.weight(1f))
+        Text(if (expanded) "收起" else "展开", color = MaterialTheme.colorScheme.primary)
+    }
+    if (!expanded) return
+
+    // 末次只读最后一笔，即使它缺报也不能沿用之前的命中率。
+    UsageDetailRow("末次缓存命中率", requests.last().cacheRate())
+    val lastPage = requests.lastIndex / REQUESTS_PER_PAGE
+    var page by remember(message.id, requests.size) { mutableStateOf(0) }
+    if (lastPage > 0) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(onClick = { if (page > 0) page-- }, enabled = page > 0) { Text("上一页") }
+            Text("${page + 1} / ${lastPage + 1}", style = MaterialTheme.typography.labelMedium)
+            TextButton(onClick = { if (page < lastPage) page++ }, enabled = page < lastPage) { Text("下一页") }
+        }
+    }
+    // 最新一笔在前，只格式化当前页，不在外层滚动面板中铺开整份长任务。
+    val newest = requests.lastIndex - page * REQUESTS_PER_PAGE
+    for (index in newest downTo maxOf(0, newest - REQUESTS_PER_PAGE + 1)) {
+        val request = requests[index]
+        val missing = request.missingCacheLabel
+        Text(
+            text = "第 ${index + 1} 笔 · ${request.transferSummary()}",
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(top = 8.dp),
+        )
+        ProvideTextStyle(MaterialTheme.typography.bodySmall) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("输入 ${request.input.takeIf { it > 0 }?.exact() ?: "未提供"}")
+                Text("缓存 ${missing ?: request.cached.exact()}")
+                Text("未缓存 ${missing ?: (request.input - request.cached).exact()}")
+                Text("命中率 ${request.cacheRate()}")
+            }
+            val previous = requests.subList(0, index).lastOrNull { it.input > 0 }?.input
+            request.inputDetail(previous)?.let { Text(it) }
         }
     }
 }

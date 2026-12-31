@@ -394,6 +394,14 @@ class AgentThreadManager(
     val activityFlow: StateFlow<Map<String, Long>> = lastActivityAt.asStateFlow()
 
     /** v245：有新内容就打一次时间戳（runThread 包在 onMessage/onEvent 外面） */
+    // v1094: a write that already began can finish after stop() cleared the two signals.
+    // Publish only the live run under the same lock. Never hold it during actual storage I/O.
+    private inline fun updateRunningSignals(threadId: String, epoch: Long, action: () -> Unit): Boolean =
+        synchronized(launchOrder) {
+            if (isStaleRun(threadId, epoch) || threadId in stopLatched || threadId in stopRequested) false
+            else { action(); true }
+        }
+
     private fun touchActivity(threadId: String) {
         lastActivityAt.update { it + (threadId to System.currentTimeMillis()) }
     }
@@ -1908,9 +1916,11 @@ class AgentThreadManager(
             val running = repository.thread(threadId) ?: initial
             // v245：开跑就先打一个活动时间戳，否则界面在「已连上、还没吐第一个字」
             // 这段时间里没有基准，只能退回用消息的 createdAt（那正是失真的来源）。
-            touchActivity(threadId)
-            // v246：新一段运行，阶段信号归零
-            resetStage(threadId)
+            if (!updateRunningSignals(threadId, epoch) {
+                touchActivity(threadId)
+                // v246：新一段运行，阶段信号归零
+                resetStage(threadId)
+            }) throw CancellationException("Stopped before backend start")
             val runningTurn = runningTurnForTimer
             val scopeKey = followUpRunKey(threadId, runningTurn) + ":"
             val outcome = backend.run(
@@ -1920,8 +1930,10 @@ class AgentThreadManager(
                     if (isStaleRun(threadId, epoch)) return@message
                     repository.insertMessage(if (runningTurn != 0 && !it.id.startsWith(scopeKey)) it.copy(id=scopeKey + it.id) else it)
                     // v245：真实活动时间只认「这一刻又来了新内容」，与消息 createdAt 无关
-                    touchActivity(threadId)
-                    noteStageMessage(threadId)
+                    updateRunningSignals(threadId, epoch) {
+                        touchActivity(threadId)
+                        noteStageMessage(threadId)
+                    }
                 },
                 onEvent = event@{
                     if (isStaleRun(threadId, epoch)) {
@@ -1929,21 +1941,23 @@ class AgentThreadManager(
                         return@event // late billing is keyed to its old run, never touch the new stage
                     }
                     repository.insertEvent(if (runningTurn != 0 && it.type != AGENT_EVENT_TYPE_RESUME_CHECKPOINT && it.type != AGENT_EVENT_TYPE_TOKEN_USAGE && !it.id.startsWith(scopeKey)) it.copy(id=scopeKey + it.id) else it)
-                    touchActivity(threadId)
-                    // v251：续跑检查点不是可见的阶段事件（UI 看不到），但说明后端在持续产出，
-                    // 仍算「有动静」；只有普通事件才更新阶段信号。
-                    // v1032：TOKEN_USAGE 同属内部记账事件，也必须排除 —— 不然 agentPhaseTextFrom
-                    // 会把 lastEventType 读成 "TOKEN_USAGE"，阶段那行会显示一个英文事件名，
-                    // 「工具执行中」这类真正有用的判据也被它冲掉。
-                    if (it.type != AGENT_EVENT_TYPE_RESUME_CHECKPOINT &&
-                        it.type != AGENT_EVENT_TYPE_TOKEN_USAGE
-                    ) {
-                        noteStageEvent(threadId, it.type)
-                    }
-                    // v1028：模型一确定就把名字写进实时信号（第一个模型与换备用模型都会发）。
-                    // 必须在 RESUME_CHECKPOINT 判断之外单独处理：模型名与阶段是两回事。
-                    if (it.type == AGENT_EVENT_TYPE_MODEL_ACTIVE) {
-                        noteStageModel(threadId, it.detail)
+                    updateRunningSignals(threadId, epoch) {
+                        touchActivity(threadId)
+                        // v251：续跑检查点不是可见的阶段事件（UI 看不到），但说明后端在持续产出，
+                        // 仍算「有动静」；只有普通事件才更新阶段信号。
+                        // v1032：TOKEN_USAGE 同属内部记账事件，也必须排除 —— 不然 agentPhaseTextFrom
+                        // 会把 lastEventType 读成 "TOKEN_USAGE"，阶段那行会显示一个英文事件名，
+                        // 「工具执行中」这类真正有用的判据也被它冲掉。
+                        if (it.type != AGENT_EVENT_TYPE_RESUME_CHECKPOINT &&
+                            it.type != AGENT_EVENT_TYPE_TOKEN_USAGE
+                        ) {
+                            noteStageEvent(threadId, it.type)
+                        }
+                        // v1028：模型一确定就把名字写进实时信号（第一个模型与换备用模型都会发）。
+                        // 必须在 RESUME_CHECKPOINT 判断之外单独处理：模型名与阶段是两回事。
+                        if (it.type == AGENT_EVENT_TYPE_MODEL_ACTIVE) {
+                            noteStageModel(threadId, it.detail)
+                        }
                     }
                 },
             )

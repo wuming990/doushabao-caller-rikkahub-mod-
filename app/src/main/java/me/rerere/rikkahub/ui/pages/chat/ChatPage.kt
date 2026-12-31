@@ -86,6 +86,10 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import me.rerere.rikkahub.data.codex.CODEX_VIDEO_BYTES
 import me.rerere.rikkahub.data.codex.CodexVideoPick
+import me.rerere.rikkahub.data.gemini.WebPhotoOrder
+import me.rerere.rikkahub.data.gemini.WebPickerTarget
+import me.rerere.rikkahub.data.gemini.WebAttachmentPick
+import me.rerere.rikkahub.data.gemini.webPickRoute
 import me.rerere.rikkahub.data.codex.videoDestinationAllowed
 import me.rerere.rikkahub.data.codex.canUseCodexVideo
 import me.rerere.rikkahub.data.model.getChatModelOf
@@ -118,6 +122,7 @@ import me.rerere.rikkahub.ui.hooks.AttachmentPendingStatus
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.GroupChatConfig
+import me.rerere.rikkahub.data.model.canForkFromCheckpoint
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.service.BackgroundShellStatus
 import me.rerere.rikkahub.service.ChatError
@@ -225,9 +230,11 @@ fun ChatPage(
         }
     }
 
-    // Hide keyboard when drawer is open
-    LaunchedEffect(drawerState.isOpen, imMode) {
-        if (!imMode && drawerState.isOpen) {
+    // isOpen 要等展开动画结束才变，期间键盘和光标手柄会盖在抽屉上；targetValue 在动画开始时就变（#2439）
+    val focusManager = LocalFocusManager.current
+    LaunchedEffect(drawerState.targetValue, imMode) {
+        if (!imMode && drawerState.targetValue == DrawerValue.Open) {
+            focusManager.clearFocus(force = true)
             softwareKeyboardController?.hide()
         }
     }
@@ -252,7 +259,11 @@ fun ChatPage(
     LaunchedEffect(vm, files, text) {
         vm.applyIncomingContent(files.isNotEmpty() || !text.isNullOrEmpty()) {
             text?.base64Decode()?.takeIf { it.isNotEmpty() }?.let(inputState::setMessageText)
-            startAttachCopy(files, incomingScope, filesManager, inputState, incomingToaster)
+            val destination = setting.getChatModelOf(conversation)
+            startAttachCopy(files, incomingScope, filesManager, inputState, incomingToaster,
+                webFileRoute = webPickRoute(destination?.findProvider(setting.providers),
+                    !showBack && setting.groupChatConfigs[conversation.id]?.enabled != true,
+                    assistant.customHeaders + destination?.customHeaders.orEmpty()))
         }
     }
 
@@ -410,6 +421,23 @@ private fun ChatPageContent(
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val selectionState = rememberChatSelectionState()
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    // 等用户选择分支从哪里开始的消息
+    var forkingMessageId by remember(conversation.id) { mutableStateOf<Uuid?>(null) }
+    val forkAt: (Uuid, Boolean) -> Unit = { messageId, fromLastCheckpoint ->
+        scope.launch {
+            val fork = try {
+                vm.forkMessage(messageId, fromLastCheckpoint) { count ->
+                    toaster.show("分支已创建，$count 个缺失的附件已标记。", type = ToastType.Warning)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                toaster.show(me.rerere.rikkahub.service.forkFailureText(failure), type = ToastType.Warning)
+                return@launch
+            }
+            navigateToChatPage(navController, chatId = fork.id)
+        }
+    }
     var pendingSmartDelete by remember(conversation.id) { mutableStateOf<SmartDeletePlan?>(null) }
     val hazeState = rememberHazeState()
     // v323：官方 3.1 的会话视角助手 —— 模型/思考档/MCP/技能以会话配置为准。
@@ -429,16 +457,16 @@ private fun ChatPageContent(
     val groupConfig = setting.groupChatConfigs[conversation.id]
     // v1067: never start a paid discussion with an attachment meant for the local Codex reader.
     fun videoNotReady(discussion: Boolean = false): Boolean {
-        if (!inputState.hasPendingCodexVideo() && inputState.messageContent.none { it is UIMessagePart.Video }) return false
+        if (!inputState.hasPendingRoutedVideo() && inputState.messageContent.none { it is UIMessagePart.Video }) return false
         val originalVideos = if (inputState.isEditing()) inputState.toDraft().editingParts.orEmpty()
             .filterIsInstance<UIMessagePart.Video>().map { it.url }.toSet() else emptySet()
         val parts = if (discussion || originalVideos.isEmpty()) inputState.messageContent else
             inputState.messageContent.filterNot { it is UIMessagePart.Video && it.url in originalVideos }
         val issue = when {
-            inputState.hasPendingCodexVideo() -> "视频还未就绪，请稍候或重试失败的附件"
+            inputState.hasPendingRoutedVideo() -> "视频还未就绪，请稍候或重试失败的附件"
             !parts.any { it is UIMessagePart.Video } -> return false
             !videoDestinationAllowed(parts, currentChatModel, currentChatModel?.findProvider(setting.providers), discussion) ->
-                if (discussion) "所选 Codex 视频仅用于普通聊天，已保留在输入框"
+                if (discussion) "所选视频仅用于普通聊天，已保留在输入框"
                 else "当前渠道与所选视频不匹配，请切回原模型或重新选择视频"
             else -> return false
         }
@@ -935,10 +963,17 @@ private fun ChatPageContent(
                     if (conversation.containsBriefSource(node)) replyTarget = node
                 },
                 onForkMessage = {
-                    scope.launch {
-                        val fork = vm.forkMessage(message = it)
-                        navigateToChatPage(navController, chatId = fork.id)
+                    if (conversation.canForkFromCheckpoint(it.id)) {
+                        forkingMessageId = it.id
+                    } else {
+                        forkAt(it.id, false)
                     }
+                },
+                onQuote = {
+                    if (draftReady && vm.draftReady.value) {
+                        inputState.quoteText(it)
+                        inputState.focusRequester.requestFocus()
+                    } else toaster.show(context.getString(R.string.chat_private_draft_loading), type = ToastType.Info)
                 },
                 onDelete = {
                     if (loadingJob != null) {
@@ -1017,6 +1052,16 @@ private fun ChatPageContent(
             onDismiss = { showDeleteConfirm = false },
             text = { Text(stringResource(R.string.chat_page_delete_conversation_confirm)) },
         )
+
+        forkingMessageId?.let { messageId ->
+            ForkConversationDialog(
+                onDismiss = { forkingMessageId = null },
+                onFork = { fromLastCheckpoint ->
+                    forkingMessageId = null
+                    forkAt(messageId, fromLastCheckpoint)
+                },
+            )
+        }
 
         if (showFilesSheet) {
             ChatFilesPickerSheet(
@@ -1257,8 +1302,12 @@ private fun startAttachCopy(
     inputState: ChatInputState,
     toaster: ToasterState,
     generatedCropJpeg: Boolean = false,
-    codexVideoOwner: String? = null,
+    pickedVideoRoute: String? = null,
+    webFileRoute: String? = null,
     retryPick: CodexVideoPick? = null,
+    webRetry: WebAttachmentPick? = null,
+    orderWebPhotos: Boolean = false,
+    retryOrder: WebPhotoOrder? = null,
     onLocalImageReady: (List<Uri>) -> Unit = {},
 ): List<Job> {
     if (uris.isEmpty()) return emptyList()
@@ -1271,13 +1320,25 @@ private fun startAttachCopy(
         )
         return emptyList()
     }
+    val web = webRetry?.owner ?: pickedVideoRoute?.takeIf { it.startsWith("web:") } ?: webFileRoute
+    if (web != null) {
+        val queue = inputState.webPickOrder
+        uris.forEach { uri ->
+            if (inputState.pendingAttachments[uri.toString()]?.status != AttachmentPendingStatus.PROCESSING) {
+                val pick = webRetry?.retry() ?: WebAttachmentPick(web, pickedVideoRoute != null, queue, queue.reserve(inputState.messageContent))
+                copies += pick.start(uri, scope, filesManager, inputState, copies.lastOrNull())
+            }
+        }
+        return copies
+    }
     var lastVideoCopy: Job? = null
     uris.forEach { uri ->
         val name = filesManager.getFileNameFromUri(uri) ?: "附件"
         val mime = croppedJpegMime(filesManager.getFileMimeType(uri), generatedCropJpeg)
-        val kind = if (codexVideoOwner != null) FilesManager.AttachmentKind.VIDEO else filesManager.classifyAttachment(mime)
+        val route = pickedVideoRoute
+        val kind = if (route != null) FilesManager.AttachmentKind.VIDEO else filesManager.classifyAttachment(mime)
         val sizeBytes = filesManager.getUriSizeBytes(uri)
-        val limit = if (codexVideoOwner != null) {
+        val limit = if (route != null) {
             CODEX_VIDEO_BYTES
         } else if (kind == FilesManager.AttachmentKind.IMAGE) {
             FilesManager.MAX_ATTACH_IMAGE_BYTES
@@ -1294,8 +1355,8 @@ private fun startAttachCopy(
         }
         val key = uri.toString()
         if (inputState.pendingAttachments[key]?.status == AttachmentPendingStatus.PROCESSING) return@forEach
-        if (codexVideoOwner != null) {
-            val pick = retryPick?.retry() ?: CodexVideoPick(codexVideoOwner)
+        if (route != null) {
+            val pick = retryPick?.retry() ?: CodexVideoPick(route)
             val editTarget = inputState.editingMessage
             val item = AttachmentPending(name, AttachmentPendingStatus.PROCESSING, copyRequest = pick)
             inputState.updatePending(key, item)
@@ -1305,7 +1366,7 @@ private fun startAttachCopy(
                 previous?.join() // selected order, including slow large files and cancelled picks
                 if (!wanted()) return@launch
                 try {
-                    filesManager.importCodexVideo(uri, name, ::wanted) { saved ->
+                    filesManager.importPickedVideo(uri, name, limit, ::wanted) { saved, _ ->
                         inputState.messageContent = pick.insert(inputState.messageContent,saved.toString())
                         inputState.removePending(key)
                     }
@@ -1320,7 +1381,10 @@ private fun startAttachCopy(
             copies += job
             return@forEach
         }
-        val pending = AttachmentPending(displayName = name, status = AttachmentPendingStatus.PROCESSING)
+        val photoOrder = retryOrder?.order ?: if (orderWebPhotos && kind == FilesManager.AttachmentKind.IMAGE)
+            inputState.webPickOrder.reserve(inputState.messageContent) else null
+        val pending = AttachmentPending(displayName = name, status = AttachmentPendingStatus.PROCESSING,
+            copyRequest = photoOrder?.let(::WebPhotoOrder) ?: Any())
         inputState.updatePending(key, pending)
         copies += scope.launch {
             runCatching { filesManager.copyChatFile(uri) }
@@ -1331,7 +1395,9 @@ private fun startAttachCopy(
                     val displayName = filesManager.getFileNameFromUri(localUri) ?: name
                     when (kind) {
                         FilesManager.AttachmentKind.IMAGE -> {
-                            inputState.addImages(listOf(localUri))
+                            if (photoOrder == null) inputState.addImages(listOf(localUri))
+                            else inputState.messageContent = inputState.webPickOrder.insert(
+                                inputState.messageContent, UIMessagePart.Image(localUri.toString()), photoOrder)
                             onLocalImageReady(listOf(localUri))
                         }
 
@@ -1359,6 +1425,7 @@ private fun startAttachCopy(
                             displayName = name,
                             status = AttachmentPendingStatus.FAILED,
                             error = e.message ?: "处理失败，点击重试",
+                            copyRequest = pending.copyRequest,
                         ),
                     )
                 }
@@ -1380,8 +1447,10 @@ private fun retryAttachCopy(
     val uri = runCatching { uriString.toUri() }.getOrNull() ?: return
     startAttachCopy(
         uris = listOf(uri),
-        codexVideoOwner = (prior.copyRequest as? CodexVideoPick)?.owner,
+        pickedVideoRoute = (prior.copyRequest as? CodexVideoPick)?.owner,
         retryPick = prior.copyRequest as? CodexVideoPick,
+        webRetry = prior.copyRequest as? WebAttachmentPick,
+        retryOrder = prior.copyRequest as? WebPhotoOrder,
         scope = scope,
         filesManager = filesManager,
         inputState = inputState,
@@ -1419,6 +1488,13 @@ private fun ChatFilesPickerSheet(
     var showCompressDialog by remember { mutableStateOf(false) }
     val manualCompressionJob by vm.manualCompressionJob.collectAsStateWithLifecycle()
     var showFileBrowser by remember { mutableStateOf(false) }
+    var browserTarget by remember { mutableStateOf<WebPickerTarget?>(null) }
+    fun currentFileTarget(): WebPickerTarget {
+        val chosen = setting.getChatModelOf(conversation)
+        val route = webPickRoute(chosen?.findProvider(setting.providers), allowPosition,
+            assistant.customHeaders + chosen?.customHeaders.orEmpty())
+        return WebPickerTarget(route, conversation.id.toString(), inputState.editingMessage?.toString())
+    }
     var showImageTargetDialog by remember { mutableStateOf(false) }
     val photoPanel = remember { AttachmentPanelCloseGate() }
     var choosingGallery by remember { mutableStateOf<Any?>(null) }
@@ -1503,7 +1579,7 @@ private fun ChatFilesPickerSheet(
         uris: List<Uri>,
         kind: FilesManager.AttachmentKind,
         pickedTarget: ChatImageTarget = ChatImageTarget.AiOnly,
-        codexVideoOwner: String? = null,
+        pickedVideoRoute: String? = null,
         afterLaunch: () -> Unit = ::dismissAll,
     ) {
         if (uris.isEmpty()) return
@@ -1515,7 +1591,9 @@ private fun ChatFilesPickerSheet(
             inputState = inputState,
             toaster = toaster,
             // v1067: only this video picker gets the larger import allowance, not documents.
-            codexVideoOwner = codexVideoOwner?.takeIf { kind == FilesManager.AttachmentKind.VIDEO },
+            pickedVideoRoute = pickedVideoRoute?.takeIf { kind == FilesManager.AttachmentKind.VIDEO },
+            orderWebPhotos = kind == FilesManager.AttachmentKind.IMAGE && currentFileTarget().owner != null,
+            webFileRoute = if (kind == FilesManager.AttachmentKind.DOCUMENT) currentFileTarget().owner else null,
             onLocalImageReady = { localUris -> saveImagesToWorkspaceIfNeeded(localUris, pickedTarget) },
         )
         afterLaunch()
@@ -1571,7 +1649,7 @@ private fun ChatFilesPickerSheet(
     fun launchImageCrop(source: Uri, request: GalleryRequest, ownedSource: File? = null) {
         openScopedCrop(source, ownedSource?.let { file -> { file.delete(); Unit } }) { croppedUri ->
             val copying = startAttachCopy(listOf(croppedUri), appScope, filesManager, inputState, toaster,
-                generatedCropJpeg = true, onLocalImageReady = { saveImagesToWorkspaceIfNeeded(it, request.target) })
+                generatedCropJpeg = true, orderWebPhotos = currentFileTarget().owner != null, onLocalImageReady = { saveImagesToWorkspaceIfNeeded(it, request.target) })
             // The crop launcher deletes its temporary JPEG immediately after this suspending callback returns.
             // Leaving the sheet doesn't cancel the app-scoped copy or release the file while it is being read.
             withContext(NonCancellable) {
@@ -1623,10 +1701,10 @@ private fun ChatFilesPickerSheet(
     var selectedVideoOwner by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedVideoChat by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedVideoEdit by rememberSaveable { mutableStateOf<String?>(null) }
-    fun codexDestination(): String? {
+    fun scopedVideoDestination(): String? {
         val chosen = setting.getChatModelOf(conversation)
         val actual = chosen?.findProvider(setting.providers)
-        return actual?.id?.toString()?.takeIf { canUseCodexVideo(actual,chosen) }
+        return currentFileTarget().owner ?: actual?.id?.toString()?.takeIf { canUseCodexVideo(actual,chosen) }
     }
     val videoPickerLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
@@ -1637,10 +1715,10 @@ private fun ChatFilesPickerSheet(
             selectedVideoOwner = null
             selectedVideoChat = null
             if (selectedUris.isNotEmpty()) {
-                if (owner != codexDestination() || (owner != null &&
+                if (owner != scopedVideoDestination() || (owner != null &&
                     (chat != conversation.id.toString() || editing != inputState.editingMessage?.toString()))) {
                     toaster.show("对话或模型已切换，请重新选择视频", type = ToastType.Warning)
-                } else attachSources(selectedUris, FilesManager.AttachmentKind.VIDEO, codexVideoOwner = owner)
+                } else attachSources(selectedUris, FilesManager.AttachmentKind.VIDEO, pickedVideoRoute = owner)
             }
         }
 
@@ -1653,6 +1731,10 @@ private fun ChatFilesPickerSheet(
 
     fun attachDocuments(uris: List<Uri>) {
         if (uris.isEmpty()) return
+        if (browserTarget?.matches(currentFileTarget()) != true) {
+            toaster.show("对话或账号已切换，请重新选择文件", type = ToastType.Warning)
+            return
+        }
         attachSources(uris, FilesManager.AttachmentKind.DOCUMENT)
     }
 
@@ -1670,6 +1752,7 @@ private fun ChatFilesPickerSheet(
         val webSearchOnMsg = stringResource(R.string.web_search_enabled)
         val webSearchOffMsg = stringResource(R.string.web_search_disabled)
         FilesPicker(
+            ordinaryChat = allowPosition,
             onUpdateSearchMode = { mode ->
                 vm.updateSearch(
                     enableWebSearch = mode == SearchMode.LOCAL,
@@ -1725,11 +1808,11 @@ private fun ChatFilesPickerSheet(
                 photoPanel.invalidate()
                 selectedVideoChat = conversation.id.toString()
                 selectedVideoEdit = inputState.editingMessage?.toString()
-                selectedVideoOwner = codexDestination()
+                selectedVideoOwner = scopedVideoDestination()
                 videoPickerLauncher.launch("video/*")
             },
             onPickAudio = { photoPanel.invalidate(); audioPickerLauncher.launch("audio/*") },
-            onPickFile = { photoPanel.invalidate(); showFileBrowser = true },
+            onPickFile = { photoPanel.invalidate(); browserTarget = currentFileTarget(); showFileBrowser = true },
             onStartVoiceMode = if (
                 setting.getSelectedASRProvider()?.supportsServerVadVoiceMode == true &&
                 voiceState.phase == VoicePhase.Off
@@ -1782,7 +1865,7 @@ private fun ChatFilesPickerSheet(
 
     if (showFileBrowser) {
         ChatFileBrowserSheet(
-            onDismiss = { showFileBrowser = false },
+            onDismiss = { showFileBrowser = false; browserTarget = null },
             onFilesSelected = ::attachDocuments,
         )
     }

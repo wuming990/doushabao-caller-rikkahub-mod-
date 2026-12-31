@@ -132,6 +132,7 @@ class RoundTableCoordinatorTest {
         override fun resolveModelName(seat: RoundTableSeat): String? =
             seat.modelName.ifBlank { "模型" }
 
+        override fun hasCompletedTools(seat: RoundTableSeat) = partials[seat.seatId]?.getTools()?.any { it.isExecuted } == true
         override fun partialTextOf(seat: RoundTableSeat): String =
             partials[seat.seatId]?.toText().orEmpty()
 
@@ -1149,5 +1150,49 @@ class RoundTableCoordinatorTest {
         val expandedChars = "新增的结论段".length
         assertEquals("续跑成功后的字数只算新增", expandedChars, run.seat(seatId)?.chars)
         assertEquals(RoundTableSeatStatus.SUCCEEDED, run.seat(seatId)?.status)
+    }
+
+    @Test fun `a seat that finished tools must not restart after an interrupted response`() = runBlocking {
+        val run = newRun(1)
+        val key = seatIdsOf(run).single()
+        val completed = UIMessage.assistant("").copy(parts=listOf(
+            UIMessagePart.Tool("one", "read", "{}", listOf(UIMessagePart.Text("already read")))),
+            finishReason="length")
+        val cb=FakeCallbacks { _, attempt, _ -> if (attempt==1) completed else validProposal("resume") }
+        try {
+            coordinatorOf(run,cb).runGroup(listOf(key)) { emptyList() }
+            assertEquals(1,run.seat(key)!!.autoContinuations)
+            assertEquals(0,run.seat(key)!!.reruns)
+            assertEquals(RoundTableSeatStatus.SUCCEEDED,run.seat(key)!!.status)
+        } finally { run.cleanup() }
+    }
+
+    @Test fun `two interruptions then manual continue keep tools without rerunning the job`() = runBlocking {
+        val run=newRun(1); val key=seatIdsOf(run).single()
+        val cb=FakeCallbacks { _, attempt, _ ->
+            if (attempt<=3) throw java.io.IOException("disconnect") else validProposal("resume")
+        }
+        cb.partials[key]=UIMessage.assistant("").copy(parts=listOf(UIMessagePart.Tool("t1","a","{}",listOf(UIMessagePart.Text("ok")))))
+        val coordinator=coordinatorOf(run,cb)
+        try {
+            coordinator.runGroup(listOf(key)){emptyList()}
+            assertEquals(2,run.seat(key)!!.autoContinuations); assertEquals(0,run.seat(key)!!.autoRetries)
+            assertEquals(RoundTableSeatStatus.FAILED,run.seat(key)!!.status)
+            assertTrue(run.submitCommand(key,RoundTableSeatCommand.Continue))
+            coordinator.runGroup(listOf(key)){emptyList()}
+            assertEquals(listOf(null,"","",""),cb.continueFroms.map { it.second })
+            assertTrue(cb.clearSeatOutputCalls.isEmpty());assertEquals(RoundTableSeatStatus.SUCCEEDED,run.seat(key)!!.status)
+        } finally { run.cleanup() }
+    }
+
+    @Test fun `cut during tool work only counts this attempts new output`() = runBlocking {
+        val live=newRun(1);val id=seatIdsOf(live).single()
+        val cb=FakeCallbacks { _, attempt, _ -> UIMessage.assistant("").copy(parts=listOf(
+            UIMessagePart.Tool("read", "a", "{}", listOf(UIMessagePart.Text("evidence"))),
+            UIMessagePart.Text("x".repeat(attempt*5))),finishReason="length") }
+        try {
+            coordinatorOf(live,cb).runGroup(listOf(id)){emptyList()}
+            assertEquals(2,live.seat(id)!!.autoContinuations);assertEquals(5,live.seat(id)!!.chars)
+        } finally {live.cleanup()}
     }
 }

@@ -31,6 +31,7 @@ class ProotShellRunner(
         val process = processBuilder(context, buildCommand(context, TRACKED_SCRIPT, "$EXEC_DIR/${pidFile.name}"))
             .redirectErrorStream(false)
             .start()
+        CommandTiming.current.get()?.launched = System.nanoTime()
         return try {
             // 超时或取消时直接结束, 不留宽限期: 调用方已经不再等这条命令
             process.readResult(context.timeoutMillis, context.stdin) { terminateProot(this, pidFile) }

@@ -2,11 +2,11 @@ package me.rerere.rikkahub.ui.floating
 
 import android.app.Application
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.util.Log
-import android.view.WindowManager
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -15,24 +15,15 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 import androidx.core.net.toUri
-import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.petterp.floatingx.compose.compose
-import com.petterp.floatingx.core.FloatingX
-import com.petterp.floatingx.core.FxControl
-import com.petterp.floatingx.core.animation.FxAnimations
-import com.petterp.floatingx.core.gesture.FxDrag
-import com.petterp.floatingx.core.gesture.FxGesture
-import com.petterp.floatingx.core.layout.FxAdsorb
-import com.petterp.floatingx.core.layout.FxGravity
-import com.petterp.floatingx.core.storage.FxSpStorage
-import com.petterp.floatingx.system.container.FxWindowContainer
-import com.petterp.floatingx.system.permission.FxPermission
-import com.petterp.floatingx.system.permission.FxPermissionStrategy
-import com.petterp.floatingx.system.systemHost
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -51,22 +42,38 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.GenerationPhase
 import me.rerere.rikkahub.data.model.generationPhase
 import me.rerere.rikkahub.data.model.pendingToolCalls
+import me.rerere.rikkahub.data.ai.tools.local.PHONE_USE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.phoneUseActionOf
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
+import me.rerere.rikkahub.phoneuse.PhoneWatchHost
+import me.rerere.rikkahub.phoneuse.WatchOwner
+import me.rerere.rikkahub.phoneuse.PhoneWatchWindow
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.ChatFloatingTracker
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.InboxState
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
+import me.rerere.ui.overlay.OverlayAnimation
+import me.rerere.ui.overlay.OverlayDock
+import me.rerere.ui.overlay.OverlayEdge
+import me.rerere.ui.overlay.OverlayPlacement
+import me.rerere.ui.overlay.OverlayWindow
+import me.rerere.ui.overlay.canDrawOverlays
+import me.rerere.ui.overlay.overlaySafeArea
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatFloatingWindows"
-private const val BUBBLE_TAG = "chat_floating_bubble"
-private const val PANEL_TAG = "chat_floating_panel"
-private const val PANEL_TOP_OFFSET_DP = 8f
+private val PANEL_TOP_OFFSET = 8.dp
+
+private const val PREFS_NAME = "chat_floating_window"
+private const val KEY_BUBBLE_EDGE = "bubble_edge"
+private const val KEY_BUBBLE_BIAS = "bubble_bias"
+private val DEFAULT_BUBBLE_DOCK = OverlayDock(OverlayEdge.Right, verticalBias = 0.4f)
 
 /**
  * 把 [ChatFloatingTracker] 的结果显示成系统悬浮窗：收起时是贴边的小图标，展开是固定在顶部的面板。
- * 两个窗口共用这里汇总的一份 [FloatingChatUiState]。FloatingX 只能在主线程操作，协程都跑在 AppScope 上。
+ * 两个窗口共用这里汇总的一份 [FloatingChatUiState]。窗口只能在主线程操作，协程都跑在 AppScope 上。
  */
 class ChatFloatingWindows(
     private val context: Application,
@@ -76,9 +83,8 @@ class ChatFloatingWindows(
     lazyChatService: Lazy<ChatService>,
 ) {
     private val chatService by lazyChatService
-    private val windowManager = context.getSystemService(WindowManager::class.java)
-    private var bubble: FxControl? = null
-    private var panel: FxControl? = null
+    private var bubble: OverlayWindow? = null
+    private var panel: OverlayWindow? = null
 
     // 悬浮窗显示期间一直汇总，气泡和面板切换时直接拿到当前状态，不会先空一帧
     private val uiState: StateFlow<FloatingChatUiState?> = tracker.window
@@ -99,32 +105,107 @@ class ChatFloatingWindows(
         }
     }
 
+    private var watch: PhoneWatchWindow? = null
+    private var opened: Pair<Uuid, Uuid>? = null
+    private var rendered: Boolean? = null
+    private val drafts = FloatingDraft()
+
     init {
-        appScope.launch {
-            tracker.window.map { it?.expanded }.distinctUntilChanged().collect(::render)
+        phoneUseManager.beforePhoneAction = {
+            withContext(Dispatchers.Main.immediate) {
+                opened = null
+                refresh()
+            }
         }
         appScope.launch {
-            phoneUseManager.acting.collect(::yieldScreen)
+            // 这些都是刷新信号。每次只读最新值，不能让排队的展开/晚到的正文解除截图让位。
+            merge(
+                tracker.window.map { Unit }, uiState.map { Unit },
+                phoneUseManager.acting.map { Unit }, phoneUseManager.controller.map { Unit },
+            ).collect { refresh() }
         }
+    }
+
+    // v1084：保留原有输入、审批、停止及排队面板。专用窗不接管聊天或对话历史。
+    private fun refresh() {
+        val target = tracker.window.value
+        drafts.forChat(target?.conversationId, target?.retained.orEmpty())
+        val state = uiState.value?.takeIf { it.conversationId == target?.conversationId }
+        val acting = phoneUseManager.acting.value
+        val service = phoneUseManager.controller.value as? PhoneWatchHost
+        val available = target != null && canDrawOverlays(context)
+        val reply = state?.phoneReply
+        val key = if (state != null && reply != null) state.conversationId to reply else null
+        if (key != opened || !available || state?.generating != true) opened = null
+        val wantsWatch = available && key != null && service != null && state != null &&
+            state.useWatch(key.first) && (opened != key || acting)
+        val next = if (wantsWatch) service.phoneWindow else null
+        if (watch !== next) {
+            watch?.hide()
+            watch = next
+        }
+        if (next != null && state != null && key != null) {
+            val job = state.phoneJob
+            val visible = next.show(
+                owner = WatchOwner(key.first, key.second, job),
+                status = state.watchStatus(context),
+                text = state.phoneText ?: state.preview,
+                expand = {
+                    if (isCurrent(state)) {
+                        opened = key
+                        tracker.expand()
+                        refresh()
+                    }
+                },
+                stop = {
+                    appScope.launch {
+                        if (isCurrent(state) && job != null && job.isActive &&
+                            chatService.getGenerationJobStateFlow(key.first).first() === job && isCurrent(state)
+                        ) chatService.stopGeneration(key.first)
+                    }
+                },
+            )
+            if (visible) {
+                setOrdinary(null)
+                return
+            }
+        }
+        val waiting = state?.phoneReply != null && state.generating && state.pendingTools.isNotEmpty()
+        setOrdinary(when {
+            !available || acting -> null
+            waiting || opened != null -> true
+            else -> target.expanded
+        })
+    }
+
+    private fun collapsePanel() {
+        opened = null
+        tracker.collapse()
+        refresh()
+    }
+
+    private fun isCurrent(state: FloatingChatUiState): Boolean {
+        return state.ownsControls(uiState.value, tracker.window.value?.conversationId)
+    }
+
+    private fun setOrdinary(expanded: Boolean?) {
+        if (rendered == expanded) return
+        if (expanded == null && rendered != null) yieldScreen()
+        render(expanded)
+        rendered = expanded
     }
 
     /**
      * Phone Use 截图或执行手势时让出屏幕：悬浮窗不能出现在截图里，也不能挡住落在它位置上的点击。
-     * 不用 hide()，它带动画，每个动作都收起再弹出会一直闪；这里只让窗口透明并且不接收触摸。
+     * 不用带退场动画的 hide()：先让普通窗口透明且不接收触摸，再由 render(null) 立即撤窗，释放输入焦点。
      * 透明度要改窗口参数而不是 View：Android 12 起，触摸穿过不透明的悬浮窗落到别的应用上会被系统丢弃，
      * 系统看的是窗口的透明度。
      */
-    private fun yieldScreen(yielding: Boolean) {
-        // 展开的面板盖住屏幕上半部分还占着输入焦点，模型操作时直接收起
-        if (yielding) tracker.collapse()
-        listOfNotNull(bubble, panel).forEach { control ->
-            val window = generateSequence(control.contentView?.parent) { it.parent }
-                .filterIsInstance<FxWindowContainer>()
-                .firstOrNull() ?: return@forEach
-            window.windowParams.alpha = if (yielding) 0f else 1f
-            window.setWindowTouchable(!yielding)
-            // setWindowTouchable 在标志没变时不会提交，透明度单独提交一次
-            if (window.isAttachedToWm) windowManager.updateViewLayout(window, window.windowParams)
+    private fun yieldScreen() {
+        // 不把暂时让出屏幕写成用户手动收起，否则后续更新只能看到小球。
+        listOfNotNull(bubble, panel).forEach { window ->
+            window.alpha = 0f
+            window.touchable = false
         }
     }
 
@@ -136,80 +217,88 @@ class ChatFloatingWindows(
         val conversation = combine(chatService.getConversationFlow(id), chatService.getReplyMessageIdFlow(id), ::Pair)
         return combine(
             conversation,
-            chatService.getGenerationJobStateFlow(id).map { it != null },
+            chatService.getGenerationJobStateFlow(id),
             chatService.getProcessingStatusFlow(id),
             chatService.getInboxFlow(id),
             error,
-        ) { (conversation, replyMessageId), generating, processingStatus, queue, error ->
-            buildFloatingChatUiState(conversation, replyMessageId, generating, processingStatus, queue, error)
+        ) { (conversation, replyMessageId), job, processingStatus, queue, error ->
+            buildFloatingChatUiState(conversation, replyMessageId, job != null, processingStatus, queue, error)
+                .let { if (it.phoneReply == null) it else it.copy(phoneJob = job) }
         }.flowOn(Dispatchers.Default)
     }
 
     private fun render(expanded: Boolean?) {
         // 后台弹不出权限申请页，没有权限就不显示
-        if (expanded == null || !FxPermission.isGranted(context)) {
-            bubble?.cancel()
-            panel?.cancel()
+        if (expanded == null || !canDrawOverlays(context)) {
+            bubble?.dispose()
+            panel?.dispose()
             bubble = null
             panel = null
             return
         }
-        val bubble = bubble ?: installBubble().also { bubble = it }
+        val bubble = bubble ?: createBubble().also { bubble = it }
         if (expanded) {
             bubble.hide()
-            (panel ?: installPanel().also { panel = it }).show()
+            (panel ?: createPanel().also { panel = it }).show()
         } else {
             panel?.hide()
             bubble.show()
         }
     }
 
-    private fun installBubble(): FxControl = FloatingX.install(BUBBLE_TAG) {
-        compose {
-            WindowContent { state -> ChatFloatingBubble(state = state, onClick = tracker::expand) }
-        }
-        anchor(FxGravity.CENTER_END, dy = -dp(96f))
-        margin(left = dp(8f), right = dp(8f))
-        adsorb(FxAdsorb.horizontal())
-        persist(FxSpStorage(context))
-        animation(FxAnimations.scale())
-        systemHost(context) { permission(FxPermissionStrategy.skip()) }
+    private fun createBubble(): OverlayWindow = OverlayWindow(
+        context = context,
+        placement = OverlayPlacement.EdgeDocked(
+            margin = 8.dp,
+            initial = loadBubbleDock(),
+            onDockChanged = ::saveBubbleDock,
+        ),
+        animation = OverlayAnimation.Scale,
+    ) {
+        WindowContent { state -> ChatFloatingBubble(state = state, onClick = tracker::expand) }
     }
 
-    private fun installPanel(): FxControl = FloatingX.install(PANEL_TAG) {
-        compose {
-            WindowContent { state ->
-                val conversationId = state.conversationId
-                ChatFloatingPanel(
-                    state = state,
-                    maxHeight = rememberPanelMaxHeight(),
-                    onCollapse = tracker::collapse,
-                    onDismiss = tracker::dismiss,
-                    onOpenConversation = { openConversation(conversationId) },
-                    onToolApproval = { toolCallId, approved ->
-                        chatService.handleToolApproval(conversationId, toolCallId, approved)
-                    },
-                    onStop = { appScope.launch { chatService.stopGeneration(conversationId) } },
-                    onSend = { text -> chatService.sendMessage(conversationId, listOf(UIMessagePart.Text(text))) },
-                    onResumeQueue = { chatService.resumeInbox(conversationId) },
-                )
-            }
+    private fun createPanel(): OverlayWindow = OverlayWindow(
+        context = context,
+        placement = OverlayPlacement.Top(offset = PANEL_TOP_OFFSET),
+        animation = OverlayAnimation.Fade,
+        // 面板里有输入框，窗口要能获得焦点才能弹键盘；收起时窗口不可见，不会抢走其他应用的焦点
+        focusable = true,
+        onBackPressed = {
+            collapsePanel()
+            true
+        },
+    ) {
+        WindowContent { state ->
+            val conversationId = state.conversationId
+            ChatFloatingPanel(
+                state = state,
+                maxHeight = rememberPanelMaxHeight(),
+                draft = drafts.forChat(conversationId, tracker.window.value?.retained.orEmpty()),
+                onCollapse = ::collapsePanel,
+                onDismiss = tracker::dismiss,
+                onOpenConversation = { openConversation(conversationId) },
+                onToolApproval = { toolCallId, approved ->
+                    chatService.handleToolApproval(conversationId, toolCallId, approved)
+                },
+                onStop = { appScope.launch { chatService.stopGeneration(conversationId) } },
+                onSend = { text -> chatService.sendMessage(conversationId, listOf(UIMessagePart.Text(text))) },
+                onResumeQueue = { chatService.resumeInbox(conversationId) },
+            )
         }
-        anchor(FxGravity.TOP_CENTER, dy = dp(PANEL_TOP_OFFSET_DP))
-        gesture(FxGesture(click = false, longPress = false, drag = FxDrag.DISABLED))
-        animation(FxAnimations.fade())
-        systemHost(context) {
-            permission(FxPermissionStrategy.skip())
-            layoutParams {
-                // 面板里有输入框，窗口要能获得焦点才能弹键盘；收起时窗口是 GONE，不会抢走其他应用的焦点
-                it.flags = it.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
-                // wrap_content 的窗口会先按对话框宽度（约 320dp）测量，面板会被压窄
-                it.width = WindowManager.LayoutParams.MATCH_PARENT
-            }
-            onBackPressed {
-                tracker.collapse()
-                true
-            }
+    }
+
+    private fun loadBubbleDock(): OverlayDock {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val edge = prefs.getString(KEY_BUBBLE_EDGE, null)?.let { name -> OverlayEdge.entries.find { it.name == name } }
+            ?: return DEFAULT_BUBBLE_DOCK
+        return OverlayDock(edge, prefs.getFloat(KEY_BUBBLE_BIAS, DEFAULT_BUBBLE_DOCK.verticalBias))
+    }
+
+    private fun saveBubbleDock(dock: OverlayDock) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+            putString(KEY_BUBBLE_EDGE, dock.edge.name)
+            putFloat(KEY_BUBBLE_BIAS, dock.verticalBias)
         }
     }
 
@@ -219,28 +308,19 @@ class ChatFloatingWindows(
         val state by uiState.collectAsStateWithLifecycle(minActiveState = Lifecycle.State.RESUMED)
         RikkahubTheme {
             CompositionLocalProvider(LocalUriHandler provides uriHandler) {
-                state?.let { content(it) }
+                state?.takeIf { it.conversationId == tracker.window.value?.conversationId }?.let { content(it) }
             }
         }
     }
 
-    // 面板窗口是 wrap_content 且不受屏幕限制（FloatingX 用了 NO_LIMITS），内容多了会伸出屏幕底部，按可用高度封顶
+    // 面板窗口是 wrap_content，内容多了会伸出屏幕底部，按安全区里剩下的高度封顶
     @Composable
     private fun rememberPanelMaxHeight(): Dp {
         val configuration = LocalConfiguration.current
         val density = LocalDensity.current
         return remember(configuration, density) {
-            with(density) { (safeScreenHeight() - dp(PANEL_TOP_OFFSET_DP)).toDp() }
+            with(density) { overlaySafeArea(context).height().toDp() } - PANEL_TOP_OFFSET
         }
-    }
-
-    // 和 FloatingX 摆放窗口用的安全区一致：R 及以上去掉屏幕级的系统栏和刘海，R 以下没有公开入口，用不含导航栏的高度
-    private fun safeScreenHeight(): Int {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return context.resources.displayMetrics.heightPixels
-        val metrics = context.getSystemService(WindowManager::class.java).currentWindowMetrics
-        val insets = WindowInsetsCompat.toWindowInsetsCompat(metrics.windowInsets)
-            .getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-        return metrics.bounds.height() - insets.top - insets.bottom
     }
 
     private fun openConversation(conversationId: Uuid) {
@@ -249,8 +329,6 @@ class ChatFloatingWindows(
             conversationIntent(context, conversationId.toString()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
     }
-
-    private fun dp(value: Float): Float = value * context.resources.displayMetrics.density
 }
 
 /** [replyMessageId] 是本轮正在写的助手消息，这一轮还没有输出时为空 */
@@ -266,7 +344,11 @@ internal fun buildFloatingChatUiState(
     val reply = replyMessageId?.let { id ->
         conversation.messageNodes.firstNotNullOfOrNull { node -> node.messages.firstOrNull { it.id == id } }
     }
-    val text = reply?.parts?.filterIsInstance<UIMessagePart.Text>()?.lastOrNull()?.text?.trim().orEmpty()
+    val phoneReply = reply?.takeIf { message ->
+        message.parts.any { it is UIMessagePart.Tool && it.toolName == PHONE_USE_TOOL_NAME }
+    }?.id
+    val text = reply?.parts?.filterIsInstance<UIMessagePart.Text>()
+        ?.lastOrNull { phoneReply == null || it.text.isNotBlank() }?.text?.trim().orEmpty()
     val reasoning = reply?.parts?.filterIsInstance<UIMessagePart.Reasoning>()?.lastOrNull()?.reasoning?.trim().orEmpty()
     return FloatingChatUiState(
         conversationId = conversation.id,
@@ -283,5 +365,55 @@ internal fun buildFloatingChatUiState(
         queuedCount = queue.items.size,
         queuePaused = queue.paused,
         error = error,
+        phoneReply = phoneReply,
+        phoneText = if (phoneReply == null) null else reply.parts.asSequence()
+            .filterIsInstance<UIMessagePart.Text>().map { it.text }.filter { it.isNotBlank() }
+            .joinToString("\n\n").takeIf { it.isNotEmpty() },
     )
+}
+
+internal fun FloatingChatUiState.useWatch(target: Uuid): Boolean =
+    conversationId == target && generating && phoneReply != null && pendingTools.isEmpty()
+
+internal fun FloatingChatUiState.phoneAction(): String? = (phase as? GenerationPhase.RunningTool)
+    ?.takeIf { it.toolName == PHONE_USE_TOOL_NAME }?.let { phoneUseActionOf(it.input) }
+
+private fun FloatingChatUiState.watchStatus(context: Application): String = processingStatus ?: when (phase) {
+    is GenerationPhase.RunningTool -> context.getString(R.string.notification_live_update_tool,
+        phoneAction()?.let { action -> phoneWatchAction(context, action) } ?: phase.toolName)
+    is GenerationPhase.Thinking -> context.getString(R.string.notification_live_update_thinking)
+    is GenerationPhase.Writing -> context.getString(R.string.notification_live_update_writing)
+    GenerationPhase.Waiting -> context.getString(R.string.notification_live_update_title)
+}
+
+private fun phoneWatchAction(context: Application, action: String): String = context.getString(when (action) {
+    "tap" -> R.string.chat_message_tool_phone_use_tap
+    "long_press" -> R.string.chat_message_tool_phone_use_long_press
+    "find" -> R.string.chat_message_tool_phone_use_find
+    "observe" -> R.string.chat_message_tool_phone_use_observe
+    "screenshot" -> R.string.chat_message_tool_phone_use_screenshot
+    "swipe", "scroll" -> R.string.chat_message_tool_phone_use_swipe
+    "type" -> R.string.chat_message_tool_phone_use_type
+    "open_app" -> R.string.chat_message_tool_phone_use_open_app
+    "list_apps" -> R.string.chat_message_tool_phone_use_list_apps
+    else -> R.string.assistant_page_local_tools_phone_use_title
+})
+
+internal fun FloatingChatUiState.ownsControls(current: FloatingChatUiState?, target: Uuid?): Boolean =
+    conversationId == target && current?.conversationId == target && phoneReply != null &&
+        current.phoneReply == phoneReply && phoneJob != null && current.phoneJob === phoneJob && current.generating
+
+// Keep unsent drafts in the background window only, including temporarily interrupted phone panels.
+internal class FloatingDraft {
+    private val drafts = mutableMapOf<Uuid, androidx.compose.runtime.MutableState<String>>()
+    private val empty = mutableStateOf("")
+
+    fun forChat(id: Uuid?, retained: Set<Uuid> = emptySet()): androidx.compose.runtime.MutableState<String> {
+        if (id == null) {
+            drafts.clear()
+            return empty
+        }
+        drafts.keys.removeAll { it != id && it !in retained }
+        return drafts.getOrPut(id) { mutableStateOf("") }
+    }
 }

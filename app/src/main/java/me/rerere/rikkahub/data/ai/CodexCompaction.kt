@@ -13,6 +13,32 @@ import java.util.Locale
  * 参考: codex-rs/core/src/compact.rs, codex-rs/utils/string/src/truncate.rs
  */
 object CodexCompaction {
+    internal const val MISSING_FORK_FILE = "_missingForkFile"
+    internal const val MISSING_LABEL = "[原附件已缺失]"
+
+    // A placeholder belongs to the UI, not to the user's verbatim ledger. Preserve the
+    // original line separator even for a missing item between two real text parts.
+    private fun realText(part: me.rerere.ai.ui.UIMessagePart): String? {
+        val text = part as? me.rerere.ai.ui.UIMessagePart.Text ?: return null
+        if (text.text == MISSING_LABEL &&
+            text.metadata?.get(MISSING_FORK_FILE) == kotlinx.serialization.json.JsonPrimitive(true)) return null
+        return text.text
+    }
+
+    internal fun userWords(message: UIMessage): String =
+        message.parts.joinToString("\n") { realText(it).orEmpty() }.trim()
+
+    // v1099: do not trim indentation or a final newline from typed text. Drop only
+    // separators for leading/trailing non-text parts; keep internal part boundaries.
+    internal fun forkUserWords(message: UIMessage): String? {
+        val parts = message.parts
+        val first = parts.indexOfFirst { realText(it) != null }
+        if (first < 0) return null
+        val last = parts.indexOfLast { realText(it) != null }
+        val words = if (first == last) realText(parts[first])!! else
+            parts.subList(first, last + 1).joinToString("\n") { realText(it).orEmpty() }
+        return words.takeUnless { it.isBlank() || isSummaryMessage(it.trimStart()) }
+    }
 
     /** Codex approx_token_count: UTF-8 字节数 / 4, 向上取整。 */
     fun approxTokenCount(text: String): Int {
@@ -50,7 +76,7 @@ object CodexCompaction {
     ): List<String> {
         val userTexts = messages
             .filter { it.role == MessageRole.USER }
-            .map { it.toText().trim() }
+            .map { userWords(it) }
             .filter { it.isNotBlank() && !isSummaryMessage(it) }
         val selected = mutableListOf<String>()
         var remaining = maxTokens

@@ -28,6 +28,15 @@ internal fun mergeVerifiedGeminiWebLogin(
     }
 }
 
+// v1090: A model save, refresh or delayed edit can race an account switch. Treat both login
+// fields as one pair on change; use the new archive exclusively from the live settings.
+internal fun mergeGeminiForm(draft: ProviderSetting.GeminiWeb, previous: ProviderSetting.GeminiWeb,
+    latest: ProviderSetting.GeminiWeb): ProviderSetting.GeminiWeb {
+    val rebased=rebaseGeminiWebLoginDraft(draft,previous,latest)
+    // Only WebAccounts may commit authentication, not a generic settings or model save.
+    return rebased.copy(cookie=latest.cookie,userAgent=latest.userAgent,localLogins=latest.localLogins)
+}
+
 /** v1051：合并登录回写时保留配置页未提交的编辑，干净字段跟随最新持久设置。 */
 internal fun rebaseGeminiWebLoginDraft(
     draft: ProviderSetting.GeminiWeb,
@@ -35,16 +44,19 @@ internal fun rebaseGeminiWebLoginDraft(
     latest: ProviderSetting.GeminiWeb,
 ): ProviderSetting.GeminiWeb {
     if (draft.id != latest.id || previous.id != latest.id) return latest
+    val switched = previous.localLogins!=latest.localLogins &&
+        (previous.cookie!=latest.cookie || previous.userAgent!=latest.userAgent)
     return latest.copy(
         enabled = if (draft.enabled != previous.enabled) draft.enabled else latest.enabled,
         name = if (draft.name != previous.name) draft.name else latest.name,
         models = if (draft.models != previous.models) draft.models else latest.models,
         customHeaders = if (draft.customHeaders != previous.customHeaders) draft.customHeaders else latest.customHeaders,
-        cookie = if (draft.cookie != previous.cookie) draft.cookie else latest.cookie,
+        cookie = if (!switched && draft.cookie != previous.cookie) draft.cookie else latest.cookie,
         buildLabel = if (draft.buildLabel != previous.buildLabel) draft.buildLabel else latest.buildLabel,
-        userAgent = if (draft.userAgent != previous.userAgent) draft.userAgent else latest.userAgent,
+        userAgent = if (!switched && draft.userAgent != previous.userAgent) draft.userAgent else latest.userAgent,
         useNewWebRequest = if (draft.useNewWebRequest != previous.useNewWebRequest) {
             draft.useNewWebRequest
         } else latest.useNewWebRequest,
+        enableWebTools = if (draft.enableWebTools != previous.enableWebTools) draft.enableWebTools else latest.enableWebTools,
     )
 }

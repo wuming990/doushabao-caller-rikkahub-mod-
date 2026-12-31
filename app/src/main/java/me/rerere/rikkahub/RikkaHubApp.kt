@@ -1,5 +1,6 @@
 package me.rerere.rikkahub
 
+import me.rerere.workspace.deleteRecursivelyNoFollow
 import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.ui.hooks.readStringPreference
@@ -207,7 +208,7 @@ class RikkaHubApp : Application() {
         get<AppScope>().launch(Dispatchers.IO) {
             val dir = appTempFolder
             if (dir.exists()) {
-                dir.deleteRecursively()
+                dir.deleteRecursivelyNoFollow()
             }
         }
     }
@@ -216,7 +217,7 @@ class RikkaHubApp : Application() {
         get<AppScope>().launch(Dispatchers.IO) {
             runCatching {
                 val dir = File(filesDir, FileFolders.TOOL_OUTPUTS)
-                if (!dir.exists()) return@runCatching
+                if (!java.nio.file.Files.isDirectory(dir.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) return@runCatching
                 // v1017：旧写法是开机把整个目录 deleteRecursively 掉。后果是真的会发生的：
                 // 历史消息里写着「用 shell 读 /tool_outputs/xxx.txt」，App 被系统杀过一次
                 // 再打开，那条路径就成了死链 —— 本地工作区也一样中招（官方也没管这点）。

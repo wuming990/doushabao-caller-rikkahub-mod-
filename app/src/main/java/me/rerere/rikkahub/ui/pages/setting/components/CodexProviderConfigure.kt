@@ -75,10 +75,14 @@ fun CodexProviderConfigure(
     LaunchedEffect(oauthStatus) {
         when (val status = oauthStatus) {
             is CodexOAuthStatus.Success -> {
+                val providerForFetch = latestProvider
                 runCatching {
-                    providerManager.getProviderByType(provider).listModels(provider)
+                    providerManager.getProviderByType(providerForFetch).listModels(providerForFetch)
                 }.onSuccess { models ->
-                    onEdit(provider.copy(models = mergeCodexModels(provider.models, models)))
+                    val currentProvider = latestProvider
+                    if (currentProvider.id == providerForFetch.id) {
+                        latestOnEdit(currentProvider.copy(models = mergeCodexModels(currentProvider.models, models)))
+                    }
                 }
                 toaster.show(
                     context.getString(R.string.codex_oauth_success),
@@ -205,6 +209,17 @@ fun CodexProviderConfigure(
 
         AccountCacheToggle(cacheMode, repository.cacheRoute::setEnabled)
 
+        CodexTrafficToggle(
+            title = stringResource(R.string.codex_upload_compression),
+            checked = provider.uploadCompression,
+            onCheckedChange = { latestOnEdit(latestProvider.copy(uploadCompression = it)) },
+        )
+        CodexTrafficToggle(
+            title = stringResource(R.string.codex_incremental_transfer),
+            checked = provider.incrementalTransfer,
+            onCheckedChange = { latestOnEdit(latestProvider.copy(incrementalTransfer = it)) },
+        )
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -282,8 +297,9 @@ fun CodexProviderConfigure(
                         scope.launch {
                             if (repository.accounts.value.count { it.id == account.id } != 1) return@launch
                             repository.delete(account.id)
-                            if (repository.accounts.value.isEmpty() && provider.enabled) {
-                                onEdit(provider.copy(enabled = false))
+                            val current = latestProvider
+                            if (current.id == provider.id && repository.accounts.value.isEmpty() && current.enabled) {
+                                latestOnEdit(current.copy(enabled = false))
                             }
                         }
                     },
@@ -306,6 +322,26 @@ internal fun mergeCodexModels(existing: List<Model>, refreshed: List<Model>): Li
     }
     val existingModelIds = existing.mapTo(mutableSetOf(), Model::modelId)
     return merged + refreshed.filterNot { it.modelId in existingModelIds }
+}
+
+@Composable
+private fun CodexTrafficToggle(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.titleMedium,
+        )
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
 }
 
 @Composable

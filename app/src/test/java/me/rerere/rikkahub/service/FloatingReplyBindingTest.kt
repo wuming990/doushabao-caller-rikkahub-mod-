@@ -258,7 +258,7 @@ class FloatingReplyBindingTest {
                     toolCallId = "tool-1",
                     toolName = "shell",
                     input = "{}",
-                    approvalState = ToolApprovalState.Pending,
+                    approvalState = ToolApprovalState.Pending(),
                 )
             ),
         )

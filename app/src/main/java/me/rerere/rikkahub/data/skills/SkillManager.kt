@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.skills
 
+import me.rerere.workspace.deleteRecursivelyNoFollow
 import android.content.Context
 import android.util.Log
 import java.io.File
@@ -106,10 +107,12 @@ class SkillManager(
     }
 
     suspend fun deleteSkill(name: String): Boolean = withContext(Dispatchers.IO) {
-        val skillDir = resolveSkillDir(name) ?: return@withContext false
-        // 目录不存在时 deleteRecursively 也返回 true，需提前拦截，避免误清理内置技能的启用状态
+        resolveSkillDir(name) ?: return@withContext false
+        if (java.nio.file.Files.isSymbolicLink(getSkillsDir().toPath())) return@withContext false
+        val skillDir = File(getSkillsDir(), name)
+        // 目录不存在时 deleteRecursivelyNoFollow 也返回 true，需提前拦截，避免误清理内置技能的启用状态
         if (!skillDir.exists()) return@withContext false
-        val deleted = skillDir.deleteRecursively()
+        val deleted = skillDir.deleteRecursivelyNoFollow()
         // 删除的是覆盖内置技能的同名用户技能时，内置技能会重新生效，保留启用状态
         if (deleted && listBuiltinSkills().none { it.name == name }) {
             settingsStore.update { settings ->
@@ -155,12 +158,11 @@ class SkillManager(
     fun getSkillDir(skillName: String): File? = resolveSkillDir(skillName)
 
     fun saveSkillFile(skillName: String, relativePath: String, content: String): Boolean {
-        val skillDir = resolveSkillDir(skillName) ?: return false
-        val target = SkillPaths.resolveSkillFile(skillDir, relativePath) ?: return false
+        val target = mutableSkillFile(skillName, relativePath) ?: return false
         val parent = target.parentFile ?: return false
         // 先写同目录临时文件再 rename 覆盖，避免写到一半失败时损坏原文件；
         // IO 异常（如 mkdirs 失败导致 FileNotFoundException）转为返回 false，不向调用方抛出
-        val tempFile = parent.resolve(".${target.name}.tmp")
+        val tempFile = parent.resolve(".${target.name}.${java.util.UUID.randomUUID()}.tmp")
         return try {
             if (!parent.exists() && !parent.mkdirs()) return false
             tempFile.writeText(content)
@@ -175,7 +177,10 @@ class SkillManager(
 
     fun saveSkillFileBytesAtomically(skillName: String, files: Map<String, ByteArray>): Boolean {
         val skillsDir = getSkillsDir()
-        val targetDir = resolveSkillDir(skillName) ?: return false
+        resolveSkillDir(skillName) ?: return false
+        if (java.nio.file.Files.isSymbolicLink(skillsDir.toPath())) return false
+        val targetDir = File(skillsDir, skillName)
+        if (java.nio.file.Files.isSymbolicLink(targetDir.toPath())) return false
         val stagingDir = createTempSkillDir(skillsDir, skillName, "staging") ?: return false
         var backupDir: File? = null
 
@@ -200,7 +205,7 @@ class SkillManager(
                 return false
             }
 
-            backupDir?.deleteRecursively()
+            backupDir?.deleteRecursivelyNoFollow()
             return true
         } catch (e: Exception) {
             Log.w(TAG, "saveSkillFilesAtomically: Failed to save $skillName", e)
@@ -210,17 +215,25 @@ class SkillManager(
             return false
         } finally {
             if (stagingDir.exists()) {
-                stagingDir.deleteRecursively()
+                stagingDir.deleteRecursivelyNoFollow()
             }
             if (backupDir?.exists() == true && targetDir.exists()) {
-                backupDir.deleteRecursively()
+                backupDir.deleteRecursivelyNoFollow()
             }
         }
     }
 
+    private fun mutableSkillFile(skillName: String, relativePath: String): File? {
+        val dir = resolveSkillDir(skillName) ?: return null
+        val root = getSkillsDir()
+        if (java.nio.file.Files.isSymbolicLink(root.toPath()) || java.nio.file.Files.isSymbolicLink(File(root,skillName).toPath())) return null
+        SkillPaths.resolveSkillFile(dir, relativePath) ?: return null
+        if (relativePath.startsWith('/')) return null
+        return runCatching { me.rerere.workspace.workspaceMutationEntry(dir,relativePath) }.getOrNull()
+    }
+
     fun deleteSkillFile(skillName: String, relativePath: String): Boolean {
-        val skillDir = resolveSkillDir(skillName) ?: return false
-        val target = SkillPaths.resolveSkillFile(skillDir, relativePath) ?: return false
+        val target = mutableSkillFile(skillName, relativePath) ?: return false
         return target.delete()
     }
 

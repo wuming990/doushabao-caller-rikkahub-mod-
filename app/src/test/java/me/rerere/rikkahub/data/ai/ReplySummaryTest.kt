@@ -35,7 +35,7 @@ class ReplySummaryTest {
     }
     @Test fun summaryUsesOneFreshRequestWithoutToolsAndNoConversationPrefix() {
         val source = msg.replySummarySource(false)
-        val request=replySummaryRequest(source,"保留文件名")
+        val request=replySummaryRequest(source,"保留文件名", Settings().replySummaryPrompt(false))
         assertEquals(1,request.size);assertTrue(request.single().toText().endsWith(source))
         assertTrue(request.single().toText().contains("保留文件名"))
         val target = SummarySelection().target(ReasoningLevel.HIGH, useFixed = false)
@@ -56,7 +56,7 @@ class ReplySummaryTest {
 
         fun target(level: ReasoningLevel?, useFixed: Boolean): ReplySummaryTarget {
             val config = level?.let { ConversationConfig(chatModelId = chat.id, reasoningLevel = it) }
-            return checkNotNull(settings.replySummaryTarget(conversation.copy(config = config), useFixed))
+            return checkNotNull(settings.replySummaryTarget(conversation.copy(config = config), useFixed, includeBody = false))
         }
     }
 
@@ -90,7 +90,7 @@ class ReplySummaryTest {
     }
 
     @Test fun emptySourceCannotTriggerASummaryCall() {
-        assertTrue(runCatching { replySummaryRequest("  ","something") }.isFailure)
+        assertTrue(runCatching { replySummaryRequest("  ","something", Settings().replySummaryPrompt(false)) }.isFailure)
     }
     @Test fun cancellationDoesNotBringBackAnOldPreviewOrRepeatARequest() = kotlinx.coroutines.runBlocking {
         val work=ReplyDrafts(this);val id=kotlin.uuid.Uuid.random();val node=kotlin.uuid.Uuid.random()

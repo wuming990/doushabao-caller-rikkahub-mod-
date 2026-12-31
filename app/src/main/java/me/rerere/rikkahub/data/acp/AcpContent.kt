@@ -59,6 +59,7 @@ internal fun acpMedia(part: UIMessagePart, roots: List<File>): JsonObject? {
         is UIMessagePart.Image -> part.url
         is UIMessagePart.Audio -> part.url
         is UIMessagePart.Video -> {
+            if (part.metadata?.containsKey("geminiWebVideoOwner") == true) return acpText("[Gemini 网页版视频，未附原片]")
             check(part.metadata?.containsKey("codexVideoOwner") != true) { "这段视频专属于原 Codex 通道，请在 ACP 重新选择视频" }
             part.url
         }

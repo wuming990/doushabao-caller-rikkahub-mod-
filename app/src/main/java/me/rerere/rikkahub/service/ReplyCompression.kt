@@ -73,6 +73,15 @@ internal fun UIMessage.createBrief(
     return ReplyBrief(briefOrigin(), Uuid.random().toString(), note.trim(), replaceBody, enabled, automatic, modelName, summaryUsage)
 }
 
+// A missing attachment is replaced with text, so the part fingerprint changes. Carry a
+// verified selection (even when disabled), never revive a summary invalidated by edits.
+internal fun UIMessage.rebindForkBrief(original: UIMessage): UIMessage {
+    val brief = original.replyBrief ?: return this
+    return if (brief.origin == original.briefOrigin()) copy(replyBrief = brief.copy(
+        origin = briefOrigin(), revision = Uuid.random().toString(), unmeasuredTokens = 0, estimateScope = null,
+    )) else copy(replyBrief = null)
+}
+
 internal fun UIMessage.isBriefActive(): Boolean {
     val b = replyBrief ?: return false
     return b.enabled && canBrief() && (!b.replaceBody || b.note.isNotBlank()) && b.origin == briefOrigin()

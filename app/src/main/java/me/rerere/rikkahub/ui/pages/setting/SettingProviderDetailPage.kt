@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.pages.setting
 import me.rerere.rikkahub.data.gemini.geminiWebPickerLabel
 import me.rerere.rikkahub.data.gemini.loadGeminiWebModelsForUi
 import me.rerere.rikkahub.data.gemini.rebaseGeminiWebLoginDraft
+import me.rerere.rikkahub.data.gemini.mergeGeminiForm
 import androidx.compose.runtime.LaunchedEffect
 
 import androidx.annotation.StringRes
@@ -197,7 +198,11 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
             latest.copy(
                 providers = latest.providers.map {
                     if (newProvider.id == it.id) {
-                        newProvider.preserveCredential(it)
+                        if (provider is ProviderSetting.GeminiWeb && newProvider is ProviderSetting.GeminiWeb &&
+                            it is ProviderSetting.GeminiWeb) {
+                            // v1090: saving a stale model form must not roll back an account switch.
+                            mergeGeminiForm(newProvider, provider, it)
+                        } else newProvider.preserveCredential(it)
                     } else {
                         it
                     }
@@ -321,6 +326,11 @@ private fun SettingProviderConfigPage(
     }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showTestDialog by remember { mutableStateOf(false) }
+    val saveScope=rememberCoroutineScope()
+    val loginStore=if(provider is ProviderSetting.GeminiWeb) koinInject<me.rerere.rikkahub.data.gemini.WebAccounts>() else null
+    val webManager=if(provider is ProviderSetting.GeminiWeb) koinInject<ProviderManager>() else null
+    val toast=LocalToaster.current
+    var savingLogin by remember { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(true) }
     val scrollState = rememberScrollState()
 
@@ -344,6 +354,7 @@ private fun SettingProviderConfigPage(
         ) {
             ProviderConfigure(
                 provider = internalProvider,
+                savedWeb = provider as? ProviderSetting.GeminiWeb,
                 onVerifiedGeminiLogin = onVerifiedGeminiLogin,
                 accountPageScrollState = scrollState,
                 onEdit = {
@@ -402,9 +413,28 @@ private fun SettingProviderConfigPage(
                 },
             ) {
                 Button(
+                    enabled = !savingLogin,
                     onClick = {
-                        val providerToSave: ProviderSetting = internalProvider
-                        onEdit(providerToSave.copyProvider(name = providerToSave.name.trim()))
+                        val form = internalProvider.copyProvider(name = internalProvider.name.trim())
+                        if (form is ProviderSetting.GeminiWeb && provider is ProviderSetting.GeminiWeb &&
+                            (form.cookie!=provider.cookie || form.userAgent!=provider.userAgent)) {
+                            // v1090: keep manual paste/save, but do not commit a blank or unverified pair.
+                            if (form.cookie.isBlank()) {
+                                toast.show("要移除登录，请使用对应账号的移除按钮",type=ToastType.Error)
+                            } else {
+                                savingLogin=true
+                                saveScope.launch {
+                                    try {
+                                        val service=webManager?.getProviderByType(form) as? me.rerere.rikkahub.data.gemini.GeminiWebProvider
+                                        val email = checkNotNull(service).verifyLoginHome(form)
+                                        val saved=checkNotNull(loginStore).verified(provider,form,switching=true,email=email)
+                                        onEdit(form.copy(cookie=saved.cookie,userAgent=saved.userAgent,localLogins=saved.localLogins))
+                                    } catch(cancel:CancellationException) { throw cancel }
+                                    catch(_:Exception) { toast.show("登录未保存，请核实当前账号",type=ToastType.Error) }
+                                    finally { savingLogin=false }
+                                }
+                            }
+                        } else onEdit(form)
                     }
                 ) {
                     Row(
@@ -510,7 +540,10 @@ private fun ModelList(
     // 编辑模型不再重复请求远端清单；并新增 refreshCount 支撑「手动刷新可用模型列表」。
     // ⚠️ 我们的失败重试键 webRetryKey 保留不动（V1031AntigravityCatalogTest 钉着它，
     // 也不许把两条路合成一条来改测试凑绿）：两个键都写进 produceState 的 key 里，各自都真能驱动重取。
-    val listKey = remember(providerSetting) { providerSetting.copyProvider(models = emptyList()) }
+    val listKey = remember(providerSetting) {
+        val key = providerSetting.copyProvider(models = emptyList())
+        if (key is ProviderSetting.GeminiWeb) key.copy(localLogins = "") else key
+    }
     var refreshCount by remember { mutableIntStateOf(0) }
     val remoteModels by produceState(RemoteModels(), listKey, webRetryKey, refreshCount) {
         value = value.copy(loading = true, error = null)

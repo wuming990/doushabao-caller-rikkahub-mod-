@@ -1,0 +1,5 @@
+<resources>
+    <string name="sandbox_usage_title">允许按需使用云沙箱？</string>
+    <string name="sandbox_usage_detail">保存不会启动沙箱。你或助手访问文件、执行命令时，%1$s 可自动创建、唤醒或重建沙箱，服务商可能收费。闲置 %2$d 分钟后暂停或终止。</string>
+    <string name="sandbox_allow_and_save">允许并保存</string>
+</resources>

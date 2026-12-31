@@ -27,7 +27,10 @@ internal class InteractionsStreamDecoder(
     private val steps = linkedMapOf<Int, StepState>()
     private var interactionId: String? = null
     private var model: String? = null
+
+    // 只取自 interaction.completed，连接提前断开时保持为空，调用方据此判断回复是否完整
     private var status: String? = null
+    // 进行中的状态只用于子代理的 EOF 诊断，不作为结束原因。
     private var confirmedStatus: String? = null
     private var closedFunctionCall = false
     private var finished = false
@@ -51,6 +54,7 @@ internal class InteractionsStreamDecoder(
             "interaction.completed" -> {
                 val interaction = payload["interaction"]?.jsonObjectOrNull
                 captureInteraction(interaction)
+                status = interaction?.stringOrNull("status") ?: "completed"
                 DecodeResult(
                     chunks = buildList {
                         parseInteractionsUsage(interaction?.get("usage")?.jsonObjectOrNull)?.let {
@@ -68,12 +72,11 @@ internal class InteractionsStreamDecoder(
             }
 
             else -> {
-                // interaction.status_update 等状态事件；未知事件按文档要求直接跳过
+                // interaction.status_update 只是进行中的状态，不能当成结束原因；未知事件按文档要求直接跳过
                 if (eventType == "interaction.status_update") {
                     (payload["interaction"]?.jsonObjectOrNull?.stringOrNull("status") ?: payload.stringOrNull("status"))
                         ?.let { confirmedStatus = it }
                 }
-                payload.stringOrNull("status")?.let { status = it }
                 DecodeResult()
             }
         }
@@ -85,7 +88,7 @@ internal class InteractionsStreamDecoder(
         if (interaction == null) return
         interaction.stringOrNull("id")?.let { interactionId = it }
         interaction.stringOrNull("model")?.let { model = it }
-        interaction.stringOrNull("status")?.let { status = it; confirmedStatus = it }
+        interaction.stringOrNull("status")?.let { confirmedStatus = it }
     }
 
     private fun startStep(payload: JsonObject): List<StreamChunk> {

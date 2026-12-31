@@ -20,6 +20,7 @@ import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import me.rerere.ai.core.ReasoningLevel
+import me.rerere.rikkahub.data.ai.ReplyPromptPart
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -54,6 +55,86 @@ class SettingsStoreTest {
     }
 
     private suspend fun reopened(): Settings = open().store.awaitLoaded()
+
+    @Test
+    fun `first prompt save must not roll back an assistant switch committed while writing`() = runBlocking {
+        val instance = open()
+        val store = instance.store
+        val old = store.awaitLoaded()
+        val otherId = old.assistants.first { it.id != old.assistantId }.id
+        val release = CompletableDeferred<Unit>()
+        instance.disk.writeGate = release
+        val save = launch { store.saveReplyPrompt(ReplyPromptPart.COMMON, "保留最新状态") }
+        instance.disk.writeStarted.await()
+        // A concurrent assistant switch finishes its own disk transaction before this write.
+        instance.disk.writeGate = null
+        try {
+            store.updateAssistant(otherId)
+        } finally {
+            release.complete(Unit)
+        }
+        save.join()
+        assertEquals(otherId, store.settingsFlow.value.assistantId)
+        val persisted = reopened()
+        assertEquals(otherId, persisted.assistantId)
+        assertEquals("保留最新状态", persisted.replySummaryCommon)
+    }
+
+    @Test
+    fun `a failed prompt write is not made active or saved by the next unrelated edit`() = runBlocking {
+        val instance = open()
+        val store = instance.store
+        val part = ReplyPromptPart.COMMON
+        store.saveReplyPrompt(part, "已保存规则")
+        instance.disk.failOnce = true
+        val failed = runCatching { store.saveReplyPrompt(part, "失败的草稿") }
+        assertEquals(true, failed.exceptionOrNull() is java.io.IOException)
+        assertEquals("已保存规则", part.text(store.settingsFlow.value))
+        store.update { it.copy(titlePrompt = "new title") }
+        assertEquals("已保存规则", part.text(reopened()))
+    }
+
+    @Test
+    fun `other changes during a slow save survive and prompt is published only when written`() = runBlocking {
+        val instance = open()
+        val store = instance.store
+        val part = ReplyPromptPart.BODY
+        store.awaitLoaded()
+        val before = part.text(store.settingsFlow.value)
+        val gate = CompletableDeferred<Unit>()
+        instance.disk.writeGate = gate
+        val save = launch(start = CoroutineStart.UNDISPATCHED) { store.saveReplyPrompt(part, "新正文指令") }
+        instance.disk.writeStarted.await()
+        val whileWriting = part.text(store.settingsFlow.value)
+        val other = launch(start = CoroutineStart.UNDISPATCHED) { store.update { it.copy(titlePrompt="other value") } }
+        gate.complete(Unit)
+        save.join(); other.join()
+        assertEquals(before, whileWriting)
+        val written = reopened()
+        assertEquals("新正文指令", part.text(written))
+        assertEquals("other value", written.titlePrompt)
+    }
+
+    @Test
+    fun `single reply rules survive disk restart and resetting just one part`() = runBlocking {
+        val store = open().store
+        val before = store.awaitLoaded()
+        store.saveReplyPrompt(ReplyPromptPart.COMMON, "保留错误码\n保留版本号")
+        store.saveReplyPrompt(ReplyPromptPart.TOOLS, "仅工具")
+        store.saveReplyPrompt(ReplyPromptPart.BODY, "含正文")
+        store.update { it.copy(titlePrompt = "独立标题") }
+        val read = reopened()
+        assertEquals("保留错误码\n保留版本号", read.replySummaryCommon)
+        assertEquals("仅工具", read.replySummaryTools)
+        assertEquals("含正文", read.replySummaryBody)
+        assertEquals(before.compressPrompt, read.compressPrompt)
+        checkNotNull(opened).store.saveReplyPrompt(ReplyPromptPart.TOOLS, ReplyPromptPart.TOOLS.defaultText)
+        val reset = reopened()
+        assertEquals("", reset.replySummaryTools)
+        assertEquals(read.replySummaryCommon, reset.replySummaryCommon)
+        assertEquals(read.replySummaryBody, reset.replySummaryBody)
+        assertEquals("独立标题", reset.titlePrompt)
+    }
 
     @Test
     fun `subagent reasoning is independent and survives real disk reload`() = runBlocking {
@@ -246,6 +327,8 @@ private class GatedDataStore(
     private val loadGate: CompletableDeferred<Unit>?,
 ) : DataStore<Preferences> {
     val writes = AtomicInteger()
+    val writeStarted = CompletableDeferred<Unit>()
+    @Volatile var failOnce: Boolean = false
 
     @Volatile
     var writeGate: CompletableDeferred<Unit>? = null
@@ -260,7 +343,13 @@ private class GatedDataStore(
 
     override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
         writes.incrementAndGet()
-        writeGate?.await()
+        val gate = writeGate
+        writeStarted.complete(Unit)
+        if (failOnce) {
+            failOnce = false
+            throw java.io.IOException("simulated storage failure")
+        }
+        gate?.await()
         delay(writeDelayMillis)
         return delegate.updateData(transform)
     }

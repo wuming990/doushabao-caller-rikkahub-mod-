@@ -65,18 +65,18 @@ import me.rerere.ai.util.withKeyRetry
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomBody
-import me.rerere.ai.util.sanitizeForGeminiSchema
-import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.mergeCustomHeaders
+import me.rerere.ai.util.sanitizeForGeminiSchema
+import me.rerere.ai.util.sseFailure
+import me.rerere.ai.util.toHttpException
+import me.rerere.ai.util.toJsonRequestBody
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonPrimitiveOrNull
 import me.rerere.common.http.sse.newEventSource
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
@@ -248,9 +248,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 request = Request.Builder()
                     .url(url)
                     .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
-                    .post(
-                        json.encodeToString(requestBody).toRequestBody("application/json".toMediaType())
-                    )
+                    .post(requestBody.toJsonRequestBody())
                     .configureReferHeaders(providerSetting.baseUrl)
                     .build(),
                 apiKeyOverride = key,
@@ -258,7 +256,8 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
 
             val response = client.newCall(request).await()
             if (!response.isSuccessful) {
-                throw Exception("Failed to get response: ${response.code} ${response.body?.string()}")
+                val body = response.body.string()
+                throw response.toHttpException(body, "Failed to get response: ${response.code} $body")
             }
 
             val bodyStr = response.body?.string() ?: ""
@@ -307,9 +306,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         val baseRequest = Request.Builder()
             .url(url)
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
-            .post(
-                json.encodeToString(requestBody).toRequestBody("application/json".toMediaType())
-            )
+            .post(requestBody.toJsonRequestBody())
             .configureReferHeaders(providerSetting.baseUrl)
             .build()
 
@@ -385,31 +382,8 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     return
                 }
 
-                var exception = t
-
                 Log.w(TAG, "Google stream failed (status=${response?.code}, cause=${t?.javaClass?.simpleName})")
-
-                try {
-                    if (t == null && response != null) {
-                        val bodyStr = response.body.stringSafe()
-                        if (!bodyStr.isNullOrEmpty()) {
-                            val bodyElement = json.parseToJsonElement(bodyStr)
-                            if (bodyElement is JsonObject) {
-                                exception = Exception(
-                                    bodyElement["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
-                                        ?: "unknown"
-                                )
-                            }
-                        } else {
-                            exception = Exception("Unknown error: ${response.code}")
-                        }
-                    }
-                } catch (e: Throwable) {
-                    Log.w(TAG, "Failed to parse Google stream error (status=${response?.code}, cause=${e.javaClass.simpleName})")
-                    exception = e
-                } finally {
-                    close(exception ?: Exception("Stream failed"))
-                }
+                close(sseFailure(t, response))
             }
 
             override fun onClosed(eventSource: EventSource) {
@@ -581,6 +555,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                                         key = "parameters",
                                         element = json.encodeToJsonElement(tool.parameters())
                                             .sanitizeForGeminiSchema()
+                                            .toGoogleToolSchema()
                                     )
                                 })
                             }
@@ -944,7 +919,9 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
 
         is UIMessagePart.Video -> {
             // v1067: a Codex video-only history node must not yield an empty Google user turn.
-            if (metadata?.containsKey("codexVideoOwner") == true) buildJsonObject {
+            if (metadata?.containsKey("geminiWebVideoOwner") == true) buildJsonObject {
+                put("text", "[Gemini 网页版视频，本渠道未附原片]")
+            } else if (metadata?.containsKey("codexVideoOwner") == true) buildJsonObject {
                 put("text", "[Codex 视频仅保存在本机，本渠道未附原片]")
             } else encodeBase64(false).getOrNull()?.let { base64Data ->
                 buildJsonObject {

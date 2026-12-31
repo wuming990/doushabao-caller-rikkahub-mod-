@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="codex_upload_compression">上傳無損壓縮</string>
+    <string name="codex_incremental_transfer">增量傳輸</string>
+</resources>

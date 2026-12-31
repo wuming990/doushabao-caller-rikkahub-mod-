@@ -44,6 +44,7 @@ class CodexVideoTest {
         var duration = 95500L
         var hasSound = true
         var fail = false
+        var failRead = false
         var cancel = false
         var gap = false
         var huge = 0
@@ -55,6 +56,7 @@ class CodexVideoTest {
         }
         override suspend fun read(url: String, slice: VideoSlice): List<UIMessagePart> {
             reads.add(url to slice)
+            if (failRead) error("private/path/must-not-appear")
             return buildList {
                 for (t in slice.frames) {
                     add(UIMessagePart.Text("${t}ms")); add(UIMessagePart.Image("data:image/jpeg;base64,/9j/2Q=="))
@@ -288,6 +290,118 @@ class CodexVideoTest {
         val reply=UIMessage(role=MessageRole.ASSISTANT,parts=calls)
         val media=s.prepare(listOf(first,reply)).last().getTools()
         assertEquals(5,media.count { t-> t.output.any {it is UIMessagePart.Audio} })
+    }
+    private data class EvictedClip(
+        val video: CodexVideoSession,
+        val history: List<UIMessage>,
+        val request: Pair<String, VideoSlice>,
+        val original: List<UIMessagePart>,
+    )
+
+    private suspend fun evictedClip(): EvictedClip {
+        val next = UIMessage.user("compare two ranges")
+        val history = listOf(first,next)
+        val video = session(first,next)
+        video.prepare(history) // Reference only, so the reader sees no overview.
+        // Each encoded WAV alone is just over half the budget. B must release delivered A.
+        reader.huge = (videoReadBudget() / 8 * 3).toInt() + 1
+        val id = videoId(first,0)
+        val a = result(video,buildJsonObject {
+            args(id,1.25,4.75,frames=2).forEach { (k,v) -> put(k,v) }
+            put("detail","high"); put("merge_similar",true)
+            putJsonArray("crop") { add(0.5); add(0); add(1); add(0.5) }
+        })
+        val request = reader.reads.single()
+        val reply = UIMessage(role=MessageRole.ASSISTANT,parts=listOf(a))
+        val original = video.prepare(history+reply).last().getTools().single().output
+        assertEquals(a.output.single(),original.first())
+        assertEquals(2,original.count { it is UIMessagePart.Image })
+        assertTrue(original.filterIsInstance<UIMessagePart.Audio>().single().url.length > videoReadBudget()/2)
+        assertFalse(video.awaitingDelivery())
+        val b = result(video,args(id,70.0,71.0,frames=1)).copy(toolCallId="c2")
+        assertTrue(video.awaitingDelivery())
+        assertEquals(2,reader.reads.size)
+        reader.reads.clear()
+        return EvictedClip(video,history+reply.copy(parts=listOf(a,b)),request,original)
+    }
+
+    private suspend fun EvictedClip.deliverB(window: List<UIMessage> = history): List<UIMessagePart> {
+        video.beforeWindow(history)
+        val tools = video.prepare(window).last().getTools()
+        assertEquals(2,tools.size)
+        val b = tools.last().output
+        assertEquals(history.last().getTools().last().output.single(),b.first())
+        assertTrue(b.contains(UIMessagePart.Text("70000ms")))
+        assertEquals(1,b.count { it is UIMessagePart.Image })
+        assertTrue(b.filterIsInstance<UIMessagePart.Audio>().single().url.length > videoReadBudget()/2)
+        assertFalse(video.awaitingDelivery())
+        assertTrue(history.last().getTools().all { it.output.single() is UIMessagePart.Text })
+        assertFalse(history.toString().contains("base64,"))
+        return tools.first().output
+    }
+
+    private fun assertHistoryOnly(output: List<UIMessagePart>) {
+        val text = output.single() as UIMessagePart.Text
+        assertFalse(text.text.contains("private/path"))
+        assertFalse(text.text.contains("base64,"))
+    }
+
+    @Test fun `evicted delivered clip replays the exact slice receipt and media alongside the pending clip`() = runBlocking {
+        val clip = evictedClip()
+        val replay = clip.deliverB()
+        assertEquals(listOf(clip.request),reader.reads)
+        assertTrue("receipt, timestamps, frames and audio must match the first delivery",clip.original == replay)
+        val again = clip.video.prepare(clip.history).last().getTools()
+        assertTrue(clip.original == again.first().output)
+        assertTrue(again.last().output.any { it is UIMessagePart.Audio })
+        assertFalse(clip.history.toString().contains("base64,"))
+    }
+    @Test fun `failed reread of an evicted clip does not lose pending media or leak the error`() = runBlocking {
+        val clip = evictedClip()
+        reader.failRead = true
+        assertHistoryOnly(clip.deliverB())
+        assertEquals(listOf(clip.request),reader.reads)
+    }
+    @Test fun `evicted clip rejects different audio even with the same encoded length and summary`() = runBlocking {
+        val clip = evictedClip()
+        reader.huge++ // 3n+1 and 3n+2 bytes have equal Base64 lengths but different padding.
+        assertHistoryOnly(clip.deliverB())
+        assertEquals(listOf(clip.request),reader.reads)
+    }
+    @Test fun `over budget batch refuses another range instead of discarding the pending clip`() = runBlocking {
+        val clip = evictedClip()
+        val extra = result(clip.video,args(videoId(first,0),80.0,81.0))
+        val notice = extra.output.single() as UIMessagePart.Text
+        assertNull(notice.metadata?.get("codexVideoRead"))
+        assertTrue(clip.video.awaitingDelivery())
+        assertTrue(clip.original == clip.deliverB())
+    }
+    @Test fun `sliding window delivers only pending media and never rereads the evicted clip`() = runBlocking {
+        val clip = evictedClip()
+        assertHistoryOnly(clip.deliverB(clip.history.drop(1)))
+        assertTrue(reader.reads.isEmpty())
+    }
+    @Test fun `removing the source message invalidates both evicted and pending receipts`() = runBlocking {
+        val clip = evictedClip()
+        val removed = clip.history.drop(1)
+        clip.video.beforeWindow(removed)
+        val tools = clip.video.prepare(removed).last().getTools()
+        assertEquals(2,tools.size)
+        tools.forEach { assertHistoryOnly(it.output) }
+        assertFalse(clip.video.awaitingDelivery())
+        assertTrue(reader.reads.isEmpty())
+    }
+    @Test fun `new generation cannot restore evicted or delivered clips from persisted receipts`() = runBlocking {
+        val clip = evictedClip()
+        clip.deliverB()
+        reader.reads.clear()
+        val history = clip.history + UIMessage.user("another question")
+        val fresh = session(*history.toTypedArray())
+        fresh.beforeWindow(history)
+        val tools = fresh.prepare(history).flatMap { it.getTools() }
+        assertEquals(2,tools.size)
+        tools.forEach { assertHistoryOnly(it.output) }
+        assertTrue(reader.reads.isEmpty())
     }
     private class Wire(val events: List<String>) : AutoCloseable {
         val requests = CopyOnWriteArrayList<JsonObject>()

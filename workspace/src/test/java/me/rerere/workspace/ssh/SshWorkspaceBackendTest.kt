@@ -19,6 +19,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -27,6 +28,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -413,6 +415,30 @@ class SshWorkspaceBackendTest {
     }
 
     @Test
+    fun createDirectory() {
+        val backend = backend()
+
+        // 名字里的通配符按字面处理
+        val entry = backend.createDirectory(WorkspaceStorageArea.FILES, "data*")
+        assertEquals("data*", entry.path)
+        assertTrue(entry.isDirectory)
+        assertEquals("data*/sub", backend.createDirectory(WorkspaceStorageArea.FILES, "data*/sub").path)
+        assertTrue(File(remoteDir, "data*/sub").isDirectory)
+
+        val systemPath = "${remoteDir.path}/system".removePrefix("/")
+        assertEquals(systemPath, backend.createDirectory(WorkspaceStorageArea.LINUX, systemPath).path)
+
+        listOf("data*", "../outside").forEach { path ->
+            assertThrows(IllegalArgumentException::class.java) {
+                backend.createDirectory(WorkspaceStorageArea.FILES, path)
+            }
+        }
+        assertThrows(IOException::class.java) {
+            backend.createDirectory(WorkspaceStorageArea.FILES, "missing/sub")
+        }
+    }
+
+    @Test
     fun absolutePathsAndSystemArea() {
         val backend = backend()
         val path = "${remoteDir.path}/deep/dir/file.txt"
@@ -694,7 +720,7 @@ class SshWorkspaceBackendTest {
         val output = shell.inputStream.bufferedReader().readLines()
         assertEquals(listOf(remoteDir.path, "100 30 xterm-256color"), output)
         assertEquals(3, shell.waitFor())
-        assertFalse(shell.connectionLost)
+        assertNull(shell.lostReason)
         shell.close()
     }
 
@@ -728,7 +754,7 @@ class SshWorkspaceBackendTest {
         waiter.join(10_000)
         assertFalse(waiter.isAlive)
         assertEquals(null, exitCode.get())
-        assertTrue(shell.connectionLost)
+        assertEquals("Connection lost", shell.lostReason)
         shell.close()
     }
 

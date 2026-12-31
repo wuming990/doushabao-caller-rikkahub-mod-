@@ -1160,9 +1160,347 @@ class V1020GeminiWebProviderTest {
         return messageText(messages.last())
     }
 
+    // v1088: real request bodies intercepted locally; dummy media headers, no account or network.
+    @get:org.junit.Rule val mediaFiles = org.junit.rules.TemporaryFolder()
+    private val videoRoot by lazy { mediaFiles.newFolder("app", "upload") }
+    private val web by lazy { setting() }
+    private val videoBytes = "\u0000\u0000\u0000\u0018ftypisom\u0000\u0000\u0000\u0000isommp42\u0000\u0000\u0000\u0010mdatAUDIOVID".toByteArray()
+    private fun localVideo(file: String = "private-name.mp4", bytes: ByteArray = videoBytes): UIMessagePart.Video {
+        val f = videoRoot.resolve(file).apply { writeBytes(bytes) }
+        return UIMessagePart.Video(f.toURI().toString(), kotlinx.serialization.json.buildJsonObject {
+            put("geminiWebVideoOwner", JsonPrimitive(testWebRoute(web)))
+            put("webVideoDigest", JsonPrimitive(testContentId(bytes)))
+        })
+    }
+    private fun videoMessage(vararg parts: UIMessagePart, prompt: String = "总结视频") =
+        userMessage(prompt).copy(parts = userMessage(prompt).parts + parts)
+    private fun videoFixture(code: Int = 200, streamCode: Int = 200) = fixture(
+        uploadHttpCode = code, streamHttpCode = streamCode, trustedImageRoots = listOf(videoRoot),
+        models = listOf(modelItem(ARGON_ID, "MODEL", "Gemini 4 Argon", number17 = 3)),
+    )
+    private val Fixture.uploads get() = requests.filter { it.url.host != HOST }
+    private val Fixture.sends get() = requests.filter { it.url.encodedPath == STREAM_PATH }
+    private fun Fixture.content() = requestInner(sends.last())[0].jsonArray
+    private suspend fun Fixture.sendVideo(vararg msg: UIMessage, account: ProviderSetting.GeminiWeb = web) {
+        provider.streamText(account, webChatInput(msg.toList(), account, true), params(model())).toList()
+    }
+
+    @Test
+    fun `v1088 send original bytes and reference not video path or base64`() = runBlocking {
+        val f = videoFixture()
+        f.sendVideo(videoMessage(localVideo()))
+        assertEquals(1, f.uploads.size)
+        val upload = f.uploads.single()
+        val part = (upload.body as okhttp3.MultipartBody).parts.single().body
+        assertEquals("video/mp4", part.contentType().toString())
+        assertEquals(videoBytes.size.toLong(), part.contentLength())
+        org.junit.Assert.assertArrayEquals(videoBytes, f.videoBodies.single())
+        assertNull(upload.header("Cookie")); assertNull(upload.header("Authorization"))
+        assertEquals("总结视频", f.content()[0].jsonPrimitive.content)
+        val attachment = f.content()[3].jsonArray.single().jsonArray
+        assertEquals("video-1.mp4", attachment[1].jsonPrimitive.content)
+        assertEquals("/contrib_service/ttl_1d/fixture-1", attachment[0].jsonArray.single().jsonPrimitive.content)
+        assertFalse(f.content().toString().contains("private-name"))
+        assertFalse(f.content().toString().contains(java.util.Base64.getEncoder().encodeToString(videoBytes)))
+    }
+
+    @Test
+    fun `v1088 a video alone asks for a summary not a picture`() = runBlocking {
+        val f = videoFixture()
+        val err = runCatching { f.sendVideo(videoMessage(localVideo(), prompt = "")) }.exceptionOrNull()
+        assertNull("video without text must be usable: $err", err)
+        assertTrue(f.content()[0].jsonPrimitive.content.contains("视频"))
+        assertEquals(1, f.content()[3].jsonArray.size)
+    }
+
+    @Test
+    fun `v1088 video alone after a prior message keeps latest task`() = runBlocking {
+        val f = videoFixture()
+        f.sendVideo(userMessage("前文"), UIMessage.assistant("好的"), videoMessage(localVideo(), prompt = ""))
+        assertTrue(f.content()[0].jsonPrimitive.content.contains("总结"))
+        assertTrue(f.content()[0].jsonPrimitive.content.contains("前文"))
+    }
+
+    @Test
+    fun `v1088 trial switch still sends original and nonstreaming works`() = runBlocking {
+        val f = videoFixture()
+        f.provider.generateText(web.copy(useNewWebRequest = true), webChatInput(listOf(videoMessage(localVideo())), web, true), params(model()))
+        assertEquals(1, f.uploads.size); assertEquals(1, f.sends.size)
+        assertEquals(JsonPrimitive(40), requestInner(f.sends.single())[49])
+        assertEquals(1, f.content()[3].jsonArray.size)
+    }
+
+    @Test
+    fun `v1088 followup keeps the reference without a second upload`() = runBlocking {
+        val f = videoFixture(); val first = videoMessage(localVideo())
+        f.sendVideo(first)
+        f.sendVideo(first, UIMessage.assistant("之前的回答"), userMessage("第二分钟呢？"))
+        assertEquals(1, f.uploads.size); assertEquals(2, f.sends.size)
+        val row = f.content(); assertEquals(1, row[3].jsonArray.size)
+        val text = row[0].jsonPrimitive.content
+        assertTrue(text.indexOf("video-1.mp4") in 1 until text.indexOf("之前的回答"))
+        assertTrue(text.indexOf("第二分钟") > text.indexOf("之前的回答"))
+    }
+
+    @Test
+    fun `v1088 subsequent unrelated window never attaches a cached clip`() = runBlocking {
+        val f = videoFixture(); f.sendVideo(videoMessage(localVideo())); f.sendVideo(userMessage("其他问题"))
+        assertEquals(1, f.uploads.size); assertEquals(JsonNull, f.content()[3])
+    }
+
+    @Test
+    fun `v1088 images and clips preserve attachment order and deduplicate a reused clip`() = runBlocking {
+        val f = videoFixture(); val clip = localVideo()
+        f.sendVideo(videoMessage(clip, pngPart, clip, localVideo("another.mp4", videoBytes + 1)))
+        assertEquals(3, f.uploads.size)
+        assertEquals(listOf("video-1.mp4", "image-2.png", "video-3.mp4"), f.content()[3].jsonArray.map { it.jsonArray[1].jsonPrimitive.content })
+    }
+
+    @Test
+    fun `v1088 rejection does not send an ungrounded prompt`() = runBlocking {
+        val f = videoFixture(413)
+        val failure = runCatching { f.sendVideo(videoMessage(localVideo())) }.exceptionOrNull()
+        assertTrue(failure?.message?.contains("413") == true && failure.message?.contains("视频") == true)
+        assertEquals(0, f.sends.size)
+    }
+
+    @Test
+    fun `v1088 missing selected clip cannot become text only`() = runBlocking {
+        val f = videoFixture(); val lost = localVideo().copy(url = videoRoot.resolve("lost.mp4").toURI().toString())
+        val error = runCatching { f.sendVideo(videoMessage(lost)) }.exceptionOrNull()
+        assertTrue(error?.message?.contains("视频") == true); assertEquals(0, f.sends.size)
+    }
+
+    @Test
+    fun `v1088 blocked local path and external URL never generate or upload`() = runBlocking {
+        val outside = videoRoot.parentFile.resolve("private.mp4").apply { writeBytes(videoBytes) }
+        for (url in listOf(outside.toURI().toString(), "https://example.invalid/video.mp4", "data:video/mp4;base64,AA==")) {
+            val f = videoFixture()
+            assertTrue(runCatching { f.sendVideo(videoMessage(localVideo().copy(url = url))) }.isFailure)
+            assertEquals(0, f.uploads.size); assertEquals(0, f.sends.size)
+        }
+    }
+
+    @Test
+    fun `v1088 replaced file cannot reuse its earlier receipt`() = runBlocking {
+        val f = videoFixture(); val first = videoMessage(localVideo())
+        f.sendVideo(first); localVideo(bytes = videoBytes + 42)
+        f.sendVideo(first, userMessage("什么变化")); assertEquals(1, f.uploads.size)
+        assertEquals(JsonNull, f.content()[3])
+    }
+
+    @Test
+    fun `v1088 invalid video content with correct filename is rejected`() = runBlocking {
+        val f = videoFixture()
+        val err = runCatching { f.sendVideo(videoMessage(localVideo(bytes = "not video".toByteArray()))) }.exceptionOrNull()
+        assertTrue(err?.message?.contains("视频") == true)
+        assertTrue(f.uploads.isEmpty() && f.sends.isEmpty())
+    }
+
+    @Test
+    fun `v1088 old missing media does not block text and is not claimed as seen`() = runBlocking {
+        val f = videoFixture(); val lost = localVideo().copy(url = videoRoot.resolve("not-there.mp4").toURI().toString())
+        f.sendVideo(videoMessage(lost), userMessage("继续"))
+        assertTrue(f.uploads.isEmpty()); assertEquals(JsonNull, f.content()[3]); assertTrue(f.content()[0].jsonPrimitive.content.contains("视频不可用"))
+    }
+
+    @Test
+    fun `v1088 no other account gets a cached receipt or local file`() = runBlocking {
+        val f = videoFixture(); val first = videoMessage(localVideo()); f.sendVideo(first)
+        for (changed in listOf(web.copy(cookie = fakeCookie("other")), setting())) {
+            f.sendVideo(first, userMessage("另一个账号"), account = changed)
+            assertEquals(JsonNull, f.content()[3]); assertFalse(f.content().toString().contains("fixture-1"))
+        }
+        assertEquals(1, f.uploads.size)
+    }
+
+    @Test
+    fun `v1088 original from Codex or older channels never transfers by switching model`() = runBlocking {
+        val f = videoFixture(); val raw = localVideo()
+        val codex = kotlinx.serialization.json.buildJsonObject { put("codexVideoOwner", JsonPrimitive("old")) }
+        f.sendVideo(videoMessage(raw.copy(metadata = null), raw.copy(metadata = codex)), userMessage("继续"))
+        assertTrue(f.uploads.isEmpty()); assertEquals(JsonNull, f.content()[3])
+    }
+
+    @Test
+    fun `v1088 synthetic and nonuser media never authorize upload`() = runBlocking {
+        val f = videoFixture(); val msg = videoMessage(localVideo())
+        f.sendVideo(msg.copy(role = MessageRole.ASSISTANT), msg.copy(isSynthetic = true), userMessage("继续"))
+        assertTrue(f.uploads.isEmpty()); assertEquals(JsonNull, f.content()[3])
+    }
+
+    @Test
+    fun `v1088 a generic bad request is not treated as an expired upload`() = runBlocking {
+        val f = videoFixture(streamCode = 400); val first = videoMessage(localVideo())
+        repeat(2) { assertTrue(runCatching { f.sendVideo(first) }.isFailure) }
+        assertEquals(2, f.sends.size); assertEquals(1, f.uploads.size)
+    }
+
+    @Test
+    fun `v1088 quota failure on generation leaves a valid uploaded file for retry`() = runBlocking {
+        val f = videoFixture(streamCode = 429); val first = videoMessage(localVideo())
+        repeat(2) { assertTrue(runCatching { f.sendVideo(first) }.isFailure) }
+        assertEquals(2, f.sends.size); assertEquals(1, f.uploads.size)
+    }
+
+    @Test
+    fun `v1088 a rejected attachment in a successful HTTP stream invalidates only that receipt`() = runBlocking {
+        val f = fixture(uploadHttpCode = 200, trustedImageRoots = listOf(videoRoot),
+            streamRows = listOf(streamRow(streamPayload(emptyList()), errorCode = 1003)))
+        val first = videoMessage(localVideo())
+        repeat(5) { assertTrue(runCatching { f.sendVideo(first) }.exceptionOrNull()?.message?.contains("1003") == true) }
+        assertEquals(5, f.sends.size); assertEquals(2, f.uploads.size)
+    }
+
+    @Test
+    fun `v1088 file picked through Android app alias still works but a symbolic clip cannot escape`() = runBlocking {
+        val dir = videoRoot.parentFile
+        val alias = java.nio.file.Files.createSymbolicLink(mediaFiles.root.resolve("alias").toPath(), dir.toPath())
+        val root = alias.resolve("upload").toFile()
+        val f = fixture(uploadHttpCode = 200, trustedImageRoots = listOf(root))
+        val original = localVideo()
+        val err = runCatching { f.sendVideo(videoMessage(original.copy(url = root.resolve("private-name.mp4").toURI().toString()))) }.exceptionOrNull()
+        assertNull(err); assertEquals(1, f.uploads.size)
+        java.nio.file.Files.createSymbolicLink(root.resolve("alias.mp4").toPath(), root.resolve("private-name.mp4").toPath())
+        assertTrue(runCatching { f.sendVideo(videoMessage(original.copy(url = root.resolve("alias.mp4").toURI().toString()))) }.isFailure)
+        assertEquals(1, f.uploads.size)
+    }
+
+    @Test
+    fun `v1088 picker plus draft to real web sender omits private routing information`() = runBlocking {
+        val f = videoFixture()
+        val pick = WebAttachmentPick(requireNotNull(webPickRoute(web, true)), true, WebPickOrder(), 1L)
+        val picked = pick.insert(emptyList(), pick.clip(localVideo().url, testContentId(videoBytes)))
+        val disk = me.rerere.rikkahub.data.files.packChatDraft(me.rerere.rikkahub.data.model.ChatDraft(parts = picked))
+        val draft = me.rerere.rikkahub.data.files.unpackChatDraft(disk) { null }
+        f.sendVideo(userMessage("看视频").copy(parts = draft.parts))
+        assertEquals(1, f.uploads.size); assertEquals(1, f.sends.size)
+        assertFalse(f.content().toString().contains(testWebRoute(web)))
+        assertFalse(f.content().toString().contains("fake-account"))
+        assertFalse(disk.contains("ttl_1d")); assertFalse(disk.contains("fake-account"))
+    }
+
+    @Test
+    fun `v1088 no video request for a group transcript or a summary`() = runBlocking {
+        val f = videoFixture(); val first = videoMessage(localVideo())
+        f.sendVideo(first.copy(fromGroupChat = true), first.copy(fromRoundTable = true), first.copy(isContextCheckpoint = true), userMessage("合并"))
+        assertTrue(f.uploads.isEmpty()); assertEquals(JsonNull, f.content()[3])
+    }
+
+    @Test
+    fun `v1088 mixed no text prompts for images as well as video audio`() = runBlocking {
+        val f = videoFixture(); f.sendVideo(videoMessage(pngPart, localVideo(), prompt = ""))
+        val task = f.content()[0].jsonPrimitive.content
+        assertTrue(task.contains("图片") && task.contains("视频") && task.contains("声音"))
+        assertEquals(2, f.content()[3].jsonArray.size)
+    }
+
+    @Test
+    fun `v1088 never reuse cached clip after its file is removed`() = runBlocking {
+        val f = videoFixture(); val clip = localVideo(); val first = videoMessage(clip)
+        f.sendVideo(first)
+        java.io.File(java.net.URI(clip.url)).renameTo(videoRoot.resolve("moved.mp4"))
+        f.sendVideo(first, userMessage("之前讨论了什么"))
+        assertEquals(1, f.uploads.size); assertEquals(JsonNull, f.content()[3])
+        assertTrue(f.content()[0].jsonPrimitive.content.contains("视频不可用"))
+    }
+
+    @Test
+    fun `v1088 other requests cannot upload a normal user video from their history`() = runBlocking {
+        val f = videoFixture(); val first = videoMessage(localVideo())
+        f.provider.generateText(web, listOf(first, userMessage("压缩摘要")), params(model()))
+        f.provider.streamText(web, webChatInput(listOf(first, userMessage("讨论")), web, false), params(model())).toList()
+        assertTrue(f.uploads.isEmpty()); assertEquals(2, f.sends.size)
+        assertTrue(f.sends.all { requestInner(it)[0].jsonArray[3] == JsonNull })
+    }
+
+    @Test
+    fun `v1088 different final login header cannot silently redirect original`() = runBlocking {
+        val changed = web.copy(customHeaders = listOf(me.rerere.ai.provider.CustomHeader("cookie", fakeCookie("different"))))
+        val f = videoFixture()
+        assertTrue(runCatching { f.sendVideo(videoMessage(localVideo()), account = changed) }.isFailure)
+        assertTrue(f.uploads.isEmpty() && f.sends.isEmpty())
+    }
+
+    @Test
+    fun `v1088 error words in an HTTP success are not video attachments`() {
+        val req = Request.Builder().url("https://example.invalid").build()
+        for (s in listOf("ERROR", "null", "undefined", "123", "false")) {
+            assertTrue(runCatching { response(req, 200, s).use { parseGeminiVideoRef(it) } }.isFailure)
+        }
+    }
+
+    @Test
+    fun `v1088 original file replaced before first upload is rejected`() = runBlocking {
+        val f = videoFixture(); val first = videoMessage(localVideo())
+        localVideo(bytes = videoBytes.copyOf().apply { this[lastIndex] = 7 })
+        assertTrue(runCatching { f.sendVideo(first) }.isFailure)
+        assertTrue(f.uploads.isEmpty() && f.sends.isEmpty())
+    }
+
+    @Test
+    fun `v1088 failed generation with multiple clips never triggers bulk replay`() = runBlocking {
+        val f = videoFixture(streamCode = 404)
+        val first = videoMessage(localVideo(),localVideo("b.mp4",videoBytes + 33))
+        repeat(4) { assertTrue(runCatching { f.sendVideo(first) }.isFailure) }
+        assertEquals(2, f.uploads.size); assertEquals(4, f.sends.size)
+    }
+
+    @Test
+    fun `v1088 a switched login with a custom header can still ask a text question`() = runBlocking {
+        val f = videoFixture(); val first = videoMessage(localVideo())
+        f.sendVideo(first)
+        val changed = setting().copy(customHeaders = listOf(me.rerere.ai.provider.CustomHeader("X-Goog-AuthUser", "1")))
+        val err = runCatching { f.sendVideo(first, userMessage("继续"), account = changed) }.exceptionOrNull()
+        assertNull(err); assertEquals(1, f.uploads.size); assertEquals(JsonNull, f.content()[3])
+    }
+
+    @Test
+    fun `v1088 deterministic upload rejection once per logical send but user may retry`() = runBlocking {
+        val f = videoFixture(code = 413); val first = videoMessage(localVideo())
+        val input = webChatInput(listOf(first), web, true)
+        repeat(4) { assertTrue(runCatching { f.provider.generateText(web, input, params(model())) }.exceptionOrNull()?.message?.contains("413") == true) }
+        assertEquals(1, f.uploads.size); assertTrue(f.sends.isEmpty())
+        assertTrue(runCatching { f.sendVideo(first) }.isFailure)
+        assertEquals(2, f.uploads.size)
+    }
+
+    @Test
+    fun `v1088 ambiguous rejection does not invalidate every clip`() = runBlocking {
+        val f = fixture(uploadHttpCode = 200, trustedImageRoots = listOf(videoRoot),
+            streamRows = listOf(streamRow(streamPayload(emptyList()), errorCode = 1003)))
+        val first = videoMessage(localVideo(),localVideo("b.mp4", videoBytes + 15))
+        repeat(4) { assertTrue(runCatching { f.sendVideo(first) }.isFailure) }
+        assertEquals(4, f.sends.size); assertEquals(2, f.uploads.size)
+    }
+
+    @Test
+    fun `v1088 conflict at selection must not authorize default account after switching`() = runBlocking {
+        val changed = web.copy(customHeaders = listOf(me.rerere.ai.provider.CustomHeader("X-Goog-AuthUser", "1")))
+        val picked = webPickRoute(changed, true)
+        val f = videoFixture()
+        if (picked != null) {
+            val part = WebAttachmentPick(picked, true, WebPickOrder(), 1L).clip(localVideo().url, testContentId(videoBytes))
+            val packed = me.rerere.rikkahub.data.files.packChatDraft(me.rerere.rikkahub.data.model.ChatDraft(parts = listOf(part)))
+            val restored = me.rerere.rikkahub.data.files.unpackChatDraft(packed) { null }
+            val err = runCatching { f.sendVideo(videoMessage(restored.parts.single())) }.exceptionOrNull()
+            assertNotNull(err)
+        }
+        assertTrue(f.uploads.isEmpty() && f.sends.isEmpty())
+    }
+
+    @Test
+    fun `v1088 rejection is consulted before all media and homepage requests`() = runBlocking {
+        val f = videoFixture(code = 413); val input = webChatInput(listOf(videoMessage(localVideo())), web, true)
+        repeat(3) { assertTrue(runCatching { f.provider.generateText(web, input, params(model())) }.exceptionOrNull()?.message?.contains("413") == true) }
+        assertEquals(1, f.requests.count { it.url.encodedPath == APP_PATH })
+        assertEquals(1, f.uploads.size)
+    }
+
     private data class Fixture(
         val provider: GeminiWebProvider,
         val requests: CopyOnWriteArrayList<Request>,
+        val videoBodies: List<ByteArray>,
     )
 
     private data class StreamResult(
@@ -1190,10 +1528,17 @@ class V1020GeminiWebProviderTest {
         trustedImageRoots: List<java.io.File> = emptyList(),
     ): Fixture {
         val requests = CopyOnWriteArrayList<Request>()
+        val videoBodies = CopyOnWriteArrayList<ByteArray>()
         val client = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
             val request = chain.request()
             requests += request
             if (uploadHttpCode != null && request.url.host == "content-push.googleapis.com" && request.url.encodedPath == "/upload") {
+                // Read while the real sending job is running. Do not resurrect a completed/cancelled job.
+                val part = (request.body as okhttp3.MultipartBody).parts.single().body
+                if (part.contentType()?.type == "video") {
+                    check(part.contentLength() in 1..65536)
+                    videoBodies += Buffer().also { part.writeTo(it) }.readByteArray()
+                }
                 return@Interceptor response(request, uploadHttpCode, if (uploadHttpCode == 200) "/contrib_service/ttl_1d/fixture-1" else "fixture failure")
             }
             check(request.url.host == HOST) { "Unexpected network host: ${request.url.host}" }
@@ -1215,7 +1560,7 @@ class V1020GeminiWebProviderTest {
                 else -> error("Unexpected network URL: ${request.url}")
             }
         }).build()
-        return Fixture(GeminiWebProvider(client, Json.Default, trustedImageRoots), requests)
+        return Fixture(GeminiWebProvider(client, Json.Default, trustedImageRoots), requests, videoBodies)
     }
 
     private suspend fun collect(

@@ -119,7 +119,13 @@ fun ProviderConnectionTestDialog(
                 onClick = {
                     val testModel = model ?: return@TextButton
                     // 和聊天一致：模型设置了提供商重写时用重写后的配置（API Key、Base URL 等）发请求
-                    val providerSetting = testModel.findProvider(listOf(internalProvider)) ?: internalProvider
+                    val draft = testModel.findProvider(listOf(internalProvider)) ?: internalProvider
+                    // v1090: test exactly the form shown, never advance the stored login on a probe.
+                    val providerSetting = when(draft) {
+                        is ProviderSetting.GeminiWeb -> draft.copy(connectionProbe=true)
+                        is ProviderSetting.AntigravityAcp -> draft.copy(connectionProbe=true)
+                        else -> draft
+                    }
                     val provider = providerManager.getProviderByType(providerSetting)
                     resetStates()
                     scope.launch {

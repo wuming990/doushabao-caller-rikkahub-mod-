@@ -29,6 +29,7 @@ import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import okio.buffer
 import org.junit.Assert.*
 import org.junit.Test
 import sun.misc.Unsafe
@@ -40,7 +41,7 @@ class RoundTableCacheTest {
     private val channel = ProviderSetting.Codex(models = listOf(model), enabled = true)
 
     // Exercise the real generation loop and Codex serializer. No live storage or network.
-    private class Wire(val events: List<String>) : AutoCloseable {
+    private class Wire(val events: List<String>, val brokenFirst: Boolean = false, val cutFirst: Boolean = false, val cutAt: Int = -1, val hold: java.util.concurrent.CountDownLatch? = null) : AutoCloseable {
         val requests = CopyOnWriteArrayList<JsonObject>()
         val headers = CopyOnWriteArrayList<String?>()
         private val http = OkHttpClient.Builder().dns { error("offline only") }.addInterceptor { chain ->
@@ -50,10 +51,25 @@ class RoundTableCacheTest {
             checkNotNull(request.body).writeTo(buffer)
             headers += request.header("session-id")
             requests += Json.parseToJsonElement(buffer.readUtf8()).jsonObject
-            val body = events[requests.lastIndex] +
+            val body = events[requests.lastIndex] + if ((cutFirst && requests.size==1) || requests.size==cutAt) "" else
                 """data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":4096,"output_tokens":10,"input_tokens_details":{"cached_tokens":1024}}}}""" + "\n\n"
+            val broken = if (brokenFirst && requests.size == 1) object : ResponseBody() {
+                private val src = object : okio.ForwardingSource(Buffer().writeUtf8(events.first())) {
+                    override fun read(sink: Buffer, byteCount: Long): Long {
+                        val n = super.read(sink, byteCount)
+                        if (n < 0) {
+                            hold?.await(10,java.util.concurrent.TimeUnit.SECONDS)
+                            throw java.io.IOException("lost after progress")
+                        }
+                        return n
+                    }
+                }.buffer()
+                override fun contentLength() = -1L
+                override fun contentType() = "text/event-stream".toMediaType()
+                override fun source() = src
+            } else null
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("fixture")
-                .header("Content-Type", "text/event-stream").body(body.toResponseBody("text/event-stream".toMediaType())).build()
+                .header("Content-Type", "text/event-stream").body(broken ?: body.toResponseBody("text/event-stream".toMediaType())).build()
         }.build()
         private val store = object : CodexAccountPersistence {
             private var state = CodexAccountState(accounts = listOf(CodexAccount(
@@ -79,7 +95,11 @@ class RoundTableCacheTest {
                 registerProvider("codex", CodexProvider(http, repo, Json, scope))
             }
         }
-        val loop = GenerationLoop(ContextWrapper(null), manager, Json)
+        @Suppress("OVERRIDING_FINAL_MEMBER")
+        val loop = GenerationLoop(object : ContextWrapper(null) {
+            override fun getString(resId: Int) = "Retry"
+            override fun getString(resId: Int, vararg formatArgs: Any?) = "Retry"
+        }, manager, Json)
         val keys get() = requests.map { it.getValue("prompt_cache_key").jsonPrimitive.content }
         fun input(i: Int) = requests[i].getValue("input").jsonArray
         override fun close() { scope.cancel(); http.dispatcher.cancelAll(); http.dispatcher.executorService.shutdown() }
@@ -153,7 +173,7 @@ class RoundTableCacheTest {
     }
 
     @Test fun unfinishedGroupQuestionAfterInterjectionPreservesPriorRowsAndNeverLeaksTheRequest() = runBlocking {
-        val asked=UIMessagePart.Tool("unanswered","ask_user","{\"question\":\"NEVER_ASK_TABLE\"}",approvalState=ToolApprovalState.Pending)
+        val asked=UIMessagePart.Tool("unanswered","ask_user","{\"question\":\"NEVER_ASK_TABLE\"}",approvalState=ToolApprovalState.Pending())
         val answered=UIMessagePart.Tool("answered","ask_user","{}",listOf(UIMessagePart.Text("ANSWER_RETAINED")),ToolApprovalState.Answered("ANSWER_RETAINED"))
         val search=UIMessagePart.Tool("inside","search_web","{}",listOf(UIMessagePart.Text("SAVED_SEARCH")))
         val msg=UIMessage.assistant("working").copy(parts=listOf(search,answered,UIMessagePart.Text("SAVED_BODY"),asked),fromGroupChat=true)
@@ -870,5 +890,285 @@ class RoundTableCacheTest {
         assertFalse(fresh.permits(current.copy(messageNodes = listOf(task.copy(messages = listOf(UIMessage.user("another branch"))))), old.id, true))
         holder.removedForRetry()
         assertTrue(holder.permits(current, old.id, true))
+    }
+
+    // v1095: real round-table loop. Empty output after a tool is not a finished answer.
+    @Test fun interruptedToolBatchKeepsEvidenceInsteadOfAcceptingAnEmptyEnding() = runBlocking {
+        Wire(listOf(call("a"), "")).use { wire ->
+            var previous: UIMessage? = null
+            val failure = runCatching {
+                wire.loop.roundTableText(Settings(providers = listOf(channel)),model,chat,assistant,
+                    listOf(UIMessage.user("task")),tools,emptyList(),emptyList()).collect { frame ->
+                    if (frame is GenerationChunk.Messages) previous = frame.messages.last()
+                }
+            }.exceptionOrNull()
+            assertEquals(2, wire.requests.size)
+            assertTrue(previous?.getTools()?.singleOrNull()?.isExecuted == true)
+            assertNotNull("An empty last step after real tool work must signal the coordinator", failure)
+        }
+    }
+
+    @Test fun roundTableDoesNotReplayAStreamWithVisibleTextBehindTheCoordinatorsBack() = runBlocking {
+        Wire(listOf(text, text), brokenFirst = true).use { wire ->
+            val seen = mutableListOf<String>()
+            val failure = runCatching {
+                wire.loop.roundTableText(Settings(providers = listOf(channel),networkSetting=
+                    me.rerere.rikkahub.data.datastore.NetworkSetting(enableAutoRetry=true)),model,chat,assistant,
+                    listOf(UIMessage.user("task")),tools,emptyList(),emptyList()).collect { frame ->
+                    if (frame is GenerationChunk.Messages) seen += frame.messages.last().toText()
+                }
+            }.exceptionOrNull()
+            assertEquals(1,wire.requests.size)
+            assertTrue(seen.any { "demo" in it })
+            assertTrue("handoff, not a hidden replay or a UI error: $failure", failure is java.io.IOException)
+        }
+    }
+
+    @Test fun resumeRequestPreservesSequentialAndParallelCallsAcrossTwoFailures() = runBlocking {
+        val a=UIMessagePart.Tool("t1","a","{}",listOf(UIMessagePart.Text("proof-a")))
+        val b=UIMessagePart.Tool("t2","b","{}",listOf(UIMessagePart.Text("proof-b")))
+        val c=UIMessagePart.Tool("t3","c","{}",listOf(UIMessagePart.Text("proof-c")))
+        val pending=UIMessagePart.Tool("partial-id","a","{\"")
+        val start=RoundTableProgress()
+        start.record(listOf(a)); start.record(listOf(b,c))
+        start.remember(UIMessage.assistant("").copy(parts=listOf(UIMessagePart.Text("opening"),a,b,c,pending)))
+        val next=start.resume()
+        assertTrue(next.hasTools())
+        next.remember(UIMessage.assistant("extra line"))
+        val again=next.resume().resume() // transport failed before the next frame
+        val stage=UIMessage.user("DRAFT_INSTRUCTION")
+        val old=listOf(UIMessage.user("USER_TASK"),stage)
+        Wire(listOf(text)).use { wire ->
+            wire.loop.roundTableText(Settings(providers=listOf(channel)),model,chat,assistant.copy(contextMessageLimit=2),
+                old+again.continuationMessages,tools,listOf(again),emptyList()).toList()
+            val input=wire.input(0);val sent=input.toString()
+            for (mark in listOf("USER_TASK","DRAFT_INSTRUCTION","opening","extra line","proof-a","proof-b","proof-c")) {
+                assertTrue("$mark lost or duplicated",sent.indexOf(mark)>=0 && sent.indexOf(mark)==sent.lastIndexOf(mark))
+            }
+            assertFalse(sent.contains("partial-id"))
+            assertEquals(listOf("t1","t1","t2","t3","t2","t3"),input.mapNotNull { it.jsonObject["call_id"]?.jsonPrimitive?.content })
+        }
+        assertTrue(RoundTableProgress().continuationMessages.isEmpty())
+    }
+
+    @Test fun pendingCallsAndBareThoughtsAreNotRunnableEvidence() {
+        val progress=RoundTableProgress()
+        progress.remember(UIMessage.assistant("").copy(parts=listOf(UIMessagePart.Tool("truncated","read","{"))))
+        assertFalse(progress.hasTools());assertTrue(progress.resume().continuationMessages.isEmpty())
+    }
+
+    @Test fun slowIntermediateWritesCannotBlockNextModelStepAndNewestStillFlushes() = runBlocking {
+        val seen=mutableListOf<Int>();val entered=CompletableDeferred<Unit>(); val release=CompletableDeferred<Unit>()
+        withTimeout(5000) {
+            withTablePreviews { writer ->
+                writer.offer { entered.complete(Unit);release.await();seen.add(1) }
+                entered.await()
+                repeat(99){ i-> writer.offer { seen.add(i+2) } }
+                release.complete(Unit)
+            }
+        }
+        assertEquals(listOf(1,100),seen)
+    }
+
+    @Test fun hundredResultsSurviveSecondDisconnectWithoutBorrowingAnUnfinishedCall() = runBlocking {
+        val task = listOf(UIMessage.user("original job"),UIMessage.user("original stage"))
+        val progress = RoundTableProgress()
+        val history = List(100) { n -> UIMessagePart.Tool("work$n", "a", "{}", listOf(UIMessagePart.Text("data[$n]"))) }
+        history.forEach { progress.record(listOf(it)) }
+        progress.remember(UIMessage.assistant("").copy(parts=history))
+        val second=progress.resume()
+        val result = UIMessagePart.Tool("new","b","{}",listOf(UIMessagePart.Text("data[100]")))
+        second.observeBatch(UIMessage.assistant("").copy(parts=listOf(result,UIMessagePart.Tool("not-done","c","{"))))
+        val third=second.resume()
+        Wire(listOf(text)).use { wire ->
+            wire.loop.roundTableText(Settings(providers=listOf(channel)),model,chat,assistant,task+third.continuationMessages,
+                tools,listOf(third),emptyList()).toList()
+            assertEquals(1,wire.requests.size)
+            assertEquals((history+result).flatMap { listOf(it.toolCallId,it.toolCallId) },wire.callOrder(0))
+            val body=wire.input(0).toString()
+            repeat(101) { val value="data[$it]";assertTrue(value in body && body.indexOf(value)==body.lastIndexOf(value)) }
+        }
+    }
+
+    @Test fun interruptedSerialAndParallelRealCallsReachTheNextRequestExactlyOnce() = runBlocking {
+        Wire(listOf(call("a"),call("b")+call("c",1),"",text)).use { wire ->
+            val root = listOf(UIMessage.user("user task"),UIMessage.user("stage"))
+            val state = RoundTableProgress()
+            val steps=mutableListOf<String>()
+            val actual=tools.map { tool -> tool.copy(execute={ steps.add(tool.name);listOf(UIMessagePart.Text("value-${tool.name}")) }) }
+            suspend fun execute(p:RoundTableProgress)=wire.loop.roundTableText(Settings(providers=listOf(channel)),model,chat,
+                assistant,root+p.continuationMessages,actual,listOf(p),emptyList()).toList()
+            assertTrue(runCatching { execute(state) }.isFailure)
+            assertEquals(3,wire.requests.size)
+            val recovered=state.resume();assertTrue(recovered.hasTools());execute(recovered)
+            assertEquals(4,wire.requests.size);assertEquals(listOf("a","b","c"),steps)
+            assertEquals(wire.callOrder(2),wire.callOrder(3));assertEquals(6,wire.callOrder(3).size)
+            val sent=wire.input(3).toString()
+            steps.forEach { val key="value-$it";assertTrue(key in sent && sent.indexOf(key)==sent.lastIndexOf(key)) }
+        }
+    }
+
+    @Test fun repeatedOpeningDoesNotEnterTheNextCheckpointTwice() {
+        val body="A long introduction with an exact opening. ".repeat(5)
+        val first=RoundTableProgress();first.remember(UIMessage.assistant(body))
+        val next=first.resume()
+        next.remember(UIMessage.assistant(body+"new evidence"))
+        val rows=next.resume().continuationMessages.filter { it.role==me.rerere.ai.core.MessageRole.ASSISTANT }
+        assertEquals(listOf(body,"new evidence"),rows.map { it.toText() })
+    }
+
+    @Test fun preExecutedAndLocallyReadResultsRemainInTheirRealBatches() = runBlocking {
+        val p=RoundTableProgress()
+        fun t(id:String)=UIMessagePart.Tool(id,"a","{}",listOf(UIMessagePart.Text(id)))
+        val pre=t("pre");val a=t("a");val b=t("b")
+        val msg=UIMessage.assistant("").copy(parts=listOf(pre,a))
+        p.record(listOf(a), msg); p.remember(msg)
+        p.record(listOf(b), msg.copy(parts=listOf(pre,a,b))); p.remember(msg.copy(parts=listOf(pre,a,b)))
+        val next=p.resume()
+        val rows=next.transform(TransformerContext(ContextWrapper(null),model,assistant,Settings()),next.continuationMessages)
+        assertEquals(listOf(listOf(pre,a),listOf(b)),rows.filter { it.role==me.rerere.ai.core.MessageRole.ASSISTANT }.map { it.getTools() })
+    }
+
+    @Test fun cutArgumentsNeverRunAndNeverMasqueradeAsACompletedRead() = runBlocking {
+        Wire(listOf(call("a"),text), cutFirst=true).use { wire ->
+            var reads=0
+            val local=tools.first().copy(execute={ reads++;listOf(UIMessagePart.Text("must not be issued")) })
+            val progress=RoundTableProgress()
+            val result = runCatching {
+                wire.loop.roundTableText(Settings(providers=listOf(channel)),model,chat,assistant,
+                    listOf(UIMessage.user("job")),listOf(local),listOf(progress),emptyList()).toList()
+            }
+            assertEquals(0,reads); assertEquals(1,wire.requests.size)
+            assertTrue(result.isFailure); assertFalse(progress.resume().hasTools())
+        }
+    }
+
+    @Test fun repeatedRoundTableInterruptionsDoNotLoseEvidenceOrRunAnotherSeatsTools() = runBlocking {
+        val provider=Settings(providers=listOf(channel))
+        val a=RoundTableProgress();val b=RoundTableProgress()
+        val task=listOf(UIMessage.user("job"),UIMessage.user("proposal"))
+        val actions=mutableListOf<String>()
+        val fake=tools.map { tool -> tool.copy(execute={actions+=tool.name;listOf(UIMessagePart.Text("from-${tool.name}"))}) }
+        Wire(listOf(call("a"),"",call("b"),"",text,text)).use { wire ->
+            suspend fun send(p:RoundTableProgress)=wire.loop.roundTableText(provider,model,chat,assistant,
+                task+p.continuationMessages,fake,listOf(p),emptyList()).toList()
+            assertTrue(runCatching { send(a) }.isFailure)
+            val a2=a.resume(); assertTrue(runCatching { send(a2) }.isFailure)
+            send(a2.resume()); send(b)
+            assertEquals(listOf("a","b"),actions)
+            assertEquals(listOf("call_a","call_a","call_b","call_b"),wire.callOrder(4))
+            assertTrue(wire.callOrder(5).isEmpty())
+            assertFalse(wire.input(5).toString().contains("from-a"))
+        }
+    }
+
+    @Test fun longReplayFollowedByNewTextIsNotAppendedAsMoreWork() {
+        val body = "a".repeat(5100)
+        for (extra in listOf("", "new material")) {
+            val a=RoundTableProgress();a.remember(UIMessage.assistant(body))
+            val b=a.resume();b.remember(UIMessage.assistant(body+extra))
+            val out=b.resume().continuationMessages.filter { it.role==me.rerere.ai.core.MessageRole.ASSISTANT }
+            assertEquals(body+extra, out.joinToString("") { it.toText() })
+        }
+    }
+
+    @Test fun nonStreamingCodexHandoffRetainsPartialOnce() = runBlocking {
+        Wire(listOf(text,text),brokenFirst=true).use { wire ->
+            val state=RoundTableProgress()
+            val problem=runCatching {
+                wire.loop.roundTableText(Settings(providers=listOf(channel),networkSetting=
+                    me.rerere.rikkahub.data.datastore.NetworkSetting(enableAutoRetry=true)),model,chat,
+                    assistant.copy(streamOutput=false),listOf(UIMessage.user("task")),tools,listOf(state),emptyList()).toList()
+            }.exceptionOrNull()
+            assertEquals(1,wire.requests.size);assertNotNull(problem)
+            assertEquals("demo",state.resume().priorParts.filterIsInstance<UIMessagePart.Text>().single().text)
+        }
+    }
+
+    @Test fun secondNonStreamingCallCannotInheritFirstCompletion() = runBlocking {
+        Wire(listOf(call("a"),call("b"),text),cutAt=2).use { wire ->
+            val state=RoundTableProgress()
+            val problem=runCatching {
+                wire.loop.roundTableText(Settings(providers=listOf(channel)),model,chat,
+                    assistant.copy(streamOutput=false),listOf(UIMessage.user("task")),tools,listOf(state),emptyList()).toList()
+            }.exceptionOrNull()
+            assertEquals(2,wire.requests.size);assertNotNull(problem)
+            assertEquals(listOf("a"),state.resume().priorParts.filterIsInstance<UIMessagePart.Tool>().map { it.toolName })
+        }
+    }
+
+    @Test fun partialSearchBatchIsRecoverableEvenWithoutAWorkspace() = runBlocking {
+        Wire(listOf(call("a")+call("b",1))).use { wire ->
+            val state=RoundTableProgress(); val started=CompletableDeferred<Unit>()
+            val bundle=listOf(tools[0],tools[1].copy(execute={started.complete(Unit);awaitCancellation()}))
+            val running=launch { wire.loop.roundTableText(Settings(providers=listOf(channel)),model,chat,assistant,
+                listOf(UIMessage.user("task")),bundle,listOf(state),emptyList()).toList() }
+            withTimeout(8000){started.await()};running.cancelAndJoin()
+            assertEquals(listOf("a"),state.resume().priorParts.filterIsInstance<UIMessagePart.Tool>().map { it.toolName })
+            assertEquals(1,wire.requests.size)
+        }
+    }
+
+    @Test fun independentProcessRowsHaveDistinctIdentitiesAndSamePageReceipts() {
+        val type=ChatService::class.java.declaredClasses.first { it.simpleName=="RoundTableSeatTurn" }
+        fun processRow(m:UIMessage):UIMessage {
+            val row=type.getDeclaredConstructor().apply { isAccessible=true }.newInstance()
+            val method=type.declaredMethods.first { it.name=="currentOnly" }.apply { isAccessible=true }
+            val out=method.invoke(row,m) as UIMessage
+            assertEquals(out.id,(method.invoke(row,m.copy(parts=emptyList())) as UIMessage).id)
+            return out
+        }
+        val page=receipt(17,5)
+        val one=processRow(page);val two=processRow(page)
+        assertNotEquals(one.id,two.id);assertEquals(page.billingRequests,two.billingRequests)
+    }
+
+    @Test fun longTailReplayWithAndWithoutNewTextIsRemovedFromTheNextAttempt() {
+        val tail="second chapter:"+"x".repeat(5100)
+        for (extra in listOf("", "new line")) {
+            val a=RoundTableProgress();a.remember(UIMessage.assistant("first chapter:"+tail))
+            val b=a.resume();b.remember(UIMessage.assistant(tail+extra))
+            assertEquals("first chapter:"+tail+extra, b.resume().priorParts.filterIsInstance<UIMessagePart.Text>().joinToString(""){it.text})
+        }
+    }
+
+    @Test fun hiddenCodexChunksAreAvailableBeforeCancellationWithoutPublishingOrRetrying()=runBlocking {
+        val hold=java.util.concurrent.CountDownLatch(1)
+        Wire(listOf(text,text),brokenFirst=true,hold=hold).use { wire ->
+            val root=listOf(UIMessage.user("task"));val seat=RoundTableProgress();var visible=0
+            val job=launch { wire.loop.roundTableText(Settings(providers=listOf(channel)),model,chat,
+                assistant.copy(streamOutput=false),root,tools,listOf(seat),emptyList()).collect { visible++ } }
+            try {
+                withTimeoutOrNull(3200) { while (seat.body()!="demo") delay(5) }
+                val next=seat.resume()
+                job.cancelAndJoin()
+                assertEquals("demo",next.body());assertEquals(0,visible);assertEquals(1,wire.requests.size)
+                wire.loop.roundTableText(Settings(providers=listOf(channel)),model,chat,assistant.copy(streamOutput=false),
+                    root+next.continuationMessages,tools,listOf(next),emptyList()).toList()
+                val body=wire.input(1).toString();assertEquals(1,Regex("demo").findAll(body).count())
+            } finally { hold.countDown();job.cancelAndJoin() }
+        }
+    }
+
+    @Test fun sharedHeadingDoesNotHideALongerVerbatimTail() {
+        val title="HEADER:".repeat(12)
+        for (length in listOf(240,5100)) for (extra in listOf("","new evidence")) {
+            val tail=title+"X".repeat(length)
+            val original=title+"other"+tail
+            val replay=tail+extra
+            val a=RoundTableProgress();a.remember(UIMessage.assistant(original))
+            val b=a.resume();b.remember(UIMessage.assistant(replay))
+            val body=tableResumeText(original,replay,{ x,y -> me.rerere.rikkahub.data.ai.stripResumeDuplication(x,y) })
+            assertEquals(extra,body)
+            assertEquals(original+extra,b.resume().priorParts.filterIsInstance<UIMessagePart.Text>().joinToString(""){it.text})
+        }
+    }
+    @Test fun afterTwoDisconnectsThePrefixForDisplayMatchesExactlyWhatTheRequestContains() {
+        val tail="second:"+"z".repeat(5100)
+        val a=RoundTableProgress();a.remember(UIMessage.assistant("first:"+tail))
+        val b=a.resume();b.remember(UIMessage.assistant(tail+"new"))
+        assertEquals("first:"+tail+"\nnew",b.body())
+        val c=b.resume();assertEquals(c.body(),b.body()); c.remember(UIMessage.assistant(tail+"\nnew"))
+        assertEquals(b.body(),c.body());assertEquals(c.body(),c.resume().body())
     }
 }

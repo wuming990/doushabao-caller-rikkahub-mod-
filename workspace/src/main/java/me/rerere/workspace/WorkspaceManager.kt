@@ -6,6 +6,7 @@ import java.io.OutputStream
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 
 class WorkspaceManager(
     private val baseDir: File,
@@ -33,9 +34,10 @@ class WorkspaceManager(
 
     fun ensureWorkspace(root: String): File {
         val dir = workspaceDir(root)
-        filesDir(root).mkdirs()
-        linuxDir(root).mkdirs()
-        tempDir(root).mkdirs()
+        for (child in listOf(FILES_DIR, LINUX_DIR, TEMP_DIR)) {
+            val path = File(dir,child)
+            if (!path.isDirectory) path.mkdirs()
+        }
         return dir
     }
 
@@ -54,7 +56,7 @@ class WorkspaceManager(
 
     fun rootfsShell(root: String): String = rootfsShell(linuxDir(root))
 
-    fun deleteWorkspace(root: String): Boolean = workspaceDir(root).deleteRecursively()
+    fun deleteWorkspace(root: String): Boolean = workspaceDir(root).deleteRecursivelyNoFollow()
 
     fun listFiles(
         root: String,
@@ -98,6 +100,12 @@ class WorkspaceManager(
         val directory = fileSystem.resolve(areaDir(root, area), path)
         return directory.isDirectory || directory.mkdirs()
     }
+
+    fun createDirectory(
+        root: String,
+        path: String,
+        area: WorkspaceStorageArea = WorkspaceStorageArea.FILES,
+    ): WorkspaceFileEntry = fileSystem.createDirectory(areaDir(root, area), path)
 
     fun fileSize(
         root: String,
@@ -165,6 +173,14 @@ class WorkspaceManager(
         }
 
         return RootfsLocation(linuxDir(root), trimmed.trimStart('/'))
+    }
+
+    // v1082: overlay the same top-level mounts as PRoot, not the empty guest placeholders.
+    fun queryMounts(root: String): Map<String, File> = buildMap {
+        put(ROOTFS_WORKSPACE_DIR, filesDir(root))
+        for (mount in sortedBindMounts) {
+            if (mount.source.isDirectory) put(mount.target.trimEnd('/'), mount.source)
+        }
     }
 
     fun rootfsFileSize(root: String, path: String): Long =
@@ -285,7 +301,7 @@ class WorkspaceManager(
         )
 
     private fun requireValidRoot(root: String) {
-        require(root.matches(ROOT_NAME_REGEX)) {
+        require(root != "." && root != ".." && root.matches(ROOT_NAME_REGEX)) {
             "Invalid workspace root name: $root"
         }
     }
@@ -296,16 +312,27 @@ class WorkspaceManager(
     }
 
     fun cleanupAllTempDirs() {
-        val roots = baseDir.listFiles()?.filter { it.isDirectory } ?: return
+        if (!Files.isDirectory(baseDir.toPath(), LinkOption.NOFOLLOW_LINKS)) return
+        val roots = baseDir.listFiles()?.filter { Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS) } ?: return
         for (dir in roots) {
             val root = dir.name
             if (!root.matches(ROOT_NAME_REGEX)) continue
             // PRoot temp files
-            tempDir(root).let { if (it.exists()) it.deleteRecursively() }
+            deleteTempDir(tempDir(root))
             // Rootfs /tmp and /var/tmp
-            File(linuxDir(root), "tmp").let { if (it.exists()) it.deleteRecursively() }
-            File(linuxDir(root), "var/tmp").let { if (it.exists()) it.deleteRecursively() }
+            val linuxDir = linuxDir(root)
+            if (!Files.isDirectory(linuxDir.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
+            deleteTempDir(File(linuxDir, "tmp"))
+            // /var 本身是软链时, var/tmp 会落到 Rootfs 之外
+            if (!Files.isSymbolicLink(File(linuxDir, "var").toPath())) {
+                deleteTempDir(File(linuxDir, "var/tmp"))
+            }
         }
+    }
+
+    /** 只清理真实目录: 临时目录本身是软链时 (如 /var/tmp -> /tmp) 保留链接, 不碰它指向的内容 */
+    private fun deleteTempDir(dir: File) {
+        if (Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) dir.deleteRecursivelyNoFollow()
     }
 
     companion object {
@@ -341,6 +368,9 @@ class WorkspaceManager(
         }
     }
 }
+
+/** 新建的目标已存在; 消息是英文, 界面自行本地化 */
+class WorkspacePathExistsException(path: String) : IllegalArgumentException("Path already exists: $path")
 
 /** Rootfs 内绝对路径在宿主机上的落点 */
 data class RootfsLocation(

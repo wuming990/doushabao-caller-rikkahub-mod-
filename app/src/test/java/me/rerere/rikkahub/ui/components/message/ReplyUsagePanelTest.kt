@@ -74,4 +74,10 @@ class ReplyUsagePanelTest {
             assertTrue(panel.contains("R.string.$res")); assertFalse(footer.contains("R.string.$res"))
         }
     }
+    @Test fun oldPositiveAndNewZeroBothCountInMixedLedger() {
+        val rows = listOf(me.rerere.ai.core.BillingRequest(100,80),me.rerere.ai.core.BillingRequest(100,0,cacheReported=true))
+        val value = m.copy(cumulativeRequestCount=2,billingRequests=rows)
+        assertEquals("40%",replyUsageReadout(value,TokenUsage(200,1,80)){null}.cacheRate)
+    }
+
 }

@@ -7,6 +7,7 @@ import me.rerere.rikkahub.data.ai.prompts.ROUND_TABLE_PAGE_META_ROLE
 import kotlin.uuid.Uuid
 import me.rerere.ai.core.BillingRequest
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.core.IncrementalUsage
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.sum
@@ -159,8 +160,12 @@ internal fun GenerationLoop.roundTableText(
     outputTransformers: List<OutputMessageTransformer>,
 ) = kotlinx.coroutines.flow.flow {
     val provider = model.findProvider(settings.providers)
+    // v1095: one work record per seat. A synthetic/auxiliary generation never gets this marker.
+    val progress = inputTransformers.filterIsInstance<RoundTableProgress>().singleOrNull() ?: RoundTableProgress()
+    val prepared = inputTransformers.filterNot { it is RoundTableProgress } + progress
     val route = "round-table/v1:${conversation.id}:${provider?.id}:${model.id}"
-    val session = Uuid.parse(UUID.nameUUIDFromBytes(route.encodeToByteArray()).toString())
+    val session = if (provider is ProviderSetting.GeminiWeb) progress.webSession
+        else Uuid.parse(UUID.nameUUIDFromBytes(route.encodeToByteArray()).toString())
     // Only Responses serializes adjacent local tools as one parallel batch. No account/agent state.
     val batches = when (provider) {
         is ProviderSetting.OpenAI -> if (provider.useResponseApi) RoundTableBatches() else null
@@ -178,10 +183,15 @@ internal fun GenerationLoop.roundTableText(
         conversationModeInjectionIds = conversation.modeInjectionIds,
         conversationLorebookIds = conversation.lorebookIds,
         workspaceCwd = conversation.workspaceCwd, memories = emptyList(),
-        inputTransformers = if (batches == null) inputTransformers else inputTransformers + batches,
+        inputTransformers = if (batches == null) prepared else prepared + batches,
         outputTransformers = outputTransformers, tools = tools,
         onExecutedBatch = batches?.let { it::record },
-    ).collect { emit(it) }
+    ).collect { frame ->
+        if (frame is me.rerere.rikkahub.data.ai.GenerationChunk.Messages) {
+            frame.messages.lastOrNull()?.let(progress::remember)
+        }
+        emit(frame)
+    }
 }
 
 /** v1066: created per collection. Only IDs of actually executed batches, never arguments/results.
@@ -239,7 +249,7 @@ internal class RoundTableBatches : InputMessageTransformer {
 internal class RoundTablePageLedger {
     private data class Balance(
         val usage: TokenUsage?, val rows: List<BillingRequest>, val count: Int?, val steps: Int?,
-        val response: Long?, val generation: Long?,
+        val response: Long?, val generation: Long?, val traffic: IncrementalUsage? = null,
     ) {
         fun plus(current: UIMessage): Balance = Balance(
             usage.sum(current.cumulativeUsage ?: current.usage ?: current.lastUsage),
@@ -248,6 +258,13 @@ internal class RoundTablePageLedger {
             },
             count.add(current.cumulativeRequestCount), steps.add(current.stepCount),
             response.add(current.cumulativeResponseMs), generation.add(current.cumulativeGenerationMs),
+            when {
+                traffic == null -> current.incrementalUsage
+                current.incrementalUsage == null -> traffic
+                else -> current.incrementalUsage!!.let { new -> IncrementalUsage(
+                    traffic.requests + new.requests, traffic.hits + new.hits, traffic.savedBytes + new.savedBytes,
+                ) }
+            },
         )
 
         private fun Int?.add(next: Int?) = if (this == null) next else this + (next ?: 0)
@@ -272,7 +289,7 @@ internal class RoundTablePageLedger {
         val total = pages[raw.id]?.prior?.plus(raw) ?: return raw
         return raw.copy(
             cumulativeUsage = total.usage, cumulativeRequestCount = total.count,
-            billingRequests = total.rows, stepCount = total.steps,
+            billingRequests = total.rows, stepCount = total.steps, incrementalUsage = total.traffic,
             cumulativeResponseMs = total.response, cumulativeGenerationMs = total.generation,
         )
     }
@@ -280,11 +297,11 @@ internal class RoundTablePageLedger {
 
 // v1066: on a continuation handoff, reconcile only receipts skipped by the process-view throttle.
 internal fun roundTableReceiptChanged(saved: UIMessage?, raw: UIMessage): Boolean =
-    (saved?.cumulativeUsage != raw.cumulativeUsage || saved?.cumulativeRequestCount != raw.cumulativeRequestCount ||
+    (saved?.incrementalUsage != raw.incrementalUsage || saved?.cumulativeUsage != raw.cumulativeUsage || saved?.cumulativeRequestCount != raw.cumulativeRequestCount ||
         saved?.billingRequests.orEmpty() != raw.billingRequests || saved?.cumulativeResponseMs != raw.cumulativeResponseMs ||
         saved?.cumulativeGenerationMs != raw.cumulativeGenerationMs ||
         (raw.cumulativeUsage == null && raw.usage != null && saved?.usage != raw.usage)) &&
-        (raw.cumulativeUsage != null || raw.cumulativeRequestCount != null || raw.billingRequests.isNotEmpty() || raw.usage != null)
+        (raw.incrementalUsage != null || raw.cumulativeUsage != null || raw.cumulativeRequestCount != null || raw.billingRequests.isNotEmpty() || raw.usage != null)
 
 /** v1066: capture ownership before suspending. A stopped segment cannot charge its successor. */
 internal class RoundTableSnapshot(val attempt: Int, val raw: UIMessage) {
@@ -318,6 +335,7 @@ internal fun Conversation.withRoundTableReceipt(nodeId: Uuid, raw: UIMessage, la
         parts = if (finishFrame) raw.parts else before.parts,
         cumulativeUsage = raw.cumulativeUsage ?: raw.usage ?: before.cumulativeUsage,
         billingRequests = raw.billingRequests.ifEmpty { before.billingRequests },
+        incrementalUsage = raw.incrementalUsage ?: before.incrementalUsage,
         cumulativeRequestCount = raw.cumulativeRequestCount ?: before.cumulativeRequestCount,
         cumulativeResponseMs = raw.cumulativeResponseMs ?: before.cumulativeResponseMs,
         cumulativeGenerationMs = raw.cumulativeGenerationMs ?: before.cumulativeGenerationMs,

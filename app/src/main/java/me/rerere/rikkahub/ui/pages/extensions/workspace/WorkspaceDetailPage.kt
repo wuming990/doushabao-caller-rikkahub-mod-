@@ -1,10 +1,9 @@
 package me.rerere.rikkahub.ui.pages.extensions.workspace
 
+import android.content.Context
 import android.content.Intent
 import android.os.Build
-import android.provider.OpenableColumns
 import me.rerere.rikkahub.data.repository.DEFAULT_ROOTFS_URL
-import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -76,6 +75,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
@@ -98,6 +98,7 @@ import me.rerere.hugeicons.stroke.FileView
 import me.rerere.hugeicons.stroke.CloudServer
 import me.rerere.hugeicons.stroke.FingerPrint
 import me.rerere.hugeicons.stroke.Folder01
+import me.rerere.hugeicons.stroke.FolderAdd
 import me.rerere.hugeicons.stroke.FolderOpen
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Refresh01
@@ -129,6 +130,7 @@ import me.rerere.rikkahub.ui.components.ui.switchItem
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.fileSizeToString
+import me.rerere.rikkahub.utils.openFile
 import me.rerere.rikkahub.utils.writeClipboardText
 import me.rerere.ui.components.RikkaConfirmDialog
 import me.rerere.workspace.RootfsInstallProgress
@@ -162,20 +164,13 @@ fun WorkspaceDetailPage(id: String) {
     val pagerState = rememberPagerState { WorkspaceDetailTab.entries.size }
     var deleteTarget by remember { mutableStateOf<WorkspaceFileEntry?>(null) }
     var showInstallDialog by remember { mutableStateOf(false) }
+    var showCreateFolderDialog by remember { mutableStateOf(false) }
     var previewImageUri by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val filePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        val fileName = context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (nameIndex >= 0) cursor.getString(nameIndex) else null
-            } else null
-        } ?: uri.lastPathSegment ?: "imported_file"
-        val inputStream = context.contentResolver.openInputStream(uri) ?: return@rememberLauncherForActivityResult
-        vm.importFile(inputStream, fileName)
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        vm.importFiles(uris, context.contentResolver)
     }
     var exportTarget by remember { mutableStateOf<WorkspaceFileEntry?>(null) }
     val exportLauncher = rememberLauncherForActivityResult(
@@ -192,6 +187,16 @@ fun WorkspaceDetailPage(id: String) {
     }
 
     val onFilesTab = pagerState.currentPage == WorkspaceDetailTab.FILES.ordinal
+    val sandboxState by vm.sandboxState.collectAsStateWithLifecycle()
+
+    LifecycleResumeEffect(vm) {
+        vm.onResume()
+        onPauseOrDispose {}
+    }
+    LaunchedEffect(onFilesTab) {
+        // 打开文件页可能唤醒了沙箱, 切回来时更新状态
+        if (onFilesTab) vm.onFilesTabOpened() else vm.refreshSandboxStatus()
+    }
 
     BackHandler(enabled = onFilesTab && state.path.isNotBlank()) {
         vm.goUp()
@@ -210,14 +215,27 @@ fun WorkspaceDetailPage(id: String) {
                 navigationIcon = { BackButton() },
                 actions = {
                     if (onFilesTab) {
-                        IconButton(onClick = { filePicker.launch(arrayOf("*/*")) }) {
+                        IconButton(
+                            onClick = { filePicker.launch(arrayOf("*/*")) },
+                            enabled = !state.importing,
+                        ) {
                             Icon(
                                 HugeIcons.FileImport,
                                 contentDescription = stringResource(R.string.workspace_detail_import_file),
                             )
                         }
                     }
-                    IconButton(onClick = { vm.refresh() }) {
+                    IconButton(
+                        enabled = state.workspace != null,
+                        onClick = {
+                            // 不在文件页时只查状态, 不启动沙箱
+                            if (state.workspace?.isSandbox() == true && !onFilesTab) {
+                                vm.refreshSandboxStatus()
+                            } else {
+                                vm.refresh()
+                            }
+                        },
+                    ) {
                         Icon(HugeIcons.Refresh01, contentDescription = null)
                     }
                     if (state.workspace?.supportsTerminal() == true) {
@@ -258,6 +276,10 @@ fun WorkspaceDetailPage(id: String) {
                         onToolApprovalChange = vm::setToolApproval,
                         onShellCompatibilityModeChange = vm::setShellCompatibilityMode,
                         onEditSsh = { navController.navigate(Screen.WorkspaceSshEditor(id)) },
+                        sandboxState = sandboxState,
+                        onPauseSandbox = vm::pauseSandbox,
+                        onResetSandbox = vm::resetSandbox,
+                        onEditSandbox = { navController.navigate(Screen.WorkspaceSandboxEditor(id)) },
                     )
 
                     WorkspaceDetailTab.FILES -> WorkspaceFilesPage(
@@ -265,6 +287,7 @@ fun WorkspaceDetailPage(id: String) {
                         isActive = onFilesTab,
                         onSelectArea = vm::selectArea,
                         onGoUp = vm::goUp,
+                        onCreateFolder = { showCreateFolderDialog = true },
                         onResolveImage = { entry, area -> vm.resolveImageFile(entry, area) },
                         onOpen = { entry ->
                             when {
@@ -287,21 +310,7 @@ fun WorkspaceDetailPage(id: String) {
                                     }
 
                                     WorkspaceFileType.OTHER -> vm.exportToCacheFile(entry, context.cacheDir) { file ->
-                                        val uri = FileProvider.getUriForFile(
-                                            context,
-                                            "${context.packageName}.fileprovider",
-                                            file,
-                                        )
-                                        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(
-                                            file.extension.lowercase()
-                                        ) ?: "*/*"
-                                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                                            setDataAndType(uri, mime)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        runCatching {
-                                            context.startActivity(Intent.createChooser(intent, null))
-                                        }
+                                        runCatching { context.openFile(file) }
                                     }
                                 }
                             }
@@ -336,12 +345,29 @@ fun WorkspaceDetailPage(id: String) {
     }
 
     state.exportResult?.let { result ->
-        AlertDialog(
-            onDismissRequest = vm::dismissExportResult,
-            title = { Text("导出结果") },
-            text = { Text(result, modifier = Modifier.verticalScroll(rememberScrollState())) },
-            confirmButton = {
-                TextButton(onClick = vm::dismissExportResult) { Text(stringResource(R.string.common_confirm)) }
+        TransferResultDialog(
+            title = stringResource(R.string.workspace_detail_export_result),
+            summary = stringResource(R.string.workspace_detail_exported_count, result.succeeded, result.total),
+            failures = result.failures,
+            onDismiss = vm::dismissExportResult,
+        )
+    }
+
+    state.importResult?.let { result ->
+        TransferResultDialog(
+            title = stringResource(R.string.workspace_detail_import_result),
+            summary = stringResource(R.string.workspace_detail_imported_count, result.succeeded, result.total),
+            failures = result.failures,
+            onDismiss = vm::dismissImportResult,
+        )
+    }
+
+    if (showCreateFolderDialog) {
+        CreateFolderDialog(
+            onDismiss = { showCreateFolderDialog = false },
+            onConfirm = { name ->
+                vm.createDirectory(name)
+                showCreateFolderDialog = false
             },
         )
     }
@@ -363,7 +389,7 @@ fun WorkspaceDetailPage(id: String) {
         AlertDialog(
             onDismissRequest = vm::dismissInstallError,
             title = { Text(stringResource(R.string.workspace_detail_rootfs_install_failed)) },
-            text = { Text(message) },
+            text = { Text(message.ifBlank { stringResource(R.string.workspace_detail_rootfs_install_failed) }) },
             confirmButton = {
                 TextButton(onClick = vm::dismissInstallError) {
                     Text(stringResource(R.string.common_confirm))
@@ -417,6 +443,10 @@ private fun WorkspaceBasicPage(
     onToolApprovalChange: (String, Boolean) -> Unit,
     onShellCompatibilityModeChange: (Boolean) -> Unit,
     onEditSsh: () -> Unit,
+    sandboxState: SandboxUiState,
+    onPauseSandbox: () -> Unit,
+    onResetSandbox: () -> Unit,
+    onEditSandbox: () -> Unit,
 ) {
     val shellStatus = workspace?.shellStatus
     // 加载完成前按本地工作区展示
@@ -458,6 +488,17 @@ private fun WorkspaceBasicPage(
         if (workspace?.isSsh() == true) {
             item {
                 SshConnectionCard(workspace = workspace, onEdit = onEditSsh)
+            }
+        }
+        if (workspace?.isSandbox() == true) {
+            item {
+                WorkspaceSandboxCard(
+                    workspace = workspace,
+                    state = sandboxState,
+                    onPause = onPauseSandbox,
+                    onReset = onResetSandbox,
+                    onEdit = onEditSandbox,
+                )
             }
         }
         if (hasRootfs) {
@@ -710,11 +751,82 @@ private fun InstallRootfsDialog(
 }
 
 @Composable
+internal fun WorkspaceError.text(): String = detail ?: stringResource(messageRes, *args.toTypedArray())
+
+internal fun WorkspaceError.text(context: Context): String =
+    detail ?: context.getString(messageRes, *args.toTypedArray())
+
+@Composable
+private fun TransferResultDialog(
+    title: String,
+    summary: String,
+    failures: List<WorkspaceTransferFailure>,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(summary)
+                failures.forEach { Text("${it.name}: ${it.error.text()}") }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_confirm)) }
+        },
+    )
+}
+
+@Composable
+private fun CreateFolderDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var input by rememberSaveable { mutableStateOf("") }
+    val name = input.trim()
+    // 只在当前目录下建一层, 不接受路径
+    val invalid = name == "." || name == ".." || name.any { it == '/' || it == '\\' }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.chat_page_create_folder)) },
+        text = {
+            OutlinedTextField(
+                value = input,
+                onValueChange = { input = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text(stringResource(R.string.chat_page_folder_name)) },
+                isError = invalid,
+                singleLine = true,
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(name) },
+                enabled = name.isNotEmpty() && !invalid,
+            ) {
+                Text(stringResource(R.string.common_confirm))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.common_cancel))
+            }
+        },
+    )
+}
+
+@Composable
 private fun WorkspaceFilesPage(
     state: WorkspaceDetailState,
     isActive: Boolean,
     onSelectArea: (WorkspaceStorageArea) -> Unit,
     onGoUp: () -> Unit,
+    onCreateFolder: () -> Unit,
     onResolveImage: suspend (WorkspaceFileEntry, WorkspaceStorageArea) -> File?,
     onOpen: (WorkspaceFileEntry) -> Unit,
     onDelete: (WorkspaceFileEntry) -> Unit,
@@ -763,18 +875,35 @@ private fun WorkspaceFilesPage(
                         path = state.path,
                         canGoUp = state.path.isNotBlank(),
                         onGoUp = onGoUp,
+                        onCreateFolder = onCreateFolder,
                     )
                     // 刷新时保留现有列表, 只在顶部提示正在加载
                     if (showLoading && state.entries.isNotEmpty()) {
                         LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }
                     if (state.exporting) {
-                        ExportProgressCard(
+                        TransferProgressCard(
+                            label = stringResource(
+                                R.string.workspace_detail_exporting,
+                                state.exportCompleted,
+                                state.exportTotal,
+                            ),
                             completed = state.exportCompleted,
                             total = state.exportTotal,
                         )
                     }
-                    state.error?.let { ErrorCard(it) }
+                    if (state.importing) {
+                        TransferProgressCard(
+                            label = stringResource(
+                                R.string.workspace_detail_importing,
+                                state.importCompleted,
+                                state.importTotal,
+                            ),
+                            completed = state.importCompleted,
+                            total = state.importTotal,
+                        )
+                    }
+                    state.error?.let { ErrorCard(it.text()) }
                 }
             }
 
@@ -838,7 +967,7 @@ private fun WorkspaceFilesPage(
                 colors = CustomColors.floatingToolbarColors,
                 leadingContent = {
                     IconButton(onClick = { exitSelection() }) {
-                        Icon(HugeIcons.Cancel01, contentDescription = "取消多选")
+                        Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.workspace_detail_exit_selection))
                     }
                 },
                 trailingContent = {
@@ -847,7 +976,12 @@ private fun WorkspaceFilesPage(
                             selectedPaths = if (allSelected) emptySet() else files.map { it.path }.toSet()
                         },
                     ) {
-                        Icon(HugeIcons.CheckList, contentDescription = if (allSelected) "取消全选" else "全选")
+                        Icon(
+                            HugeIcons.CheckList,
+                            contentDescription = stringResource(
+                                if (allSelected) R.string.chat_page_deselect_all else R.string.chat_page_select_all
+                            ),
+                        )
                     }
                 },
             ) {
@@ -861,7 +995,7 @@ private fun WorkspaceFilesPage(
                         modifier = Modifier.size(ButtonDefaults.IconSize),
                     )
                     Spacer(Modifier.width(ButtonDefaults.IconSpacing))
-                    Text("导出 (${selectedFiles.size})")
+                    Text("${stringResource(R.string.common_export)} (${selectedFiles.size})")
                 }
             }
         }
@@ -903,6 +1037,7 @@ private fun WorkspacePathBar(
     path: String,
     canGoUp: Boolean,
     onGoUp: () -> Unit,
+    onCreateFolder: () -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -910,7 +1045,7 @@ private fun WorkspacePathBar(
         color = CustomColors.listItemColors.containerColor,
     ) {
         Row(
-            modifier = Modifier.padding(start = 4.dp, top = 4.dp, bottom = 4.dp, end = 20.dp),
+            modifier = Modifier.padding(4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -930,12 +1065,19 @@ private fun WorkspacePathBar(
                 // 路径太长时省略开头，当前所在的目录始终看得到
                 overflow = TextOverflow.StartEllipsis,
             )
+            FilledTonalIconButton(onClick = onCreateFolder) {
+                Icon(
+                    HugeIcons.FolderAdd,
+                    contentDescription = stringResource(R.string.chat_page_create_folder),
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun ExportProgressCard(
+private fun TransferProgressCard(
+    label: String,
     completed: Int,
     total: Int,
 ) {
@@ -949,7 +1091,7 @@ private fun ExportProgressCard(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "正在导出 $completed/$total",
+                text = label,
                 style = MaterialTheme.typography.bodyMedium,
             )
             LinearWavyProgressIndicator(
@@ -1010,7 +1152,7 @@ private fun WorkspaceFileItem(
             .combinedClickable(
                 onClick = onOpen,
                 onLongClick = if (entry.isDirectory) null else onLongClick,
-                onLongClickLabel = if (entry.isDirectory) null else "选择文件",
+                onLongClickLabel = if (entry.isDirectory) null else stringResource(R.string.workspace_detail_select_file),
             ),
         shape = shape,
         color = containerColor,
@@ -1194,14 +1336,17 @@ private fun rememberDelayedVisibility(loading: Boolean, delayMillis: Long = 300)
     return visible
 }
 
-/** 列表里展示的状态: 远程工作区显示连接地址, 本地工作区显示 shell 状态 */
 @Composable
-internal fun WorkspaceEntity.statusLabel(): String =
-    if (isSsh()) {
-        sshSettings()?.let { "SSH · ${it.username}@${it.host}" } ?: "SSH"
-    } else {
-        shellStatus.toShellStatusLabel()
-    }
+internal fun WorkspaceEntity.statusLabel(): String = when {
+    isSsh() -> sshSettings()?.let { "SSH · ${it.username}@${it.host}" } ?: "SSH"
+
+    isSandbox() -> listOfNotNull(
+        stringResource(R.string.workspace_page_type_sandbox),
+        sandboxSettings()?.service?.label(),
+    ).joinToString(" · ")
+
+    else -> shellStatus.toShellStatusLabel()
+}
 
 @Composable
 internal fun String.toShellStatusLabel(): String = when (this) {

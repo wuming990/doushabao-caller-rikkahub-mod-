@@ -16,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.localFileUrls
@@ -45,6 +46,8 @@ internal class StreamingReply(
     private var messageId: Uuid? = continued
     private val pending = Channel<Unit>(Channel.CONFLATED)
     private var stopped = false
+    private var batchPreview: UIMessage? = null
+    private var lastPublished: UIMessage? = null
 
     private fun ownsReply() = session.incarnation == incarnation && session.streamingReply === this
 
@@ -72,6 +75,7 @@ internal class StreamingReply(
             }
             val preserveSelection = node != null && stored == null && node.currentMessage.id != (messageId ?: startSelection)
             messageId = value.id
+            lastPublished = value
             val nextState = current.upsertMessage(nodeId, value)
             if (!preserveSelection) nextState else {
                 val nodes = nextState.messageNodes.toMutableList()
@@ -85,8 +89,16 @@ internal class StreamingReply(
         return true
     }
 
+    // v1082: UI-only until the complete, ordered batch is published. Guard late callbacks by generation.
+    internal fun previewTools(message: UIMessage) = synchronized(session) {
+        if (ownsReply() && !stopped) {
+            batchPreview = message
+            LiveTools.show(session.id,nodeId,this,message)
+        }
+    }
+
     internal fun runningToolAnswer(): ApprovalReply? = synchronized(session) {
-        if (!ownsReply() || stopped) null else messageId?.let { ApprovalReply(nodeId, it) }
+        if (!ownsReply() || stopped) null else (messageId ?: batchPreview?.id)?.let { ApprovalReply(nodeId, it) }
     }
 
     fun requestSave() { pending.trySend(Unit) }
@@ -98,10 +110,40 @@ internal class StreamingReply(
     // v1075: a new send may acquire the job slot while a cancelled HTTP stream is still unwinding.
     fun settleStopped() = synchronized(session) {
         if (ownsReply() && !stopped) {
+            catchUpTools()
             stopped = true
             finishVisibleReply()
             requestSave()
         }
+    }
+
+    // The IO producer may precede the first UI frame, or be in the next batch already.
+    // Only when stopping, recover its confirmed slots if the visible reply is still our last
+    // publication. Never overwrite an edit, resurrect a removed reply, or roll back newer text.
+    private fun catchUpTools() {
+        val preview = batchPreview ?: return
+        val node = session.state.value.messageNodes.firstOrNull { it.id == nodeId }
+        val visible = node?.messages?.firstOrNull { it.id == messageId }
+        if (visible != null) {
+            if (visible.id != preview.id) return
+            val prior = lastPublished
+            if (prior != null && visible.copy(modelSnapshot = prior.modelSnapshot) != prior) return
+            val oldTools = visible.getTools()
+            val upcoming = preview.getTools()
+            if (oldTools.size > upcoming.size || oldTools.indices.any { i ->
+                    val tool = oldTools[i]
+                    val next = upcoming[i]
+                    tool.isExecuted && tool != next || tool.toolCallId != next.toolCallId ||
+                        !next.toolName.startsWith(tool.toolName) || !next.input.startsWith(tool.input)
+                }) return
+            if (oldTools.size == upcoming.size && oldTools.indices.all { oldTools[it].input == upcoming[it].input }) return
+        }
+        val current = preview.copy(parts = preview.parts.map { part ->
+            if (part is UIMessagePart.Tool && !part.isExecuted) part.copy(startedAt=null,finishedAt=null,
+                metadata=part.metadata?.let { kotlinx.serialization.json.JsonObject(it - me.rerere.rikkahub.data.ai.TIMING_KEY) })
+            else part
+        })
+        publish(listOf(current))
     }
 
     private fun finishVisibleReply() {
@@ -109,9 +151,14 @@ internal class StreamingReply(
             if (!ownsReply()) return@tryUpdate null
             val last = current.messageNodes.lastOrNull { it.id == nodeId }
                 ?.messages?.firstOrNull { it.id == messageId }
-            val settled = if (last == null) current else current.upsertMessage(nodeId, last.finishReasoning())
+            val settled = if (last == null) current else {
+                val parts = LiveTools.parts(session.id,nodeId,last,this)
+                current.upsertMessage(nodeId, last.copy(parts = parts).finishReasoning())
+            }
             settled.copy(updateAt = Instant.now())
         }
+        LiveTools.clear(session.id,nodeId,this)
+        batchPreview = null
     }
 
     /** The writer is a child of the generation, not the page. A slow write may leave at most one wakeup. */
@@ -145,6 +192,7 @@ internal class StreamingReply(
                 withContext(NonCancellable) {
                     pending.close()
                     writer.cancelAndJoin()
+                    if (cause != null) synchronized(session) { if (ownsReply() && !stopped) catchUpTools() }
                     finishVisibleReply()
                     try {
                         withContext(io) { saveLatest(settle = true) }
@@ -155,7 +203,10 @@ internal class StreamingReply(
                     }
                 }
             } finally {
-                synchronized(session) { if (session.streamingReply === this@StreamingReply) session.streamingReply = null }
+                synchronized(session) {
+                    if (session.streamingReply === this@StreamingReply) session.streamingReply = null
+                    LiveTools.clear(session.id,nodeId,this@StreamingReply)
+                }
                 session.release()
             }
         }

@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.data.ai.transformers
 
 import kotlinx.coroutines.test.runTest
+import me.rerere.rikkahub.data.model.SandboxService
+import me.rerere.rikkahub.data.model.SandboxWorkspaceSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -8,6 +10,44 @@ import org.junit.Test
 import java.io.IOException
 
 class WorkspaceReminderTransformerTest {
+
+    @Test fun `local prompt retains terminal preference and file delivery`() {
+        val entity = me.rerere.rikkahub.data.db.entity.WorkspaceEntity("local", "test", "test", createdAt=0, updatedAt=0)
+        val workspace = me.rerere.rikkahub.data.ai.tools.BoundWorkspace(entity, me.rerere.workspace.WorkspaceLayout("/workspace", listOf("/workspace")))
+        val factory = Class.forName("me.rerere.rikkahub.data.ai.transformers.WorkspaceReminderTransformerKt")
+            .declaredMethods.single { it.name == "buildWorkspacePrompt" }.apply { isAccessible = true }
+        val text = factory.invoke(null,workspace,"test",true,"/bin/bash",null) as String
+        assertTrue(text.contains("Prefer `workspace_shell` for tasks that standard Unix tools handle well"))
+        assertTrue(text.contains("`workspace_edit_file`") && text.contains("`workspace_publish_file`"))
+        assertTrue(!text.contains("Use local file query tools when offered"))
+    }
+
+    @Test
+    fun `sandbox links are only offered with public access`() {
+        val settings = SandboxWorkspaceSettings(
+            service = SandboxService.CUSTOM,
+            apiUrl = "https://api.example.com",
+            domain = "example.com",
+            template = "base",
+            workspaceDir = "/home/user",
+        )
+        assertTrue(!sandboxPortsLine(settings).contains("https://"))
+
+        assertTrue(sandboxPortsLine(settings.copy(publicAccess = true)).contains("https://<port>-<sandbox host>"))
+    }
+
+    @Test
+    fun `file links are only offered where the app can open them`() {
+        val local = fileLinksLine("/workspace", canOpen = true, showsImages = true)
+        assertTrue(local.contains("](/workspace/report.html)"))
+        assertTrue(local.contains("![description](/workspace/chart.png)"))
+
+        val remote = fileLinksLine("/home/user", canOpen = true, showsImages = false)
+        assertTrue(remote.contains("](/home/user/report.html)"))
+        assertTrue(!remote.contains("!["))
+
+        assertTrue(!fileLinksLine("/home/user", canOpen = false, showsImages = false).contains("]("))
+    }
 
     @Test
     fun `os-release should prefer pretty name`() {

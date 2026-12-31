@@ -45,6 +45,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.CookieJar
+import okio.utf8Size
 import okhttp3.logging.HttpLoggingInterceptor
 
 /**
@@ -68,6 +69,13 @@ class GeminiWebProvider(
 ) : Provider<ProviderSetting.GeminiWeb> {
     // v1043：图片上传不复用网页登录 Cookie，也不进入通用请求日志（日志拦截器会读取请求体）。
     private val uploadClient: OkHttpClient by lazy { geminiImageUploadClient(client) }
+
+    // v1088: a slow video can take longer than the picture deadline; preserve I/O timeouts and cancellation.
+    private val videoClient by lazy { uploadClient.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS).build() }
+    private val videoUploads = GeminiVideoUploads()
+    private val conversations = WebConversation()
+    internal var accountBook: WebAccounts? = null
+    private val attached = WebFileReferences()
 
     // v1047：仅模型设置页的两次已有请求不进入通用请求日志；保留代理、跳转和其他拦截器。
     // v1051：扩展到本通道全部带登录信息的请求；其他供应商仍使用原客户端。
@@ -111,6 +119,7 @@ class GeminiWebProvider(
     // v1020：每次按当前账号查询，不能缓存成全局固定名单，也不能把别的账号目录串进来。
     override suspend fun listModels(providerSetting: ProviderSetting.GeminiWeb): List<Model> =
         withContext(Dispatchers.IO) {
+            accountBook?.checkAccess(providerSetting)
             val cookie = cookieOf(providerSetting)
             val home = GeminiListStep("打开首页时")
             val session = home.read { fetchSession(providerSetting, cookie, home) }
@@ -127,12 +136,11 @@ class GeminiWebProvider(
      * v1050：登录窗口拿到的 Cookie 只能算“候选登录态”。真正写入设置前，先用这份候选
      * Cookie 请求一次 Gemini 首页；只确认首页与会话资料，不读取模型名单，也不发送聊天内容。
      */
-    suspend fun verifyLoginHome(providerSetting: ProviderSetting.GeminiWeb) =
+    suspend fun verifyLoginHome(providerSetting: ProviderSetting.GeminiWeb): String? =
         withContext(Dispatchers.IO) {
             val cookie = cookieOf(providerSetting)
             val home = GeminiListStep("验证登录时")
-            home.read { fetchSession(providerSetting, cookie, home) }
-            Unit
+            home.read { fetchSession(providerSetting, cookie, home, identify = true) }.email
         }
 
     override suspend fun generateText(
@@ -143,7 +151,10 @@ class GeminiWebProvider(
         var collected = listOf(UIMessage(role = MessageRole.ASSISTANT, parts = emptyList()))
         val handler = StreamChunkHandler(params.model)
         var reportedModel = params.model.modelId
-        streamText(providerSetting, messages, params).collect { chunk ->
+        val incoming = if (messages is WebChatInput && messages.answerId == null) {
+            WebChatInput(messages, messages.turn, collected.single().id)
+        } else messages
+        streamText(providerSetting, incoming, params).collect { chunk ->
             collected = handler.handle(collected, chunk)
             if (chunk is StreamChunk.Finish) reportedModel = chunk.model ?: reportedModel
         }
@@ -160,20 +171,82 @@ class GeminiWebProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): Flow<StreamChunk> = flow {
+        val turn=(messages as? WebChatInput)?.turn
+        val chosen=turn?.nextLogin?.takeIf { it.id==providerSetting.id } ?: providerSetting
+        val bound = turn?.boundLogin==true || messages.lastOrNull()?.getTools()?.any { it.webOrigin()!=null }==true ||
+            messages.lastOrNull { it.role==MessageRole.USER && !it.isSynthetic }?.parts?.any { it is UIMessagePart.Video }==true
+        if (bound && turn!=null) turn.boundLogin=true
+        if (chosen.connectionProbe) accountBook?.checkAccess(chosen)
+        val active=if (chosen.connectionProbe) chosen else accountBook?.route(chosen,bound) ?: chosen
+        if (turn!=null && !active.sameBook(chosen)) turn.nextLogin=active
+        if (active.connectionProbe || active.localLogins.isNotEmpty() || accountBook?.managed(active)==true) {
+            check(sameWebLogin(active.mergeCustomHeaders(params.customHeaders),cookieOf(active))) {
+                "自定义请求头与所选的 Gemini 网页版账号冲突，请先调整账号请求头"
+            }
+        }
+        requestOnce(active,messages,params).catch { problem ->
+            // Only a model usage-limit frame is sufficient. HTTP 429, temporary blocking,
+            // homepage errors and quota-read failures are not proof of exhaustion.
+            if (!active.connectionProbe && problem is GeminiWebProtocolProblem && problem.webCode==1037 &&
+                sameWebLogin(active.mergeCustomHeaders(params.customHeaders),cookieOf(active))) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    val next=accountBook?.exhausted(active)
+                    if (!bound && next!=null && turn!=null) turn.nextLogin=next
+                } catch (cancel:CancellationException) {throw cancel} catch (_:Exception) { /* retain original error */ }
+            }
+            throw problem
+        }.collect { emit(it) }
+    }.deliverGeminiWebFailures()
+
+    private fun requestOnce(providerSetting: ProviderSetting.GeminiWeb, messages: List<UIMessage>,
+        params: TextGenerationParams): Flow<StreamChunk> = flow {
+        (messages as? WebChatInput)?.turn?.checkAccepted()
         val cookie = cookieOf(providerSetting)
         // v1043：网页通道原来只把 Text parts 拼进 prompt，图片会在这里静默丢失。
         // 先上传本轮上下文中仍存在的图片，再把 Google 返回的引用放入 inner[0][3]。
         val session = fetchSession(providerSetting, cookie)
         val webModel = resolveGeminiWebModel(fetchCatalog(providerSetting, cookie, session), params.model.modelId)
-        val upload = uploadImages(messages)
-        val prompt = buildPrompt(messages, upload)
+        val merged = providerSetting.mergeCustomHeaders(params.customHeaders)
+        val sameLogin = sameWebLogin(merged, cookie)
+        val chat = messages as? WebChatInput
+        val owner = params.sessionId?.takeIf { !it.isBlank() && chat != null && sameLogin }
+            ?.let { webToolOrigin(providerSetting, it) }
+        val toolOwner = owner?.takeIf { providerSetting.enableWebTools }
+        val selectedWire = geminiWebThinkingWire(params.reasoningLevel, webModel.isArgonModel())
+        val offer = if (toolOwner != null && params.tools.isNotEmpty()) WebToolOffer(params.tools, toolOwner) else null
+        val lines = webLines(messages,toolOwner)
+        val cacheKey = owner?.let {
+            webFingerprint(listOf(it,params.model.id,webModel.modelId,webModel.number,webModel.capacity,
+                webModel.capacityField,selectedWire,providerSetting.useNewWebRequest,
+                providerSetting.enableWebTools,params.reasoningLevel,offer?.catalog,providerSetting.buildLabel,
+                providerSetting.userAgent,merged.names().sorted().map { name ->
+                    name to merged.values(name).map { value -> webFingerprint(value.toByteArray()) }
+                }).joinToString("\u0000").toByteArray())
+        }
+        val step = conversations.begin(cacheKey,lines,trustedImageRoots,chat)
+        val selected = step.input
+        val media = uploadMedia(selected, providerSetting, sameLogin, chat, owner)
+        val fullText = buildPrompt(selected, media)
+        val largeCatalog = offer != null && step.metadata == null && offer.catalogLine.toByteArray().size >= WEB_TEXT_ATTACHMENT_BYTES / 2
+        val instructions = offer?.describe(step.metadata != null || largeCatalog).orEmpty()
+        val raw = if (chat != null) {
+            (if (largeCatalog) "${offer?.catalogLine}\n\n$fullText" else fullText).toByteArray()
+        } else null
+        val asFile = raw != null && (largeCatalog || raw.size.toLong() + instructions.toByteArray().size >= WEB_TEXT_ATTACHMENT_BYTES ||
+            (chat?.turn?.preferFile == true && raw.size > 16384))
+        val upload = if (asFile) attachText(media,checkNotNull(raw),owner,checkNotNull(chat)) else media
+        val main = if (asFile) webAttachmentPrompt(selected.lastOrNull()?.takeIf {
+            it.message.role == MessageRole.USER && !it.message.isSynthetic }?.text) else fullText
+        val prompt = if (instructions.isEmpty()) main else "$main\n\n$instructions"
 
         val requestUuid = UUID.randomUUID().toString()
         // v1022: actually send the selected tier; previously every request was hardcoded to low=1.
-        val thinkingWire = geminiWebThinkingWire(params.reasoningLevel, webModel.isArgonModel())
+        val thinkingWire = selectedWire
         val fReq = buildFReq(
             prompt, webModel, requestUuid, thinkingWire, upload.references,
             useNewWebRequest = providerSetting.useNewWebRequest,
+            metadata = step.metadata,
         )
 
         val body = buildString {
@@ -207,7 +280,6 @@ class GeminiWebProvider(
             .header("x-goog-ext-73010989-jspb", "[0]")
             .header("x-goog-ext-73010990-jspb", "[0,0,0]")
         sapisidHash(cookie)?.let { builder.header("authorization", it) }
-        val merged = providerSetting.mergeCustomHeaders(params.customHeaders)
         for (index in 0 until merged.size) {
             builder.header(merged.name(index), merged.value(index))
         }
@@ -217,25 +289,119 @@ class GeminiWebProvider(
             "streamText requested=${params.model.modelId} selected=${webModel.modelId} name=${webModel.displayName} number=${webModel.number} capacity=${webModel.capacity} thinking=$thinkingWire bl=${session.buildLabel}",
         )
 
-        withWebResponse(builder.post(body.toRequestBody(FORM_MEDIA)).build()) { response ->
+        val request = builder.post(body.toRequestBody(FORM_MEDIA)).build()
+        currentCoroutineContext().ensureActive()
+        val attempt = chat?.turn?.traffic?.submitted()
+        withWebResponse(request) { response ->
             requireSuccessful(response)
             val source = response.body?.source() ?: error("Gemini 网页版返回空内容")
             val decoder = GeminiWebStreamDecoder(json)
+            var visible = false
+            // Only the most recent snapshots are useful. Do not let an unbound delta reach the
+            // display or the interrupted-response retry history before the remote chat matches.
+            val pending = linkedMapOf<String,StreamChunk>()
+            fun preserveDraft() {
+                if (chat == null || !visible || !upload.exactMedia || !decoder.sessionConfirmed(step.metadata)) return
+                val partial = decoder.currentText
+                if (partial.isBlank() || partial.webNoticePrefix() || offer?.mayBeCommand(partial) == true) return
+                chat.turn.partial = step.draft(decoder.savedTextDraft(), partial, chat)
+            }
+            try {
             readGeminiWebFrames(source, json) { frame ->
                 for (row in geminiWebRows(frame)) {
-                    for (chunk in decoder.accept(row)) emit(chunk)
+                    val chunks = try {
+                        decoder.accept(row).also { if (chat != null) decoder.verifySession(step.metadata, false) }
+                    } catch (failure: java.io.IOException) {
+                        // 1003 does not identify which attachment. Never blindly replay a mixed batch.
+                        if (failure.isWebAttachmentRejection() && upload.references?.size == 1) {
+                            videoUploads.invalidate(upload.videos)
+                            attached.invalidate(upload.keys.singleOrNull())
+                        }
+                        throw failure
+                    }
+                    val confirmed = decoder.sessionConfirmed(step.metadata)
+                    if (!confirmed || pending.isNotEmpty()) {
+                        for (event in chunks) when (event) {
+                            is StreamChunk.TextSnapshot -> pending[event.id] = event
+                            is StreamChunk.ReasoningSnapshot -> pending[event.id] = event
+                            else -> Unit
+                        }
+                    }
+                    if (!confirmed) continue
+                    val safeChunks = if (pending.isEmpty()) chunks else pending.values.toList().also { pending.clear() }
+                    for (chunk in safeChunks) {
+                        if (chunk !is StreamChunk.TextSnapshot || chat == null) { emit(chunk); continue }
+                        val reserved = offer?.mayBeCommand(chunk.text) == true || chunk.text.webNoticePrefix()
+                        if (reserved) {
+                            if (visible) emit(chunk.copy(text = ""))
+                            visible = false
+                        } else {
+                            emit(chunk)
+                            visible = chunk.text.isNotEmpty()
+                        }
+                    }
+                }
+            }
+            } catch (broken: java.io.IOException) {
+                currentCoroutineContext().ensureActive()
+                // Only an already confirmed, visible, saved prose answer can outlive a socket
+                // failure after the final frame. Never infer completion of a command this way.
+                val confirmed = broken !is GeminiWebProtocolProblem && chat != null && visible &&
+                    decoder.sessionConfirmed(step.metadata) && !decoder.currentText.webNoticePrefix() &&
+                    offer?.mayBeCommand(decoder.currentText) != true && decoder.continuation() != null
+                if (!confirmed) {
+                    if (broken !is GeminiWebProtocolProblem) preserveDraft()
+                    throw broken
                 }
             }
             // v1020：只有 Google 真正完成才 stop；中途 EOF 保留截断事实，交给现有续跑机制。
-            emit(decoder.finish(webModel.modelId))
+            val finish = decoder.finish(webModel.modelId)
+            val text = decoder.currentText
+            if (chat != null && text.webUnavailable()) {
+                chat.turn.preferFile = true
+                throw GeminiWebProtocolProblem("Gemini 目前无法回答。请稍后重试。")
+            }
+            if (offer?.mayBeCommand(text) == true && finish.terminatedWithoutSentinel) {
+                throw GeminiWebProtocolProblem("Gemini 网页版工具指令中断，未执行。")
+            }
+            if (chat != null) decoder.verifySession(step.metadata, true)
+            val calls = if (!finish.terminatedWithoutSentinel) offer?.read(text).orEmpty() else emptyList()
+            if (calls.isNotEmpty()) decoder.verifyAction()
+            if (chat != null && calls.isEmpty() && !visible && text.isNotEmpty()) {
+                emit(StreamChunk.TextSnapshot(id = "gemini-web", text = text))
+            }
+            if (finish.terminatedWithoutSentinel) preserveDraft()
+            if (!finish.terminatedWithoutSentinel) {
+                if (step.metadata != null && attempt != null) {
+                    // Conservative byte estimate: omitted UTF-8 input only. Do not open media again,
+                    // or count image references as full uploads, network headers or server tokens.
+                    val omitted = lines.size - selected.size
+                    val skipped = (0 until omitted).sumOf { lines[it].text.utf8Size() }
+                    attempt.acceptedDelta(skipped)
+                }
+                videoUploads.accepted(upload.videos)
+                currentCoroutineContext().ensureActive()
+                attached.accepted(upload.keys)
+                if (upload.exactMedia) {
+                    val ids = decoder.continuation()
+                    if (ids != null && chat != null && step.resumePrefix != null) {
+                        chat.turn.reconcile = { final ->
+                            if (final.id == chat.answerId) step.commitVisible(ids, final, toolOwner)
+                        }
+                    } else step.finish(ids, text, calls, chat?.answerId)
+                }
+                for (call in calls) for (event in call.webEvents()) emit(event)
+            }
+            emit(if (calls.isEmpty()) finish else finish.copy(finishReason = "tool_calls"))
         }
-    }.deliverGeminiWebFailures()
+    }
 
     private data class WebSession(
         val at: String,
         val buildLabel: String,
         val sid: String,
         val clientSessionUuid: String = UUID.randomUUID().toString().uppercase(java.util.Locale.ROOT),
+        val email: String? = null,
     )
 
     private fun cookieOf(providerSetting: ProviderSetting.GeminiWeb): String {
@@ -284,11 +450,28 @@ class GeminiWebProvider(
         step: GeminiListStep? = null,
     ): List<GeminiWebModel> {
         // v1046：采用网页报告的 [1] 参数；Gemini-API #381 有旧 [] 400、新 [1] 200 的对照。
-        val rpc = buildJsonArray { add("otAQ7b"); add("[1]"); add(JsonNull); add("generic") }
+        return parseGeminiWebCatalog(readAccountRows(setting,cookie,session,step,false),json)
+    }
+
+    // v1090: only the individual card's manual refresh calls this. Never called by login,
+    // listModels, generation, retries or routing. Keep this out of the automatic getQuota path.
+    internal suspend fun readWebUsage(setting:ProviderSetting.GeminiWeb, onEmail: (String?) -> Unit = {}) = withContext(Dispatchers.IO) {
+        val cookie=cookieOf(setting)
+        val step=GeminiListStep("读取用量时")
+        val session=fetchSession(setting,cookie,step,identify=true)
+        onEmail(session.email)
+        parseWebQuota(readAccountRows(setting,cookie,session,step,true),System.currentTimeMillis())
+    }
+
+    private suspend fun readAccountRows(setting:ProviderSetting.GeminiWeb,cookie:String,session:WebSession,
+        step: GeminiListStep?, usage:Boolean):List<JsonArray> {
+        val rpcName=if(usage) WEB_USAGE_RPC else "otAQ7b"
+        val source=if(usage) "%2Fusage" else "%2Fapp"
+        val rpc = buildJsonArray { add(rpcName); add(if(usage) "[]" else "[1]"); add(JsonNull); add("generic") }
         val fReq = buildJsonArray { add(buildJsonArray { add(rpc) }) }.toString()
         val body = "at=" + java.net.URLEncoder.encode(session.at, "UTF-8") +
             "&f.req=" + java.net.URLEncoder.encode(fReq, "UTF-8")
-        val url = STATUS_URL + "?rpcids=otAQ7b&source-path=%2Fapp&hl=zh-CN&rt=c&_reqid=" +
+        val url = STATUS_URL + "?rpcids=$rpcName&source-path=$source&hl=zh-CN&rt=c&_reqid=" +
             (100000..999999).random() + "&bl=" + java.net.URLEncoder.encode(session.buildLabel, "UTF-8") +
             (if (session.sid.isNotBlank()) "&f.sid=" + java.net.URLEncoder.encode(session.sid, "UTF-8") else "")
         val request = Request.Builder().url(url)
@@ -305,13 +488,14 @@ class GeminiWebProvider(
             val rows = mutableListOf<JsonArray>()
             val source = response.body?.source() ?: error("Gemini 网页版模型列表为空")
             readGeminiWebFrames(source, json) { frame -> rows.addAll(geminiWebRows(frame)) }
-            parseGeminiWebCatalog(rows, json)
+            rows
         }
     }
 
     /** 从 /app 页面取 at（SNlM0e）、bl（cfb2h）、f.sid（FdrFJe）。正则与 Gemini-API 一致。 */
     private suspend fun fetchSession(
         providerSetting: ProviderSetting.GeminiWeb, cookie: String, step: GeminiListStep? = null,
+        identify: Boolean = false,
     ): WebSession {
         val builder = Request.Builder()
             .url(APP_URL)
@@ -348,6 +532,7 @@ class GeminiWebProvider(
             at = at,
             buildLabel = bl,
             sid = pick("FdrFJe"),
+            email = if (identify) me.rerere.rikkahub.data.ai.account.webAccountEmail(html) else null,
         )
     }
 
@@ -376,18 +561,81 @@ class GeminiWebProvider(
         return "SAPISIDHASH ${epoch}_$digest"
     }
 
-    private data class UploadedImage(val reference: String, val name: String)
-    private data class ImageBatch(val references: JsonArray?, val notes: Map<Int, List<String>>)
+    private data class UploadedMedia(val reference: String, val name: String)
+    private data class MediaBatch(
+        val references: JsonArray?, val notes: Map<Int, List<String>>,
+        val videos: List<GeminiVideoUploads.Receipt>,
+        val keys: List<String?>,
+        val exactMedia: Boolean,
+    )
 
-    private suspend fun uploadImages(messages: List<UIMessage>): ImageBatch {
-        val latestUser = messages.indexOfLast { it.role == MessageRole.USER && !it.isSynthetic }
-        val uploaded = linkedMapOf<String, UploadedImage>()
+    private suspend fun attachText(media: MediaBatch, bytes: ByteArray, owner: String?, chat: WebChatInput): MediaBatch {
+        val key = owner?.let { "$it:txt:${webFingerprint(bytes)}" }
+        val ref = attached.use(key) {
+            val request = buildGeminiFileUpload("message.txt",bytes.toRequestBody("text/plain; charset=utf-8".toMediaType()),DEFAULT_PUSH_ID)
+            chat.turn.upload {
+                withWebResponse(request, uploadClient) { response ->
+                    if (!response.isSuccessful) {
+                        val detail="长文本附件上传失败，HTTP ${response.code}"
+                        if (response.code in setOf(400,413,415,422)) throw VideoUploadRefused(detail)
+                        error(detail)
+                    }
+                    try { parseGeminiImageRef(response).also { require('/' in it.removePrefix("/")) } }
+                    catch (_: IllegalArgumentException) { throw VideoUploadRefused("长文本附件上传回执无效，未发送残缺消息。") }
+                }
+            }
+        }
+        val item=buildJsonArray { add(buildJsonArray { add(ref) });add("message.txt") }
+        return media.copy(references=JsonArray(media.references.orEmpty()+listOf(item)),keys=media.keys+key)
+    }
+
+    private suspend fun uploadMedia(lines: List<WebLine>, provider: ProviderSetting.GeminiWeb,
+        sameLogin: Boolean, chat: WebChatInput?, owner: String?): MediaBatch {
+        val latestUser = lines.indexOfLast { it.message.role == MessageRole.USER && !it.message.isSynthetic }
+        val keys = mutableListOf<String?>()
+        var exactMedia = true
+        val uploaded = linkedMapOf<Pair<Boolean, String>, UploadedMedia>()
+        val route by lazy { checkNotNull(webVideoRoute(provider)) }
+        val receipts = mutableListOf<GeminiVideoUploads.Receipt>()
         val notes = mutableMapOf<Int, MutableList<String>>()
-        for ((index, message) in messages.withIndex()) {
-            if (message.role != MessageRole.USER || message.isSynthetic) continue
-            for (image in message.parts.filterIsInstance<UIMessagePart.Image>()) {
+        for ((index, line) in lines.withIndex()) {
+            val message = line.message
+            if (!line.isToolResult && (message.role != MessageRole.USER || message.isSynthetic)) continue
+            for (image in message.parts) {
+                if (image is UIMessagePart.Video) {
+                    if (chat == null || chat.turn.tableTools || message.fromGroupChat || message.fromRoundTable || message.isContextCheckpoint) continue
+                    val note = notes.getOrPut(index) { mutableListOf() }
+                    if (image.metadata?.get(GEMINI_VIDEO_OWNER) != JsonPrimitive(route) ||
+                        image.metadata?.containsKey("codexVideoOwner") == true) {
+                        if (index == latestUser) error("这段视频不属于当前 Gemini 网页版账号，请重新选择视频。")
+                        note.add("[其他通道的视频，未附原片。]")
+                        continue
+                    }
+                    if (!sameLogin) {
+                        if (index == latestUser) error("自定义请求头覆盖了网页登录账号。请移除冲突的账号请求头后再发视频。")
+                        note.add("[当前账号不同，未附历史视频。]")
+                        continue
+                    }
+                    val key = true to image.url
+                    val item = uploaded[key] ?: try {
+                        val clip = videoUploads.attach(image, route, trustedImageRoots, uploaded.size + 1, DEFAULT_PUSH_ID) { request ->
+                            chat.turn.upload {
+                                withWebResponse(request, videoClient) { response -> parseGeminiVideoRef(response) }
+                            }
+                        }
+                        receipts.add(clip.receipt)
+                        UploadedMedia(clip.receipt.reference, clip.name).also { uploaded[key] = it }
+                    } catch (unavailable: WebVideoUnavailable) {
+                        if (index == latestUser) throw unavailable
+                        note.add("[旧视频不可用；如需查看，请用户重新选择视频。]")
+                        continue
+                    }
+                    note.add("[视频：${item.name}]")
+                    continue
+                }
+                if (image !is UIMessagePart.Image) continue
                 currentCoroutineContext().ensureActive()
-                var item = uploaded[image.url]
+                var item = uploaded[false to image.url]
                 if (item == null) {
                     val request = try {
                         buildGeminiImageUpload(
@@ -398,13 +646,29 @@ class GeminiWebProvider(
                             imageTempDir,
                         )
                     } catch (_: GeminiImageUnavailable) {
-                        if (index == latestUser) error("Gemini 网页版无法读取这张图片，请重新选择图片后再试。")
+                        if (index == latestUser && !line.isToolResult) error("Gemini 网页版无法读取这张图片，请重新选择图片后再试。")
+                        exactMedia = false
                         notes.getOrPut(index) { mutableListOf() }.add("[旧图片不可用；如需查看，请用户重新选择图片。]")
                         continue
                     }
-                    val reference = withWebResponse(request, uploadClient) { response -> parseGeminiImageRef(response) }
-                    item = UploadedImage(reference, geminiImageUploadName(request))
-                    uploaded[image.url] = item
+                    val encoded = request.tag(WebAttachmentDigest::class.java)?.value
+                    if (owner != null && image.url.startsWith("file:", true) &&
+                        (encoded == null || encoded != line.observedImages[image.url])) {
+                        // HEIC/AVIF may have been converted to JPEG. Keep the original conversion
+                        // but do not bind a mismatched snapshot to a Google conversation.
+                        exactMedia = false
+                    }
+                    val key = if (owner != null && encoded != null) "$owner:photo:$encoded" else null
+                    val reference = attached.use(key) {
+                        withWebResponse(request, uploadClient) { response ->
+                            parseGeminiImageRef(response).also { ref ->
+                                if ('/' !in ref.removePrefix("/")) throw GeminiWebProtocolProblem("图片上传回执无效，未发送残缺消息。")
+                            }
+                        }
+                    }
+                    keys.add(key)
+                    item = UploadedMedia(reference, geminiImageUploadName(request))
+                    uploaded[false to image.url] = item
                 }
                 notes.getOrPut(index) { mutableListOf() }.add("[图片：${item.name}]")
             }
@@ -419,7 +683,7 @@ class GeminiWebProvider(
                 }
             }
         }
-        return ImageBatch(references, notes)
+        return MediaBatch(references, notes, receipts, keys, exactMedia)
     }
 
     /** 81 槽结构照抄 Gemini-API：缺槽位 Google 是宽容的，但 0/1/2/6/7/10/11/17/18/27/30/41/68/79 不能少。 */
@@ -430,6 +694,7 @@ class GeminiWebProvider(
         thinkingWire: Int,
         fileData: JsonArray?,
         useNewWebRequest: Boolean,
+        metadata: JsonArray?,
     ): String {
         val inner = arrayOfNulls<JsonElement>(81)
         inner[0] = buildJsonArray {
@@ -442,7 +707,7 @@ class GeminiWebProvider(
             add(0)
         }
         inner[1] = buildJsonArray { add(JsonPrimitive("zh-CN")) }
-        inner[2] = buildJsonArray {
+        inner[2] = metadata ?: buildJsonArray {
             add(""); add(""); add("")
             add(JsonNull); add(JsonNull); add(JsonNull)
             add(JsonNull); add(JsonNull); add(JsonNull)
@@ -478,12 +743,21 @@ class GeminiWebProvider(
     }
 
     /** 网页接口只收单条 prompt，把历史折叠成文本；图片单发时给网页接口一个非空任务。 */
-    private fun buildPrompt(messages: List<UIMessage>, upload: ImageBatch): String {
-        val hasImage = upload.references != null
-        if (messages.size == 1) {
+    private fun buildPrompt(lines: List<WebLine>, upload: MediaBatch): String {
+        val messages = lines.map { it.message }
+        val hasMedia = upload.references != null
+        val latestUser = messages.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic }
+        val hasVideo = upload.videos.isNotEmpty() && latestUser?.parts?.any { it is UIMessagePart.Video } == true
+        val hasPhoto = latestUser?.parts?.any { it is UIMessagePart.Image } == true
+        val defaultTask = when {
+            hasVideo && hasPhoto -> "请结合图片、视频画面和声音总结内容。"
+            hasVideo -> "请结合画面和声音总结视频内容。"
+            else -> "请查看图片并回答。"
+        }
+        if (messages.size == 1 && !lines.first().isToolResult) {
             val text = messages.first().parts.filterIsInstance<UIMessagePart.Text>()
                 .joinToString("\n") { it.text }
-            return text.ifBlank { if (hasImage) "请查看图片并回答。" else error("消息内容为空") }
+            return text.ifBlank { if (hasMedia) defaultTask else error("消息内容为空") }
         }
         val transcript = buildString {
             messages.forEachIndexed { index, message ->
@@ -491,7 +765,7 @@ class GeminiWebProvider(
                     .joinToString("\n") { it.text }
                 val annotations = upload.notes[index].orEmpty()
                 if (text.isBlank() && annotations.isEmpty()) return@forEachIndexed
-                when (message.role) {
+                if (lines[index].tag.startsWith("Tool")) append("${lines[index].tag}: ") else when (message.role) {
                     MessageRole.USER -> append("User: ")
                     MessageRole.ASSISTANT -> append("Assistant: ")
                     else -> append("System: ")
@@ -505,10 +779,8 @@ class GeminiWebProvider(
             }
             append("Assistant:")
         }.trim()
-        val latestUser = messages.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic }
-        return if (hasImage && latestUser != null && latestUser.toText().isBlank() &&
-            latestUser.parts.any { it is UIMessagePart.Image }
-        ) transcript.removeSuffix("Assistant:").trimEnd() + "\n\nUser: 请查看图片并回答。\n\nAssistant:"
+        return if (hasMedia && latestUser != null && latestUser.toText().isBlank() && (hasVideo || hasPhoto)
+        ) transcript.removeSuffix("Assistant:").trimEnd() + "\n\nUser: $defaultTask\n\nAssistant:"
         else transcript
     }
 }

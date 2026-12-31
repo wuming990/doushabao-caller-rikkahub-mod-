@@ -14,6 +14,17 @@ plugins {
     alias(libs.plugins.baselineprofile)
 }
 
+// v1094: the app still carries two historical ARM64 PRoot binaries. AGP selects
+// app copies ahead of library copies; only the workspace module owns this pair now.
+// Stage only app inputs. Never filter the merged APK or alter the source files.
+val stagedAppJni = layout.buildDirectory.dir("generated/doushabao/appJni")
+val stageAppJni by tasks.registering(Sync::class) {
+    from(layout.projectDirectory.dir("src/main/jniLibs")) {
+        exclude("arm64-v8a/libproot_exec.so", "arm64-v8a/libproot_loader.so")
+    }
+    into(stagedAppJni)
+}
+
 android {
     namespace = "me.rerere.rikkahub"
     compileSdk {
@@ -26,8 +37,8 @@ android {
         applicationId = "me.rerere.rikkahub.mod"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1079
-        versionName = "3.4.0-mod75"
+        versionCode = 1099
+        versionName = "3.5.1-mod95"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -118,6 +129,7 @@ android {
         buildConfig = true
     }
     sourceSets {
+        getByName("main").jniLibs.setSrcDirs(listOf(stagedAppJni))
         getByName("androidTest").assets.srcDirs("$projectDir/schemas")
     }
     androidResources {
@@ -149,6 +161,8 @@ android {
         compilerOptions.optIn.add("androidx.navigation3.runtime.ExperimentalNavigation3Api")
     }
 }
+
+tasks.named("preBuild") { dependsOn(stageAppJni) }
 
 // v1017: official baseline-profile merge for distribution flavors.
 baselineProfile {
@@ -335,7 +349,7 @@ dependencies {
     implementation(libs.jlatexmath.font.cyrillic)
 
     // mcp
-    implementation(libs.modelcontextprotocol.kotlin.sdk)
+    implementation(libs.mcp4k)
 
     // jmDNS (mDNS/Bonjour for .local hostname)
     implementation(libs.jmdns)
@@ -349,6 +363,9 @@ dependencies {
 
     // modules
     implementation(project(":ai"))
+    // v1093: the app ships the Android library only. Host-side transport tests need the JVM native resource.
+    implementation("com.github.luben:zstd-jni:1.6.0-3@aar")
+    testRuntimeOnly("com.github.luben:zstd-jni:1.6.0-3@jar")
     implementation(project(":web"))
     implementation(project(":document"))
     implementation(project(":search"))

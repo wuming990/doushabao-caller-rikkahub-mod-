@@ -305,6 +305,13 @@ private fun AssistantLocalToolContent(
                         }
                     },
                 )
+                if (LocalToolOption.PhoneUse in assistant.localTools) {
+                    switchItem(
+                        checked = assistant.localTools.contains(LocalToolOption.PhoneTextOnly),
+                        onCheckedChange = { toggleLocalTool(LocalToolOption.PhoneTextOnly, it) },
+                        headlineContent = { Text(stringResource(R.string.assistant_page_local_tools_phone_text_only)) },
+                    )
+                }
             }
         }
     }

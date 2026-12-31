@@ -100,7 +100,13 @@ fun ProviderSetting.encodeForShare(): String {
 
 // 账号凭据等于账号本身，不随分享带出，导入时也不接受
 private fun ProviderSetting.withoutCredential(): ProviderSetting =
-    if (this is ProviderSetting.Account) withCredential(null) else this
+    when (this) {
+        is ProviderSetting.ChatGPT -> copy(credential = null, registration = null)
+        is ProviderSetting.Account -> withCredential(null)
+        // v1090: the web provider does not inherit Account. Strip both new and legacy sessions.
+        is ProviderSetting.GeminiWeb -> copy(cookie = "", userAgent = "", localLogins = "", customHeaders = emptyList(), models = emptyList())
+        else -> this
+    }
 
 fun decodeProviderSetting(value: String): ProviderSetting {
     require(value.startsWith("ai-provider:v1:")) { "Invalid provider setting string" }

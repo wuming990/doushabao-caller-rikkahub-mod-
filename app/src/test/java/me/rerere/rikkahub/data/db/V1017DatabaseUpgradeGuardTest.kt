@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.db
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -21,9 +22,21 @@ class V1017DatabaseUpgradeGuardTest {
     private fun source(relative: String): String = File(projectRoot(), relative).readText()
 
     @Test
-    fun `database version is the authorized 35`() {
+    fun `database version is the authorized 36`() {
         val database = source("app/src/main/java/me/rerere/rikkahub/data/db/AppDatabase.kt")
-        assertTrue(Regex("version\\s*=\\s*35\\s*,").containsMatchIn(database))
+        assertTrue(Regex("version\\s*=\\s*36\\s*,").containsMatchIn(database))
+    }
+
+    @Test fun version36OnlyAddsNullableSandboxFieldsToWorkspaces() {
+        val source = source("app/src/main/java/me/rerere/rikkahub/data/db/AppDatabase.kt")
+        assertTrue(source.contains("AutoMigration(from = 35, to = 36)"))
+        val schemas = File(projectRoot(), "app/schemas/me.rerere.rikkahub.data.db.AppDatabase")
+        val data = File(schemas,"36.json").readText()
+        assertTrue(File(schemas,"35.json").isFile)
+        for (name in listOf("sandbox_id", "sandbox_config")) {
+            assertTrue(data.contains("\"columnName\": \"$name\""))
+            assertFalse(data.substringAfter("\"columnName\": \"$name\"").substringBefore("}").contains("\"notNull\": true"))
+        }
     }
 
     @Test

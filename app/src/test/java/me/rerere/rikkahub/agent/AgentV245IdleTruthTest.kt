@@ -358,6 +358,41 @@ class AgentV245IdleTruthTest {
         Unit
     }
 
+    @Test fun delayedStorageAfterStopCannotRepublishActivity() = runBlocking {
+        val backing = InMemoryAgentThreadRepository()
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val observed = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        val repo = object : me.rerere.rikkahub.agent.repo.AgentThreadRepository by backing {
+            override suspend fun insertMessage(message: me.rerere.rikkahub.agent.model.AgentMessage) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    started.complete(Unit)
+                    release.await()
+                    backing.insertMessage(message)
+                }
+            }
+        }
+        lateinit var manager: AgentThreadManager
+        val backend = object : me.rerere.rikkahub.agent.runtime.AgentBackend {
+            override suspend fun run(thread: AgentThread, resume: Boolean,
+                onMessage: suspend (me.rerere.rikkahub.agent.model.AgentMessage) -> Unit,
+                onEvent: suspend (AgentEvent) -> Unit): me.rerere.rikkahub.agent.runtime.AgentRunOutcome {
+                try {
+                    onMessage(me.rerere.rikkahub.agent.model.AgentMessage(threadId=thread.id, role="assistant", content="late", createdAt=Instant.now()))
+                } finally {
+                    observed.complete(manager.idleSecondsOrNull(thread.id) == null && manager.stageFlow.value[thread.id] == null)
+                }
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }
+        manager = AgentThreadManager(repo,backend,scope,maxConcurrent=2,autoResumeMax={0})
+        val thread = manager.spawn(AgentSpawnRequest(conversationId="test",task="lag"))
+        withTimeout(10000) { started.await() }
+        manager.stop(thread.id)
+        release.complete(Unit)
+        assertTrue(withTimeout(10000){ observed.await() })
+    }
+
     // ------------------------------------------------------------ 接线门禁
 
     @Test

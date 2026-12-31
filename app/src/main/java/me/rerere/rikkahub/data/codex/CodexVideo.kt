@@ -35,7 +35,8 @@ internal fun tagCodexVideos(parts: List<UIMessagePart>, model: Model?, provider:
     val owner = provider?.id?.toString()?.takeIf { canUseCodexVideo(provider, model) }
     return parts.map { part ->
         if (part !is UIMessagePart.Video) part
-        else if (part.metadata?.containsKey(VIDEO_OWNER) == true) part
+        else if (part.metadata?.containsKey(VIDEO_OWNER) == true ||
+            part.metadata?.containsKey(me.rerere.rikkahub.data.gemini.GEMINI_VIDEO_OWNER) == true) part
         else if (owner != null) part.copy(metadata = JsonObject(part.metadata.orEmpty() + (VIDEO_OWNER to JsonPrimitive(owner))))
         else part
     }
@@ -99,14 +100,47 @@ internal class CodexVideoSession private constructor(
     }
 
     private data class Source(val url: String, val info: VideoInfo)
-    private data class Read(val id: String, val source: Source, val media: List<UIMessagePart>, var delivered: Boolean = false) {
-        val encodedSize = media.sumOf {
+    // v1096: keep a session-local recipe, not a second copy of every clip. A replay must
+    // match both the selected source in the current window and the original media bytes.
+    private class Read(val id: String, val source: Source, val slice: VideoSlice, original: List<UIMessagePart>) {
+        var media: List<UIMessagePart>? = original
+        var delivered = false
+        val encodedSize = original.sumOf {
             when (it) {
                 is UIMessagePart.Audio -> it.url.length.toLong()
                 is UIMessagePart.Image -> it.url.length.toLong()
                 else -> 0L
             }
         }
+        val digest = mediaDigest(original)
+        private fun mediaDigest(items: List<UIMessagePart>): ByteArray {
+            val hash = java.security.MessageDigest.getInstance("SHA-256")
+            fun feed(value: String) {
+                hash.update("${value.length}:".encodeToByteArray())
+                var offset = 0
+                while (offset < value.length) {
+                    val end = minOf(value.length, offset + 32768)
+                    hash.update(value.substring(offset, end).encodeToByteArray())
+                    offset = end
+                }
+            }
+            for (part in items) {
+                when (part) {
+                    is UIMessagePart.Text -> { feed("text"); feed(part.text) }
+                    is UIMessagePart.Audio -> { feed("audio"); feed(part.url) }
+                    is UIMessagePart.Image -> { feed("image"); feed(part.url) }
+                    else -> error("Unsupported video part")
+                }
+                feed(part.metadata?.toString().orEmpty())
+            }
+            return hash.digest()
+        }
+        suspend fun restore(reader: VideoReader): List<UIMessagePart>? = try {
+            if (reader.describe(source.url) != source.info) null else
+                reader.read(source.url, slice).takeIf { digest.contentEquals(mediaDigest(it)) }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) { null }
     }
     private var active = emptyMap<String,Source>()
     private val descriptions = mutableMapOf<String, VideoInfo>()
@@ -191,6 +225,12 @@ internal class CodexVideoSession private constructor(
         }
         active = available.toMap()
         val attached = mutableSetOf<String>()
+        // Reserve all resident and undelivered clips first. Only use spare heap for ephemeral
+        // copies; leave headroom for the request JSON, encoding, frame decoder and other tasks.
+        val vm = Runtime.getRuntime()
+        val availableHeap = vm.maxMemory() - vm.totalMemory() + vm.freeMemory()
+        var replaySpace = minOf(videoReadBudget() * 2, (availableHeap / 16 -
+            results.values.sumOf { if (it.media != null) it.encodedSize else 0L }).coerceAtLeast(0L))
         val output = prepared.map { message ->
             if (message.role != MessageRole.ASSISTANT || message.parts.none { it is UIMessagePart.Tool && it.toolName == READ }) message
             else message.copy(parts = message.parts.map { part ->
@@ -200,10 +240,15 @@ internal class CodexVideoSession private constructor(
                 val read = results[receipt]
                 val id = ((part.inputAsJson() as? JsonObject)?.get("video_id") as? JsonPrimitive)?.content
                 val justRequested = read != null && !read.delivered && receipt in pendingWindow && !active.containsKey(id)
-                if (read != null && read.id == id && (read.source == active[id] || justRequested) && attached.add(receipt)) {
+                val media = if (read != null && read.id == id && (read.source == active[id] || justRequested) && attached.add(receipt)) {
                     read.delivered = true
-                    part.copy(output = part.output + read.media)
-                } else part.copy(output = listOf(UIMessagePart.Text(text.text + "（仅历史记录，当前未附画面或声音；可按需重看）")))
+                    read.media ?: if (read.encodedSize <= replaySpace) {
+                        currentCoroutineContext().ensureActive()
+                        read.restore(reader)?.also { replaySpace -= read.encodedSize }
+                    } else null
+                } else null
+                if (media != null) part.copy(output = part.output + media)
+                else part.copy(output = listOf(UIMessagePart.Text(text.text + "（仅历史记录，当前未附画面或声音；可按需重看）")))
             })
         }
         // A request window can shrink or move past a checkpoint. Stale results must not reappear.
@@ -270,17 +315,17 @@ internal class CodexVideoSession private constructor(
             val heard = media.any { it is UIMessagePart.Audio }
             check((!sound || heard || media.hasSoundGap()) && (n == 0 || media.any { it is UIMessagePart.Image }))
             if (n == 0 && !heard) return@withContext listOf(UIMessagePart.Text("视频 $id：${start}–${end}ms，此段无音频样本。"))
-            val read = Read(id, source, media)
+            val read = Read(id, source, slice, media)
             // v1067: never drop a pending tool response. Evict already shown clips by actual payload
             // size, not by count. For a big batch, tell the caller which range still needs reading.
             val budget = videoReadBudget()
-            var needed = results.values.sumOf { it.encodedSize } + read.encodedSize
+            var needed = results.values.sumOf { if (it.media != null) it.encodedSize else 0L } + read.encodedSize
             val entries = results.values.iterator()
             while (needed > budget && entries.hasNext()) {
                 val previous = entries.next()
-                if (previous.delivered) {
+                if (previous.delivered && previous.media != null) {
                     needed -= previous.encodedSize
-                    entries.remove()
+                    previous.media = null
                 }
             }
             if (needed > budget) return@withContext listOf(UIMessagePart.Text(

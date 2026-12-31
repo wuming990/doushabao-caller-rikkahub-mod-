@@ -309,40 +309,10 @@ private fun GeminiAccountCard(
         )
     }
 
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ),
+    GeminiLoginCard(
+        name = account.name, email = account.email, checked = account.enabled,
+        uniquelyIdentified = uniquelyIdentified, onEnabledChange = onEnabledChange,
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(account.name, style = MaterialTheme.typography.titleMedium)
-                    if (account.email.isNotBlank()) {
-                        Text(
-                            account.email,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-                AccountCacheAction()
-                Switch(
-                    modifier = Modifier.accountDragAction(),
-                    enabled = uniquelyIdentified,
-                    checked = account.enabled,
-                    onCheckedChange = onEnabledChange,
-                )
-            }
-
             Text(
                 text = stringResource(R.string.gemini_project_id, account.projectId),
                 style = MaterialTheme.typography.bodySmall,
@@ -416,6 +386,57 @@ private fun GeminiAccountCard(
                     )
                 }
             }
+    }
+}
+
+// v1091: use the original Antigravity card for all three Google login channels. Each
+// channel still owns its own credentials, enabled flag, routing and quota requests.
+@Composable
+internal fun GeminiLoginCard(
+    name: String,
+    email: String,
+    checked: Boolean,
+    uniquelyIdentified: Boolean,
+    onEnabledChange: (Boolean) -> Unit,
+    switchModifier: Modifier = Modifier,
+    missingEmail: @Composable () -> Unit = {},
+    content: @Composable () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(name, style = MaterialTheme.typography.titleMedium)
+                    if (email.isNotBlank()) {
+                        Text(
+                            email,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else missingEmail()
+                }
+                AccountCacheAction(enabled = uniquelyIdentified)
+                Switch(
+                    modifier = switchModifier.accountDragAction(),
+                    enabled = uniquelyIdentified,
+                    checked = checked,
+                    onCheckedChange = onEnabledChange,
+                )
+            }
+
+            content()
         }
     }
 }
@@ -446,7 +467,7 @@ private fun geminiQuotaBucketLabel(bucket: GeminiQuotaBucket): String = when (bu
 }
 
 @Composable
-private fun GeminiUsageRow(label: String, window: GeminiUsageWindow) {
+internal fun GeminiUsageRow(label: String, window: GeminiUsageWindow, exactRemaining: String? = null) {
     val remainingPercent = (window.remainingFraction * 100).coerceIn(0.0, 100.0)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
@@ -455,7 +476,7 @@ private fun GeminiUsageRow(label: String, window: GeminiUsageWindow) {
         ) {
             Text(label, style = MaterialTheme.typography.bodyMedium)
             Text(
-                stringResource(R.string.gemini_percent_remaining, remainingPercent.roundToInt()),
+                exactRemaining ?: stringResource(R.string.gemini_percent_remaining, remainingPercent.roundToInt()),
                 style = MaterialTheme.typography.bodyMedium,
             )
         }

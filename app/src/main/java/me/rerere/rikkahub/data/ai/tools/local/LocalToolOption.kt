@@ -40,4 +40,9 @@ sealed class LocalToolOption {
     @Serializable
     @SerialName("phone_use")
     data object PhoneUse : LocalToolOption()
+
+    // PhoneUse 的修饰选项，不单独启用手机工具。
+    @Serializable
+    @SerialName("phone_text_only")
+    data object PhoneTextOnly : LocalToolOption()
 }

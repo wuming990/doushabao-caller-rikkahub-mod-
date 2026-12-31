@@ -66,7 +66,9 @@ enum class QuotaQueryMethod {
 val ProviderSetting.supportsQuota: Boolean
     get() = when (this) {
         is ProviderSetting.ApiKey -> quotaQuery.enabled
-        is ProviderSetting.Account -> credential != null
+        is ProviderSetting.Grok -> credential != null
+        // OpenAI 没有开放用量接口，只能去 ChatGPT 设置里看
+        is ProviderSetting.ChatGPT -> false
         // v323：二改自建账号通道的额度由各自界面展示，不走官方 quotaQuery
         is ProviderSetting.Codex -> false
         is ProviderSetting.GeminiOAuth -> false

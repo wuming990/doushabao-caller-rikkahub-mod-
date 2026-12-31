@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.service
 
+import me.rerere.workspace.deleteRecursivelyNoFollow
+import me.rerere.workspace.workspaceMutationEntry
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.os.CancellationSignal
@@ -147,8 +149,8 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
     override fun deleteDocument(documentId: String) {
         val target = parseDocId(documentId)
         require(!target.isRoot && target.relPath.isNotEmpty()) { "Cannot delete this document" }
-        val file = resolveFile(target.root, target.relPath)
-        val ok = if (file.isDirectory) file.deleteRecursively() else file.delete()
+        val file = workspaceMutationEntry(manager().filesDir(target.root), target.relPath)
+        val ok = if (file.isDirectory) file.deleteRecursivelyNoFollow() else file.delete()
         require(ok) { "Failed to delete: $documentId" }
         notifyChange(buildDocId(target.root, target.relPath.substringBeforeLast('/', "")))
     }
@@ -191,7 +193,7 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         val targetParent = parseDocId(targetParentDocumentId)
         require(!source.isRoot && source.relPath.isNotEmpty()) { "Cannot move this document" }
         require(!targetParent.isRoot) { "Cannot move to root" }
-        val srcFile = resolveFile(source.root, source.relPath)
+        val srcFile = workspaceMutationEntry(manager().filesDir(source.root), source.relPath)
         val destDir = resolveFile(targetParent.root, targetParent.relPath)
         require(destDir.isDirectory) { "Target is not a directory" }
         val dest = uniqueChild(destDir, srcFile.name)
@@ -201,8 +203,9 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         }
         if (!srcFile.renameTo(dest)) {
             // 所有 workspace 都在应用私有目录下，renameTo 一般可行；失败则回退为复制+删除
+            require(!java.nio.file.Files.isSymbolicLink(srcFile.toPath())) { "Failed to move link" }
             require(srcFile.copyRecursively(dest)) { "Failed to move: $sourceDocumentId" }
-            require(if (srcFile.isDirectory) srcFile.deleteRecursively() else srcFile.delete()) {
+            require(if (srcFile.isDirectory) srcFile.deleteRecursivelyNoFollow() else srcFile.delete()) {
                 "Failed to remove source after move: $sourceDocumentId"
             }
         }
@@ -277,14 +280,17 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
     /** 将 workspace files 目录下的文件解析为相对路径（root 自身返回空串） */
     private fun relPathOf(root: String, file: File): String {
         val base = manager().filesDir(root).canonicalFile
-        return file.canonicalFile.relativeTo(base).path.replace(File.separatorChar, '/')
+        if (file.absoluteFile == manager().filesDir(root).absoluteFile || file.absoluteFile == base) return ""
+        val entry = File(requireNotNull(file.parentFile).canonicalFile, file.name)
+        require(entry.toPath().startsWith(base.toPath()))
+        return entry.relativeTo(base).path.replace(File.separatorChar, '/')
     }
 
     /** 解析 documentId 指向的实际文件，并校验路径不逃逸 workspace files 目录 */
     private fun resolveFile(root: String, relPath: String): File {
         val base = manager().filesDir(root).canonicalFile
         base.mkdirs()
-        val normalized = relPath.trim().trimStart('/')
+        val normalized = relPath.trimStart('/')
         require(!normalized.contains('\u0000')) { "Path contains invalid character" }
         if (normalized.isEmpty()) return base
         val target = File(base, normalized).canonicalFile
